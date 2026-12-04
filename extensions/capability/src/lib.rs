@@ -30,7 +30,7 @@ use entity_handler::{
     STATUS_FORBIDDEN, STATUS_NOT_FOUND, STATUS_NOT_SUPPORTED,
 };
 use entity_hash::{revocation_marker_path, Hash};
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::{ContentStore, LocationIndex, StoreError};
 use entity_types::{
     PeerData, TYPE_CAP_GRANT, TYPE_CAP_POLICY_ENTRY, TYPE_CAP_REVOCATION, TYPE_CAP_TOKEN, TYPE_PEER,
 };
@@ -167,7 +167,7 @@ impl CapabilityHandler {
         retentions
     }
 
-    fn handle_request(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_request(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         let caller_cap = match ctx.caller_capability.as_ref() {
             Some(c) => c,
             None => {
@@ -254,7 +254,20 @@ impl CapabilityHandler {
         // The matched policy entry is consulted twice — as the scope CEILING
         // at step 3 below, and as the temporal ceiling (`ttl_ms`) at step 4 —
         // so resolve it once, up front.
-        let policy = self.lookup_policy_entry(&author);
+        //
+        // ⛔ An entry this peer could not READ is not an absent one: absent
+        // falls through to `default`, so a restricting entry that fails to
+        // read lapsed into the wider fallback (F98's shape, by a failed read).
+        // `500 storage_error` / `507`, nothing minted.
+        let policy = match self.lookup_policy_entry(&author).await {
+            Ok(p) => p,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "capability:request: the policy entry",
+                ))
+            }
+        };
         let created_at = now_ms();
         // §6.2 step 4's temporal ceiling, computed BEFORE the step-3
         // attenuation probe so the probe and the minted token share a shape.
@@ -399,6 +412,7 @@ impl CapabilityHandler {
             expires_at,
             &ctx.included,
         )
+        .await
     }
 
     /// V7 §6.2 v7.64 dual-form policy resolution. Walks the lookup
@@ -435,32 +449,40 @@ impl CapabilityHandler {
     /// the v7.65 §6 lazy-canonicalization machinery: operator may write
     /// a pre-configured Base58-form entry before having the public_key;
     /// on first match (post-handshake) it canonicalizes in place.
-    fn lookup_policy_entry(&self, author: &Hash) -> Option<(PolicyEntry, PolicyMatchForm)> {
+    ///
+    /// ⛔ **`Err` when a read this walk decides on fails** — an entry, or the
+    /// author's identity that names its Base58 form. Never *no entry*: the
+    /// walk would fall through to a WIDER `default`.
+    async fn lookup_policy_entry(
+        &self,
+        author: &Hash,
+    ) -> Result<Option<(PolicyEntry, PolicyMatchForm)>, StoreError> {
         let author_hex = hex_of(author);
         let by_hex = format!(
             "/{}/system/capability/policy/{}",
             self.local_peer_id, author_hex
         );
-        if let Some(entry) = self.read_policy_entry(&by_hex) {
-            return Some((entry, PolicyMatchForm::Hex));
+        if let Some(entry) = self.read_policy_entry(&by_hex).await? {
+            return Ok(Some((entry, PolicyMatchForm::Hex)));
         }
 
         // Try the Base58 form (pre-configured "pending-canonicalization"
         // entry per V7 §3.6 v7.65). The peer's canonical Base58 is derived
         // from `(public_key, key_type)` in their content-addressed
-        // `system/peer` entity. Absent or unreadable → skip to default.
-        if let Some(author_b58) = self.lookup_peer_canonical_base58(author) {
+        // `system/peer` entity. Absent or malformed → skip to default; a
+        // failed read is `Err`.
+        if let Some(author_b58) = self.lookup_peer_canonical_base58(author).await? {
             let by_b58 = format!(
                 "/{}/system/capability/policy/{}",
                 self.local_peer_id, author_b58
             );
-            if let Some(entry) = self.read_policy_entry(&by_b58) {
+            if let Some(entry) = self.read_policy_entry(&by_b58).await? {
                 // V7 §3.6 v7.65 lazy-canonicalization event: pubkey is now
                 // known (this codepath only fires post-resolve); rebind the
                 // policy entry under the canonical hex form and clear the
                 // Base58 entry. Idempotent + self-healing.
                 self.canonicalize_policy_entry(&by_b58, &by_hex);
-                return Some((entry, PolicyMatchForm::Base58));
+                return Ok(Some((entry, PolicyMatchForm::Base58)));
             }
         }
 
@@ -468,21 +490,30 @@ impl CapabilityHandler {
             "/{}/system/capability/policy/{}",
             self.local_peer_id, POLICY_FALLBACK_SEGMENT
         );
-        self.read_policy_entry(&by_default)
-            .map(|e| (e, PolicyMatchForm::Fallback))
+        Ok(self
+            .read_policy_entry(&by_default)
+            .await?
+            .map(|e| (e, PolicyMatchForm::Fallback)))
     }
 
     /// Derive the canonical wire PeerID (Base58) for the peer at
     /// `identity_hash` by decoding their `system/peer` entity and applying
     /// V7 §1.5 v7.65 canonical-form-per-`key_type` (Ed25519 → identity-
-    /// multihash). Returns `None` for non-peer entities or malformed data.
-    fn lookup_peer_canonical_base58(&self, identity_hash: &Hash) -> Option<String> {
-        let entity = self.content_store.get(identity_hash)?;
+    /// multihash). Returns `None` for non-peer entities or malformed data,
+    /// `Err` when the entity is held and could not be read.
+    async fn lookup_peer_canonical_base58(
+        &self,
+        identity_hash: &Hash,
+    ) -> Result<Option<String>, StoreError> {
+        let Some(entity) = self.content_store.load(identity_hash).await? else {
+            return Ok(None);
+        };
         if entity.entity_type != entity_crypto::TYPE_PEER {
-            return None;
+            return Ok(None);
         }
-        let data = PeerData::from_entity(&entity).ok()?;
-        data.canonical_peer_id()
+        Ok(PeerData::from_entity(&entity)
+            .ok()
+            .and_then(|data| data.canonical_peer_id()))
     }
 
     /// V7 §6.2 v7.64 §2.3 canonicalization. Two independent idempotent
@@ -509,9 +540,20 @@ impl CapabilityHandler {
         );
     }
 
-    fn read_policy_entry(&self, path: &str) -> Option<PolicyEntry> {
-        let h = self.location_index.get(path)?;
-        let entity = self.content_store.get(&h)?;
+    /// The policy entry at `path`: `Ok(None)` when none is bound or held, or
+    /// what is there is not an entry; `Err` when a read failed.
+    async fn read_policy_entry(&self, path: &str) -> Result<Option<PolicyEntry>, StoreError> {
+        let Some(h) = self.location_index.lookup(path).await? else {
+            return Ok(None);
+        };
+        let Some(entity) = self.content_store.load(&h).await? else {
+            return Ok(None);
+        };
+        Ok(self.decode_policy_entry(path, &entity))
+    }
+
+    /// [`Self::read_policy_entry`]'s decode, over an entity already read.
+    fn decode_policy_entry(&self, path: &str, entity: &Entity) -> Option<PolicyEntry> {
         if entity.entity_type != TYPE_CAP_POLICY_ENTRY {
             return None;
         }
@@ -600,7 +642,7 @@ impl CapabilityHandler {
         })
     }
 
-    fn handle_delegate(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_delegate(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         let author = match ctx.author {
             Some(h) => h,
             None => {
@@ -683,9 +725,17 @@ impl CapabilityHandler {
             return Ok(refusal);
         }
 
-        let parent_entity = match self.content_store.get(&parent_hash) {
-            Some(e) => e,
-            None => {
+        // ⛔ A parent this peer could not READ is `500`/`507`, never
+        // `404 parent_not_found`.
+        let parent_entity = match self.content_store.load(&parent_hash).await {
+            Ok(Some(e)) => e,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "capability:delegate: the parent token",
+                ))
+            }
+            Ok(None) => {
                 return Ok(HandlerResult::error(
                     STATUS_NOT_FOUND,
                     error_entity(
@@ -774,9 +824,10 @@ impl CapabilityHandler {
             expires_at,
             &ctx.included,
         )
+        .await
     }
 
-    fn handle_configure(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_configure(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         // V7.62 §6.2 baseline policy surface: write a policy entry at
         // `system/capability/policy/{peer_pattern}`. Auth on the caller's
         // cap is already enforced by the dispatcher (standard handler-op
@@ -989,12 +1040,22 @@ impl CapabilityHandler {
                 }
             }
             if ctx.principal_capability.is_some() {
-                presented_chain.extend(
-                    ctx.included
-                        .get(&h)
-                        .cloned()
-                        .or_else(|| self.content_store.get(&h)),
-                );
+                // ⛔ A leaf this peer could not READ is not an absent one: the
+                // entry would be kept with its chain's leaf unretained, and
+                // silently stop granting at the handshake reader.
+                let leaf = match ctx.included.get(&h).cloned() {
+                    Some(e) => Some(e),
+                    None => match self.content_store.load(&h).await {
+                        Ok(e) => e,
+                        Err(e) => {
+                            return Ok(entity_handler::store_refusal_result(
+                                &e,
+                                "capability:configure: the presented capability",
+                            ))
+                        }
+                    },
+                };
+                presented_chain.extend(leaf);
             }
         }
         if let Some(presented) = ctx.principal_capability.as_ref() {
@@ -1089,7 +1150,7 @@ impl CapabilityHandler {
         Ok(HandlerResult::ok(stored_entry))
     }
 
-    fn handle_revoke(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_revoke(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         // V7.62 §6.2: revoke is the universal entry point. Authz model is
         // "caller MUST hold a cap covering system/capability:revoke" —
         // the standard dispatcher check, NO granter-identity carve-out.
@@ -1192,9 +1253,28 @@ impl CapabilityHandler {
         // grow-only reservation that used to enforce it at the index — so this
         // arm is now the **only** thing making a repeat idempotent rather than
         // a silent overwrite with a fresh `revoked_at`.
-        if let Some(existing) = self.location_index.get(&rev_path) {
-            if let Some(e) = self.content_store.get(&existing) {
-                return Ok(revoke_answers_the_marker(&existing, e));
+        //
+        // ⛔ A marker this peer could not READ is not an absent one: absent
+        // overwrites it with a fresh `revoked_at`. `500`/`507`, nothing written.
+        let existing = match self.location_index.lookup(&rev_path).await {
+            Ok(existing) => existing,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "capability:revoke: the existing marker",
+                ))
+            }
+        };
+        if let Some(existing) = existing {
+            match self.content_store.load(&existing).await {
+                Ok(Some(e)) => return Ok(revoke_answers_the_marker(&existing, e)),
+                Ok(None) => {}
+                Err(e) => {
+                    return Ok(entity_handler::store_refusal_result(
+                        &e,
+                        "capability:revoke: the existing marker",
+                    ))
+                }
             }
         }
 
@@ -1282,7 +1362,7 @@ impl CapabilityHandler {
     // whose only purpose was to answer a question the specification no longer
     // asks.
 
-    fn mint_and_return(
+    async fn mint_and_return(
         &self,
         grants: Vec<GrantEntry>,
         grantee: Hash,
@@ -1421,7 +1501,8 @@ impl CapabilityHandler {
         included.insert(sig_hash, sig_entity);
         included.insert(self.identity_hash, self.identity_entity.clone());
         if let Some(parent_hash) = parent {
-            self.bundle_parent_chain(parent_hash, carried, &mut included);
+            self.bundle_parent_chain(parent_hash, carried, &mut included)
+                .await;
         }
 
         Ok(HandlerResult::ok_with_included(grant_entity, included))
@@ -1432,7 +1513,7 @@ impl CapabilityHandler {
     /// §3.5 invariant pointer path) + granter identity. Best-effort: a
     /// hop whose pieces don't resolve is omitted, not an error. Cycle-
     /// safe via a visited set.
-    fn bundle_parent_chain(
+    async fn bundle_parent_chain(
         &self,
         leaf_parent: Hash,
         carried: &std::collections::HashMap<Hash, Entity>,
@@ -1444,10 +1525,16 @@ impl CapabilityHandler {
             if !visited.insert(current) {
                 return; // cycle — stop
             }
-            let cap_entity = match self
-                .content_store
-                .get(&current)
-                .or_else(|| carried.get(&current).cloned())
+            // Decided (K-41): the parent chain is a MAY-carry (§6.2), bundled
+            // best-effort after the token is minted and recorded — a hop that
+            // does not resolve is omitted, never an error, and a reader that
+            // needs it asks or fails closed. A failed read is that same
+            // omission (logged); refusing here would discard a kept mint.
+            let cap_entity = match entity_store::error_as_absent(
+                self.content_store.load(&current).await,
+                &current,
+            )
+            .or_else(|| carried.get(&current).cloned())
             {
                 Some(e) if e.entity_type == TYPE_CAP_TOKEN => e,
                 _ => return,
@@ -1463,11 +1550,13 @@ impl CapabilityHandler {
                 Granter::Multi(m) => m.signers.clone(),
             };
             for signer_hash in &signers {
-                let Some(id_entity) = self
-                    .content_store
-                    .get(signer_hash)
-                    .or_else(|| carried.get(signer_hash).cloned())
-                else {
+                // Decided (K-41): as the hop above — best-effort bundling of a
+                // MAY-carry; a failed read is the same omission, logged.
+                let Some(id_entity) = entity_store::error_as_absent(
+                    self.content_store.load(signer_hash).await,
+                    signer_hash,
+                )
+                .or_else(|| carried.get(signer_hash).cloned()) else {
                     continue;
                 };
                 let Ok(identity) = PeerData::from_entity(&id_entity) else {
@@ -1489,15 +1578,22 @@ impl CapabilityHandler {
                                 .is_ok_and(|sd| entity_handler::signature_verifies(&identity, &sd))
                         })
                         .cloned();
-                let at_pointer = identity.canonical_peer_id().and_then(|pid| {
-                    entity_handler::entity_at_pointer(
-                        self.location_index.as_ref(),
-                        self.content_store.as_ref(),
-                        &pid,
+                let at_pointer = match identity.canonical_peer_id() {
+                    // Decided (K-41): as the hop above — best-effort bundling
+                    // of a MAY-carry; a failed read is the same omission.
+                    Some(pid) => entity_store::error_as_absent(
+                        entity_handler::load_at_pointer(
+                            self.location_index.as_ref(),
+                            self.content_store.as_ref(),
+                            &pid,
+                            &current,
+                        )
+                        .await,
                         &current,
                     )
-                    .filter(|e| entity_handler::pointer_signature_verifies(e, &current, &identity))
-                });
+                    .filter(|e| entity_handler::pointer_signature_verifies(e, &current, &identity)),
+                    None => None,
+                };
                 if let Some(sig_entity) = carried_sig.or(at_pointer) {
                     bundle.insert(sig_entity.content_hash, sig_entity);
                 }
@@ -1516,10 +1612,10 @@ impl CapabilityHandler {
 impl Handler for CapabilityHandler {
     async fn handle(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         match ctx.operation.as_str() {
-            "request" => self.handle_request(ctx),
-            "delegate" => self.handle_delegate(ctx),
-            "revoke" => self.handle_revoke(ctx),
-            "configure" => self.handle_configure(ctx),
+            "request" => self.handle_request(ctx).await,
+            "delegate" => self.handle_delegate(ctx).await,
+            "revoke" => self.handle_revoke(ctx).await,
+            "configure" => self.handle_configure(ctx).await,
             other => Ok(HandlerResult::error(
                 // V7 §6.2 capability-handler operation status codes: 501
                 // when the handler is registered but does not implement

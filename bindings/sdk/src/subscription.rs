@@ -755,10 +755,8 @@ impl PeerContext {
         );
         let register_result = self.register_handler(spec, build_delivery_body(callback));
 
-        // Keep mint synchronous (avoids capturing &Keypair across the
-        // await boundary). On success, the owned (token_entity, token_hash)
-        // move into the async block; on failure, the `registered` local
-        // drops if it was produced, cleaning up.
+        // The mint runs in the async block, in its write scope (K-56); on
+        // failure, the `registered` local drops if it was produced, cleaning up.
         //
         // Local: deliver_uri is the qualified handler pattern
         //   (`/{peer_id}/system/sdk/subs/{nonce}`), dispatched locally.
@@ -776,229 +774,232 @@ impl PeerContext {
                 }
             })
             .unwrap_or_default();
-        let mint_result = if deliver_uri.is_empty() {
-            Err(SdkError::HandlerError(
-                "registration failed before mint".into(),
-            ))
-        } else {
-            mint_delivery_grant(
-                peer.keypair().as_ed25519().expect(
-                    "entity-sdk peers are Ed25519-only (Ed448 backends use core PeerBuilder)",
-                ),
-                &deliver_uri,
-                delivering_engine_identity(&shared, remote_pid.as_deref()),
-                peer.content_store(),
-                peer.location_index(),
-            )
-        };
-
         async move {
             let registered = register_result?;
-            let (token_entity, token_hash) = mint_result?;
+            // ⛔ K-56: the mint runs in the subscribe's write scope, which its
+            // dispatch joins, so the remote send's `commit_now` keeps the
+            // token's issuance record before the frame leaves (-K §5.1).
+            // Minted unscoped, a deferred store's commit did not wait for it.
+            let (out, kept) = entity_store::scope::run(async move {
+                let (token_entity, token_hash) = mint_delivery_grant(
+                    shared.keypair.as_ed25519().expect(
+                        "entity-sdk peers are Ed25519-only (Ed448 backends use core PeerBuilder)",
+                    ),
+                    &deliver_uri,
+                    delivering_engine_identity(&shared, remote_pid.as_deref()),
+                    &shared.content_store,
+                    &shared.location_index,
+                )?;
 
-            // Build the subscribe params entity. ECF-sorted output
-            // is produced by `to_ecf`; field-insert order here is
-            // just for readability — handler's `decode_subscribe_request`
-            // does key-by-key scan.
-            //
-            // `events`: None → emit all three defaults (created /
-            // updated / deleted) to preserve pre-v0.8 wire shape.
-            // Some(vec) → emit verbatim (caller may narrow).
-            // §2.2 vocabulary — validated before the mint, so an unknown name
-            // fails loudly instead of yielding a never-firing subscription.
-            if let Some(ref es) = options.events {
-                validate_event_vocabulary(es)?;
-            }
-            let events_values: Vec<ciborium::Value> = match &options.events {
-                None => vec![
-                    entity_ecf::text("created"),
-                    entity_ecf::text("updated"),
-                    entity_ecf::text("deleted"),
-                ],
-                Some(es) => es.iter().map(entity_ecf::text).collect(),
-            };
-            let mut params_map: Vec<(ciborium::Value, ciborium::Value)> = vec![
-                (
-                    entity_ecf::text("events"),
-                    entity_ecf::Value::Array(events_values),
-                ),
-                (
-                    entity_ecf::text("deliver_to"),
-                    entity_ecf::Value::Map(vec![
-                        (entity_ecf::text("uri"), entity_ecf::text(&deliver_uri)),
-                        (entity_ecf::text("operation"), entity_ecf::text("receive")),
-                    ]),
-                ),
-                (
-                    entity_ecf::text("deliver_token"),
-                    entity_ecf::Value::Bytes(token_hash.to_bytes().to_vec()),
-                ),
-            ];
-            // Amendment B.1 (SDK-EXT-OPS §3 v0.7 / EXTENSION-SUBSCRIPTION v3.14):
-            // omit the field when the default (false) is in effect so on-the-
-            // wire shape stays byte-identical to pre-v0.7 callers.
-            if options.include_payload {
-                params_map.push((
-                    entity_ecf::text("include_payload"),
-                    entity_ecf::bool_val(true),
-                ));
-            }
-            // SubscribeOptions::limits → params.limits map. Per-field
-            // optional; engine decodes via decode_limits and falls
-            // back to per-cap None when a field is absent. Omit the
-            // whole `limits` key when no limit is set (matches Go's
-            // omitempty convention so the wire shape stays
-            // byte-identical for unlimited subscriptions).
-            if let Some(limits) = &options.limits {
-                let mut limit_fields: Vec<(ciborium::Value, ciborium::Value)> = Vec::new();
-                if let Some(n) = limits.max_duration_ms {
-                    limit_fields.push((
-                        entity_ecf::text("max_duration_ms"),
-                        entity_ecf::integer(n as i64),
-                    ));
+                // Build the subscribe params entity. ECF-sorted output
+                // is produced by `to_ecf`; field-insert order here is
+                // just for readability — handler's `decode_subscribe_request`
+                // does key-by-key scan.
+                //
+                // `events`: None → emit all three defaults (created /
+                // updated / deleted) to preserve pre-v0.8 wire shape.
+                // Some(vec) → emit verbatim (caller may narrow).
+                // §2.2 vocabulary — validated before the mint, so an unknown name
+                // fails loudly instead of yielding a never-firing subscription.
+                if let Some(ref es) = options.events {
+                    validate_event_vocabulary(es)?;
                 }
-                if let Some(n) = limits.max_events {
-                    limit_fields.push((
-                        entity_ecf::text("max_events"),
-                        entity_ecf::integer(n as i64),
-                    ));
-                }
-                if let Some(n) = limits.rate_limit {
-                    limit_fields.push((
-                        entity_ecf::text("rate_limit"),
-                        entity_ecf::integer(n as i64),
-                    ));
-                }
-                if !limit_fields.is_empty() {
+                let events_values: Vec<ciborium::Value> = match &options.events {
+                    None => vec![
+                        entity_ecf::text("created"),
+                        entity_ecf::text("updated"),
+                        entity_ecf::text("deleted"),
+                    ],
+                    Some(es) => es.iter().map(entity_ecf::text).collect(),
+                };
+                let mut params_map: Vec<(ciborium::Value, ciborium::Value)> = vec![
+                    (
+                        entity_ecf::text("events"),
+                        entity_ecf::Value::Array(events_values),
+                    ),
+                    (
+                        entity_ecf::text("deliver_to"),
+                        entity_ecf::Value::Map(vec![
+                            (entity_ecf::text("uri"), entity_ecf::text(&deliver_uri)),
+                            (entity_ecf::text("operation"), entity_ecf::text("receive")),
+                        ]),
+                    ),
+                    (
+                        entity_ecf::text("deliver_token"),
+                        entity_ecf::Value::Bytes(token_hash.to_bytes().to_vec()),
+                    ),
+                ];
+                // Amendment B.1 (SDK-EXT-OPS §3 v0.7 / EXTENSION-SUBSCRIPTION v3.14):
+                // omit the field when the default (false) is in effect so on-the-
+                // wire shape stays byte-identical to pre-v0.7 callers.
+                if options.include_payload {
                     params_map.push((
-                        entity_ecf::text("limits"),
-                        entity_ecf::Value::Map(limit_fields),
+                        entity_ecf::text("include_payload"),
+                        entity_ecf::bool_val(true),
                     ));
                 }
-            }
-            let params_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(params_map));
-            let params = match Entity::new("system/subscription/subscribe-params", params_data) {
-                Ok(e) => e,
-                Err(e) => {
-                    return Err(SdkError::HandlerError(format!(
-                        "build subscribe params: {}",
-                        e
-                    )));
+                // SubscribeOptions::limits → params.limits map. Per-field
+                // optional; engine decodes via decode_limits and falls
+                // back to per-cap None when a field is absent. Omit the
+                // whole `limits` key when no limit is set (matches Go's
+                // omitempty convention so the wire shape stays
+                // byte-identical for unlimited subscriptions).
+                if let Some(limits) = &options.limits {
+                    let mut limit_fields: Vec<(ciborium::Value, ciborium::Value)> = Vec::new();
+                    if let Some(n) = limits.max_duration_ms {
+                        limit_fields.push((
+                            entity_ecf::text("max_duration_ms"),
+                            entity_ecf::integer(n as i64),
+                        ));
+                    }
+                    if let Some(n) = limits.max_events {
+                        limit_fields.push((
+                            entity_ecf::text("max_events"),
+                            entity_ecf::integer(n as i64),
+                        ));
+                    }
+                    if let Some(n) = limits.rate_limit {
+                        limit_fields.push((
+                            entity_ecf::text("rate_limit"),
+                            entity_ecf::integer(n as i64),
+                        ));
+                    }
+                    if !limit_fields.is_empty() {
+                        params_map.push((
+                            entity_ecf::text("limits"),
+                            entity_ecf::Value::Map(limit_fields),
+                        ));
+                    }
                 }
-            };
+                let params_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(params_map));
+                let params = match Entity::new("system/subscription/subscribe-params", params_data)
+                {
+                    Ok(e) => e,
+                    Err(e) => {
+                        return Err(SdkError::HandlerError(format!(
+                            "build subscribe params: {}",
+                            e
+                        )));
+                    }
+                };
 
-            // Dispatch through `system/subscription:subscribe`. We go
-            // direct through `make_execute_fn` here (rather than the
-            // public `execute`) so we can seed the `included` map with
-            // the delivery-token entity, which the subscription handler
-            // requires (spec §3.1).
-            let mut included = std::collections::HashMap::new();
-            included.insert(token_hash, token_entity);
-            let local_identity = shared.identity_hash;
-            // Present the peer's owner self-cap as the caller capability for
-            // LOCAL subscriptions. The subscription handler's include_payload
-            // authorization (EXTENSION-SUBSCRIPTION §2.3) verifies the caller's
-            // cap covers `tree:get` on the subscribed resource before it will
-            // bundle entity content; with no cap presented, even a peer
-            // subscribing to its own tree gets `403 payload_unauthorized`.
-            // The owner self-cap covers the peer's own tree, so local
-            // payload subscriptions work out of the box.
-            //
-            // Cross-peer stays `None`: the local owner cap is local-rooted and
-            // the remote would reject it for the `subscribe` op (breaking the
-            // receiver-rooted connection-grant fallback). Cross-peer
-            // include_payload needs a remote-honored `tree:get` grant supplied
-            // by the caller — the follow-helper capability path.
-            let caller_cap = if remote_pid.is_none() {
-                Some(owner_cap.clone())
-            } else {
-                None
-            };
-
-            // ⛔ **And it goes in `opts.capability`, not only in the propagated
-            // field, because §6.8 row 1 reads the PRINCIPAL (0.8.3.1).** The
-            // owner self-cap is precisely what §6.8 calls *"a standing
-            // capability a principal armed for this handler"* — the peer
-            // arming its own authority for a dispatch it is making on its own
-            // behalf. The propagated `caller_capability` beside it is
-            // attribution and stays for the history pathway; it is no longer
-            // what the §2.3 read-auth check consults.
-            //
-            // ⚠ **The field moved; the intent did not.** The paragraph above
-            // has always said the cap is presented *so the include_payload
-            // check passes* — before the row-1 unit that check read the
-            // attribution field, which is exactly the conflation §6.8 names.
-            // `l1_subscribe_with_payload_bundles_the_changed_entity` fails if
-            // this is dropped; `l1_subscribe_hashes_only_by_default` is the
-            // control that fails if presenting it authorizes more than the
-            // payload bundle.
-            let opts = ExecuteOptions {
-                resource: Some(ResourceTarget {
-                    targets: vec![pattern.clone()],
-                    exclude: vec![],
-                }),
-                capability: if remote_pid.is_none() {
-                    owner_cap.to_entity().ok()
+                // Dispatch through `system/subscription:subscribe`. We go
+                // direct through `make_execute_fn` here (rather than the
+                // public `execute`) so we can seed the `included` map with
+                // the delivery-token entity, which the subscription handler
+                // requires (spec §3.1).
+                let mut included = std::collections::HashMap::new();
+                included.insert(token_hash, token_entity);
+                let local_identity = shared.identity_hash;
+                // Present the peer's owner self-cap as the caller capability for
+                // LOCAL subscriptions. The subscription handler's include_payload
+                // authorization (EXTENSION-SUBSCRIPTION §2.3) verifies the caller's
+                // cap covers `tree:get` on the subscribed resource before it will
+                // bundle entity content; with no cap presented, even a peer
+                // subscribing to its own tree gets `403 payload_unauthorized`.
+                // The owner self-cap covers the peer's own tree, so local
+                // payload subscriptions work out of the box.
+                //
+                // Cross-peer stays `None`: the local owner cap is local-rooted and
+                // the remote would reject it for the `subscribe` op (breaking the
+                // receiver-rooted connection-grant fallback). Cross-peer
+                // include_payload needs a remote-honored `tree:get` grant supplied
+                // by the caller — the follow-helper capability path.
+                let caller_cap = if remote_pid.is_none() {
+                    Some(owner_cap.clone())
                 } else {
                     None
-                },
-                ..Default::default()
-            };
-            let execute_fn = entity_peer::connection::make_execute_fn(
-                shared.clone(),
-                Some(local_identity),
-                included,
-                None,
-                caller_cap,
-                // The peer dispatching as itself, not as a deputy (§5.2 D1).
-                entity_peer::connection::DispatchCeiling::PeerRoot,
-            );
-            // Local: dispatch to bare `system/subscription` (local engine).
-            // Cross-peer: dispatch to `entity://{remote}/system/subscription`
-            // so the connection pool routes to the remote engine.
-            let subscribe_target = match &remote_pid {
-                Some(pid) => format!("entity://{}/system/subscription", pid),
-                None => "system/subscription".to_string(),
-            };
-            let result = execute_fn(subscribe_target, "subscribe".into(), params, opts).await;
+                };
 
-            let result = match result {
-                Ok(r) if r.status == 200 => r,
-                Ok(r) => {
-                    // Preserve substrate `code` + `message` from the
-                    // `system/protocol/error` body (e.g., B2 returns
-                    // `sensitive_path` with the operator-class explanation).
-                    // Falling back to the synthetic "subscribe: <pattern>"
-                    // string here loses Ruling 1's reason vocabulary.
-                    return Err(SdkError::from_handler_result(
-                        &r,
-                        format!("subscribe: {}", pattern),
-                    )
-                    .unwrap_or_else(|| {
-                        SdkError::HandlerError(format!("unexpected status {}", r.status))
-                    }));
-                }
-                Err(e) => {
-                    return Err(SdkError::HandlerError(e.to_string()));
-                }
-            };
+                // ⛔ **And it goes in `opts.capability`, not only in the propagated
+                // field, because §6.8 row 1 reads the PRINCIPAL (0.8.3.1).** The
+                // owner self-cap is precisely what §6.8 calls *"a standing
+                // capability a principal armed for this handler"* — the peer
+                // arming its own authority for a dispatch it is making on its own
+                // behalf. The propagated `caller_capability` beside it is
+                // attribution and stays for the history pathway; it is no longer
+                // what the §2.3 read-auth check consults.
+                //
+                // ⚠ **The field moved; the intent did not.** The paragraph above
+                // has always said the cap is presented *so the include_payload
+                // check passes* — before the row-1 unit that check read the
+                // attribution field, which is exactly the conflation §6.8 names.
+                // `l1_subscribe_with_payload_bundles_the_changed_entity` fails if
+                // this is dropped; `l1_subscribe_hashes_only_by_default` is the
+                // control that fails if presenting it authorizes more than the
+                // payload bundle.
+                let opts = ExecuteOptions {
+                    resource: Some(ResourceTarget {
+                        targets: vec![pattern.clone()],
+                        exclude: vec![],
+                    }),
+                    capability: if remote_pid.is_none() {
+                        owner_cap.to_entity().ok()
+                    } else {
+                        None
+                    },
+                    ..Default::default()
+                };
+                let execute_fn = entity_peer::connection::make_execute_fn(
+                    shared.clone(),
+                    Some(local_identity),
+                    included,
+                    None,
+                    caller_cap,
+                    // The peer dispatching as itself, not as a deputy (§5.2 D1).
+                    entity_peer::connection::DispatchCeiling::PeerRoot,
+                );
+                // Local: dispatch to bare `system/subscription` (local engine).
+                // Cross-peer: dispatch to `entity://{remote}/system/subscription`
+                // so the connection pool routes to the remote engine.
+                let subscribe_target = match &remote_pid {
+                    Some(pid) => format!("entity://{}/system/subscription", pid),
+                    None => "system/subscription".to_string(),
+                };
+                let result = execute_fn(subscribe_target, "subscribe".into(), params, opts).await;
 
-            let subscription_id = match parse_subscription_id(&result.result) {
-                Some(id) => id,
-                None => {
-                    return Err(SdkError::HandlerError(
-                        "subscribe result missing subscription_id".into(),
-                    ));
-                }
-            };
+                let result = match result {
+                    Ok(r) if r.status == 200 => r,
+                    Ok(r) => {
+                        // Preserve substrate `code` + `message` from the
+                        // `system/protocol/error` body (e.g., B2 returns
+                        // `sensitive_path` with the operator-class explanation).
+                        // Falling back to the synthetic "subscribe: <pattern>"
+                        // string here loses Ruling 1's reason vocabulary.
+                        return Err(SdkError::from_handler_result(
+                            &r,
+                            format!("subscribe: {}", pattern),
+                        )
+                        .unwrap_or_else(|| {
+                            SdkError::HandlerError(format!("unexpected status {}", r.status))
+                        }));
+                    }
+                    Err(e) => {
+                        return Err(SdkError::HandlerError(e.to_string()));
+                    }
+                };
 
-            Ok(L1SubscriptionHandle {
-                subscription_id,
-                shared,
-                registered,
-                delivery_grant: token_hash,
-                remote_pid,
+                let subscription_id = match parse_subscription_id(&result.result) {
+                    Some(id) => id,
+                    None => {
+                        return Err(SdkError::HandlerError(
+                            "subscribe result missing subscription_id".into(),
+                        ));
+                    }
+                };
+
+                Ok(L1SubscriptionHandle {
+                    subscription_id,
+                    shared,
+                    registered,
+                    delivery_grant: token_hash,
+                    remote_pid,
+                })
             })
+            .await;
+            let handle = out?;
+            kept.map_err(|e| subscribe_not_kept(&e))?;
+            Ok(handle)
         }
     }
 
@@ -1018,101 +1019,108 @@ impl PeerContext {
         peer.start_engines(&self.peer_shared());
         let shared = self.peer_shared();
 
-        // Mint a delivery grant authorizing `system/inbox:receive` at
-        // `deliver_uri` (synchronous — avoids capturing &Keypair across await).
-        let mint_result = mint_delivery_grant(
-            peer.keypair()
-                .as_ed25519()
-                .expect("entity-sdk peers are Ed25519-only"),
-            &deliver_uri,
-            delivering_engine_identity(&shared, remote_pid.as_deref()),
-            peer.content_store(),
-            peer.location_index(),
-        );
-
         async move {
-            let (token_entity, token_hash) = mint_result?;
+            // Mint a delivery grant authorizing `system/inbox:receive` at
+            // `deliver_uri`. ⛔ K-56: in the subscribe's write scope, so the
+            // remote send's `commit_now` keeps its issuance record before the
+            // frame leaves (-K §5.1).
+            let (out, kept) = entity_store::scope::run(async move {
+                let (token_entity, token_hash) = mint_delivery_grant(
+                    shared
+                        .keypair
+                        .as_ed25519()
+                        .expect("entity-sdk peers are Ed25519-only"),
+                    &deliver_uri,
+                    delivering_engine_identity(&shared, remote_pid.as_deref()),
+                    &shared.content_store,
+                    &shared.location_index,
+                )?;
 
-            // §2.2 vocabulary — the raw path takes the same names and owes the
-            // same check; validating only the typed entry point would leave the
-            // gap open for every caller that reaches for `subscribe_raw`.
-            validate_event_vocabulary(&events)?;
-            let events_values: Vec<ciborium::Value> = if events.is_empty() {
-                vec![
-                    entity_ecf::text("created"),
-                    entity_ecf::text("updated"),
-                    entity_ecf::text("deleted"),
-                ]
-            } else {
-                events.iter().map(entity_ecf::text).collect()
-            };
-            let params_map: Vec<(ciborium::Value, ciborium::Value)> = vec![
-                (
-                    entity_ecf::text("deliver_to"),
-                    entity_ecf::Value::Map(vec![
-                        (entity_ecf::text("operation"), entity_ecf::text("receive")),
-                        (entity_ecf::text("uri"), entity_ecf::text(&deliver_uri)),
-                    ]),
-                ),
-                (
-                    entity_ecf::text("deliver_token"),
-                    entity_ecf::Value::Bytes(token_hash.to_bytes().to_vec()),
-                ),
-                (
-                    entity_ecf::text("events"),
-                    entity_ecf::Value::Array(events_values),
-                ),
-            ];
-            let params_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(params_map));
-            let params = Entity::new("system/subscription/subscribe-params", params_data)
-                .map_err(|e| SdkError::HandlerError(format!("build subscribe params: {e}")))?;
+                // §2.2 vocabulary — the raw path takes the same names and owes the
+                // same check; validating only the typed entry point would leave the
+                // gap open for every caller that reaches for `subscribe_raw`.
+                validate_event_vocabulary(&events)?;
+                let events_values: Vec<ciborium::Value> = if events.is_empty() {
+                    vec![
+                        entity_ecf::text("created"),
+                        entity_ecf::text("updated"),
+                        entity_ecf::text("deleted"),
+                    ]
+                } else {
+                    events.iter().map(entity_ecf::text).collect()
+                };
+                let params_map: Vec<(ciborium::Value, ciborium::Value)> = vec![
+                    (
+                        entity_ecf::text("deliver_to"),
+                        entity_ecf::Value::Map(vec![
+                            (entity_ecf::text("operation"), entity_ecf::text("receive")),
+                            (entity_ecf::text("uri"), entity_ecf::text(&deliver_uri)),
+                        ]),
+                    ),
+                    (
+                        entity_ecf::text("deliver_token"),
+                        entity_ecf::Value::Bytes(token_hash.to_bytes().to_vec()),
+                    ),
+                    (
+                        entity_ecf::text("events"),
+                        entity_ecf::Value::Array(events_values),
+                    ),
+                ];
+                let params_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(params_map));
+                let params = Entity::new("system/subscription/subscribe-params", params_data)
+                    .map_err(|e| SdkError::HandlerError(format!("build subscribe params: {e}")))?;
 
-            let mut included = std::collections::HashMap::new();
-            included.insert(token_hash, token_entity);
-            let opts = ExecuteOptions {
-                resource: Some(ResourceTarget {
-                    targets: vec![pattern.clone()],
-                    exclude: vec![],
-                }),
-                ..Default::default()
-            };
-            let local_identity = shared.identity_hash;
-            let execute_fn = entity_peer::connection::make_execute_fn(
-                shared.clone(),
-                Some(local_identity),
-                included,
-                None,
-                None,
-                // The peer dispatching as itself, not as a deputy (§5.2 D1).
-                entity_peer::connection::DispatchCeiling::PeerRoot,
-            );
-            let subscribe_target = match &remote_pid {
-                Some(pid) => format!("entity://{}/system/subscription", pid),
-                None => "system/subscription".to_string(),
-            };
-            let result = execute_fn(subscribe_target, "subscribe".into(), params, opts).await;
-            let result = match result {
-                Ok(r) if r.status == 200 => r,
-                Ok(r) => {
-                    return Err(SdkError::from_handler_result(
-                        &r,
-                        format!("subscribe_raw: {pattern}"),
-                    )
-                    .unwrap_or_else(|| {
-                        SdkError::HandlerError(format!("unexpected status {}", r.status))
-                    }));
-                }
-                Err(e) => return Err(SdkError::HandlerError(e.to_string())),
-            };
-            let subscription_id = parse_subscription_id(&result.result).ok_or_else(|| {
-                SdkError::HandlerError("subscribe_raw result missing subscription_id".into())
-            })?;
-            Ok(RawSubscriptionHandle {
-                subscription_id,
-                shared,
-                remote_pid,
-                delivery_grant: token_hash,
+                let mut included = std::collections::HashMap::new();
+                included.insert(token_hash, token_entity);
+                let opts = ExecuteOptions {
+                    resource: Some(ResourceTarget {
+                        targets: vec![pattern.clone()],
+                        exclude: vec![],
+                    }),
+                    ..Default::default()
+                };
+                let local_identity = shared.identity_hash;
+                let execute_fn = entity_peer::connection::make_execute_fn(
+                    shared.clone(),
+                    Some(local_identity),
+                    included,
+                    None,
+                    None,
+                    // The peer dispatching as itself, not as a deputy (§5.2 D1).
+                    entity_peer::connection::DispatchCeiling::PeerRoot,
+                );
+                let subscribe_target = match &remote_pid {
+                    Some(pid) => format!("entity://{}/system/subscription", pid),
+                    None => "system/subscription".to_string(),
+                };
+                let result = execute_fn(subscribe_target, "subscribe".into(), params, opts).await;
+                let result = match result {
+                    Ok(r) if r.status == 200 => r,
+                    Ok(r) => {
+                        return Err(SdkError::from_handler_result(
+                            &r,
+                            format!("subscribe_raw: {pattern}"),
+                        )
+                        .unwrap_or_else(|| {
+                            SdkError::HandlerError(format!("unexpected status {}", r.status))
+                        }));
+                    }
+                    Err(e) => return Err(SdkError::HandlerError(e.to_string())),
+                };
+                let subscription_id = parse_subscription_id(&result.result).ok_or_else(|| {
+                    SdkError::HandlerError("subscribe_raw result missing subscription_id".into())
+                })?;
+                Ok(RawSubscriptionHandle {
+                    subscription_id,
+                    shared,
+                    remote_pid,
+                    delivery_grant: token_hash,
+                })
             })
+            .await;
+            let handle = out?;
+            kept.map_err(|e| subscribe_not_kept(&e))?;
+            Ok(handle)
         }
     }
 }
@@ -1545,6 +1553,18 @@ fn delivering_engine_identity(shared: &Arc<PeerShared>, remote_pid: Option<&str>
             shared.identity_hash
         }
     }
+}
+
+/// A subscribe whose writes were not kept: the store's `(status, code)`
+/// (`507 storage_full` / `500 storage_error`), so the pair survives.
+fn subscribe_not_kept(e: &entity_store::StoreError) -> SdkError {
+    let (status, code) = entity_handler::store_refusal(e);
+    SdkError::from_status(
+        status,
+        Some(code.into()),
+        format!("subscribe not kept: {e}"),
+    )
+    .unwrap_or_else(|| SdkError::HandlerError(format!("subscribe not kept: {e}")))
 }
 
 fn mint_delivery_grant(
@@ -2066,6 +2086,146 @@ mod tests {
     // a symmetric (rendezvous) establishment so the acceptor holds the §6.5(b)
     // reciprocal reentry grant, plus B's engines started. This test asserts
     // only the subscribe/unsubscribe surface, so it uses a plain dial.
+
+    /// ⛔ K-56: a cross-peer subscribe's delivery grant is minted in the
+    /// subscribe's write scope, so its issuance record is kept before the
+    /// frame carrying the token leaves (-K §5.1). Driven through `subscribe_at`
+    /// over a content store that enlists a fake deferred commit on every scoped
+    /// put: refused for quota, the subscribe is `(507, storage_full)` and B
+    /// holds nothing. Minted unscoped, nothing waited and B accepted it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cross_peer_subscribe_keeps_its_token_record_before_the_token_leaves() {
+        use entity_peer::transport::{MemoryConnector, MemoryListener, MemoryTransportRegistry};
+        use entity_peer::PeerConfig;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct RefusingCommit {
+            refuse: AtomicBool,
+            commits: AtomicUsize,
+        }
+        impl entity_store::scope::Deferred for RefusingCommit {
+            fn commit(
+                &self,
+                _scope: entity_store::scope::ScopeId,
+            ) -> entity_store::scope::CommitFuture {
+                self.commits.fetch_add(1, Ordering::SeqCst);
+                let refuse = self.refuse.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    if refuse {
+                        Err(entity_store::StoreError::Full("storage_full: quota".into()))
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+            fn discard(&self, _scope: entity_store::scope::ScopeId) {}
+        }
+        struct DeferredContent {
+            inner: entity_store::MemoryContentStore,
+            deferred: Arc<RefusingCommit>,
+        }
+        impl entity_store::ContentStore for DeferredContent {
+            fn put(&self, entity: Entity) -> Result<Hash, entity_store::StoreError> {
+                let d: Arc<dyn entity_store::scope::Deferred> = self.deferred.clone();
+                entity_store::scope::enlist(&d);
+                self.inner.put(entity)
+            }
+            fn get(&self, hash: &Hash) -> Option<Entity> {
+                self.inner.get(hash)
+            }
+            fn has(&self, hash: &Hash) -> bool {
+                self.inner.has(hash)
+            }
+            fn remove(&self, hash: &Hash) -> bool {
+                self.inner.remove(hash)
+            }
+            fn len(&self) -> usize {
+                self.inner.len()
+            }
+        }
+
+        let reg = MemoryTransportRegistry::new();
+        let open_cfg = || PeerConfig {
+            debug_open_grants: true,
+            ..PeerConfig::default()
+        };
+        let commit = Arc::new(RefusingCommit::default());
+        let ctx_a = PeerContextBuilder::new()
+            .generate_keypair()
+            .config(open_cfg())
+            .connector(Arc::new(MemoryConnector::new(reg.clone())))
+            .content_store(Arc::new(DeferredContent {
+                inner: entity_store::MemoryContentStore::new(),
+                deferred: commit.clone(),
+            }))
+            .build()
+            .expect("ctx_a build");
+        let ctx_b = PeerContextBuilder::new()
+            .generate_keypair()
+            .config(open_cfg())
+            .connector(Arc::new(MemoryConnector::new(reg.clone())))
+            .build()
+            .expect("ctx_b build");
+        let b_pid = ctx_b.peer_id().to_string();
+        let listener =
+            MemoryListener::bind(b_pid.clone(), reg.clone()).expect("bind MemoryListener");
+        let b_shared = ctx_b.peer_shared();
+        let server_task = tokio::spawn(async move {
+            let _ = entity_peer::server::run(listener, b_shared).await;
+        });
+        ctx_a
+            .connect_to(&format!("memory://{b_pid}"))
+            .await
+            .expect("connect_to should succeed");
+
+        // Control: kept, the subscribe reaches B, and its writes were scoped.
+        commit.commits.store(0, Ordering::SeqCst);
+        let handle = ctx_a
+            .subscribe_at(b_pid.clone(), format!("/{b_pid}/app/k56/ok/*"), |_ev| {})
+            .await
+            .expect("control: a subscribe whose commit succeeds");
+        assert!(
+            commit.commits.load(Ordering::SeqCst) >= 1,
+            "K-56: the delivery grant was minted outside any scope, so nothing \
+             kept its record before the token left"
+        );
+        assert_eq!(ctx_b.list_subscriptions().len(), 1, "control: B holds it");
+        drop(handle);
+
+        // Refused: no token leaves whose record was not kept.
+        let before = ctx_b.list_subscriptions().len();
+        commit.refuse.store(true, Ordering::SeqCst);
+        let refused = ctx_a
+            .subscribe_at(
+                b_pid.clone(),
+                format!("/{b_pid}/app/k56/refused/*"),
+                |_ev| {},
+            )
+            .await;
+        commit.refuse.store(false, Ordering::SeqCst);
+        // The PAIR: a transport error (which demotes B) is a bare string.
+        match &refused {
+            Err(SdkError::Internal { status, code, .. }) => assert_eq!(
+                (*status, code.as_deref()),
+                (507, Some("storage_full")),
+                "a refused commit is the store's answer"
+            ),
+            other => panic!(
+                "K-56: a subscribe whose token record was not kept must be \
+                 (507, storage_full), not sent and not a transport error: {other:?}"
+            ),
+        }
+        assert!(
+            ctx_b
+                .list_subscriptions()
+                .iter()
+                .all(|s| !s.pattern.contains("/app/k56/refused/")),
+            "B accepted a token whose issuance record A never kept (had {before})"
+        );
+        server_task.abort();
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

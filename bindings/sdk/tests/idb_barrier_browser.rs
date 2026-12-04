@@ -62,6 +62,38 @@ async fn a_dispatched_put_and_remove_answer_only_once_on_disk() {
     assert!(ctx.get(&path).await.expect("get").is_none());
 }
 
+/// ⛔ **Boot is one write scope** (`PLAN-2026-11-18-a` step 1): a peer built
+/// over IndexedDB writes its identity, seed policy, owner cap and trie root,
+/// and **none of it outside a scope**. Exact, on this thread: the browser
+/// test is single-threaded, and the global counter is not (K-50). Then the
+/// boot is on disk when the build returns, with nothing left queued.
+#[wasm_bindgen_test]
+async fn a_boot_over_indexeddb_writes_nothing_outside_a_scope() {
+    let name = format!("sdk-boot-scope-{}", js_sys::Math::random());
+    let before = entity_store::scope::unscoped_writes_on_this_thread();
+    let ctx = PeerContextBuilder::new()
+        .generate_keypair()
+        .idb(name)
+        .build_async()
+        .await
+        .expect("a peer over IndexedDB");
+    assert_eq!(
+        entity_store::scope::unscoped_writes_on_this_thread() - before,
+        0,
+        "the boot wrote outside any scope"
+    );
+    let store = ctx.idb_checkpoint().expect("built over IndexedDB");
+    let h = store.health();
+    assert_eq!(
+        h.pending_count, 0,
+        "the build returned with its boot still queued"
+    );
+    assert!(
+        h.last_flushed_seq >= store.seq(),
+        "the build returned before its boot was kept"
+    );
+}
+
 /// A rollback writes the restored value, so it answers once that is on disk
 /// too: it dispatches through `make_execute_fn`, whose scope commits first.
 #[wasm_bindgen_test]

@@ -1,3 +1,6 @@
+// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+#![allow(clippy::disallowed_methods)]
+
 use super::*;
 use entity_capability::{canonicalize, CapabilityToken, GrantEntry, Granter, IdScope, PathScope};
 use entity_crypto::Keypair;
@@ -3422,5 +3425,86 @@ async fn request_whose_record_write_fails_delivers_no_token() {
         li.list(&format!("/{pid}/system/capability/issued/"))
             .is_empty(),
         "and no record is bound"
+    );
+}
+
+/// ⛔ **A restricting policy entry that is held and cannot be read is not an
+/// absent one** (F98's fail-open shape, reached by a failed read;
+/// PLAN-2026-11-18-a step 3). A wide `default` entry (tree:get + tree:put)
+/// and a narrow entry for this author (tree:get only); the author's entry
+/// is made unreadable; the author requests tree:put. Read with `get`, the
+/// entry was `None`, the walk fell through to `default`, and the request
+/// MINTED a token the author's own entry forbids. Now `(500, storage_error)`,
+/// and nothing is minted.
+#[tokio::test]
+async fn an_unreadable_restricting_policy_entry_is_a_storage_error_not_the_wider_default() {
+    let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    let store: Arc<dyn ContentStore> = cold.clone();
+    let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+    let kp = Keypair::generate();
+    let identity_entity = kp.peer_entity().unwrap();
+    let identity_hash = Hash::compute(entity_crypto::TYPE_PEER, &identity_entity.data);
+    let pid = kp.peer_id().as_str().to_string();
+    let handler = CapabilityHandler::new(
+        store.clone(),
+        li.clone(),
+        pid.clone(),
+        identity_hash,
+        identity_entity,
+        entity_crypto::IdentityKeypair::Ed25519(kp.clone_inner()),
+    );
+    let author = caller_author_hash();
+    let author_hex = hex_of(&author);
+    let grant = |op: &str| GrantEntry {
+        readable: true,
+        handlers: PathScope::new(vec!["system/tree".into()]),
+        resources: PathScope::new(vec![canonicalize("data/*", &pid)]),
+        operations: IdScope::new(vec![op.into()]),
+        peers: None,
+        constraints: None,
+        allowances: None,
+    };
+    for (pattern, grants) in [
+        ("default", vec![grant("get"), grant("put")]),
+        (author_hex.as_str(), vec![grant("get")]),
+    ] {
+        let cfg = make_ctx(
+            "configure",
+            policy_entry_params(pattern, &grants),
+            None,
+            identity_hash,
+            None,
+        );
+        assert_eq!(handler.handle(&cfg).await.unwrap().status, STATUS_OK);
+    }
+    let req = || {
+        make_ctx(
+            "request",
+            request_params(&[grant("put")]),
+            Some(wide_caller_cap(identity_hash)),
+            author,
+            None,
+        )
+    };
+    // Control: the author's own entry is the ceiling, and it refuses `put`.
+    assert_eq!(
+        handler.handle(&req()).await.unwrap().status,
+        STATUS_FORBIDDEN,
+        "control: the narrow entry refuses tree:put"
+    );
+    let entry = li
+        .get(&format!("/{pid}/system/capability/policy/{author_hex}"))
+        .expect("the author's entry is bound");
+    cold.make_unreadable(entry);
+    let res = handler.handle(&req()).await.unwrap();
+    let code = entity_handler::decode_error_entity(&res.result).and_then(|(c, _)| c);
+    assert_eq!(
+        (res.status, code.as_deref()),
+        (500, Some("storage_error")),
+        "an unreadable restricting entry lapsed into the wider default"
+    );
+    assert!(
+        res.included.is_empty(),
+        "nothing is minted on a failed read"
     );
 }

@@ -672,6 +672,9 @@ impl ContentStore for OpfsContentStore {
     /// (OPFS reads are synchronous in a worker, so there is no cold miss here),
     /// and re-hashed. A large body that cannot be produced is `None` here and
     /// `Err` from [`load`](ContentStore::load).
+    // step 5 deletes: this store's own synchronous `get`; its in-memory tier
+    // is a `MemoryContentStore`, whose `get` is a map read.
+    #[allow(clippy::disallowed_methods)]
     fn get(&self, hash: &Hash) -> Option<Entity> {
         if let Some(e) = self.small.get(hash) {
             return Some(e);
@@ -681,6 +684,9 @@ impl ContentStore for OpfsContentStore {
 
     /// ⛔ `Err` is held-and-unreadable, never absence (W-B6): the default
     /// (`Ok(get)`) answered a failed read as *not held*.
+    // step 5: the in-memory tier is a `MemoryContentStore`, whose `get` is a
+    // map read that neither waits nor fails; a body off memory is read below.
+    #[allow(clippy::disallowed_methods)]
     fn load<'a>(&'a self, hash: &'a Hash) -> LoadFuture<'a> {
         let result = match self.small.get(hash) {
             Some(e) => Ok(Some(e)),
@@ -906,6 +912,23 @@ impl LocationIndex for OpfsLocationIndex {
         self.memory.compare_and_create(path, new_hash)?;
         self.note_journal("compare_and_create", path, self.append_set(path, &new_hash));
         Ok(())
+    }
+
+    fn lookup<'a>(&'a self, path: &'a str) -> crate::IndexFuture<'a, Option<Hash>> {
+        self.memory.lookup(path)
+    }
+
+    fn probe<'a>(&'a self, path: &'a str) -> crate::IndexFuture<'a, bool> {
+        self.memory.probe(path)
+    }
+
+    fn scan<'a>(
+        &'a self,
+        prefix: &'a str,
+        after: Option<&'a str>,
+        limit: usize,
+    ) -> crate::IndexFuture<'a, crate::ScanPage> {
+        self.memory.scan(prefix, after, limit)
     }
 }
 

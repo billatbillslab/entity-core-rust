@@ -34,4 +34,5 @@ wasm-bindgen-futures = "0.4"
 # string — the fixture class that reddened a whole suite at `0.8.2.29`.
 entity-crypto.workspace = true
 entity-types.workspace = true
+entity-store = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }

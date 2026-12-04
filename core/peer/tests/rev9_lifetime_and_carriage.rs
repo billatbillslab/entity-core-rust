@@ -30,6 +30,8 @@
 //! with non-empty grants. That is go's
 //! `security.carriage_operator_chain_signatures_bound_nowhere`.
 
+// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+#![allow(clippy::disallowed_methods)]
 #![cfg(feature = "capability-handler")]
 
 use entity_capability::{GrantEntry, IdScope, PathScope};

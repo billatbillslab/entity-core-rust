@@ -32,6 +32,8 @@
 //! is not sufficient on a peer with a `system/capability:request` handler,
 //! because `request` mints a **root**.
 
+// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+#![allow(clippy::disallowed_methods)]
 #![cfg(feature = "capability-handler")]
 
 use std::sync::Arc;

@@ -332,6 +332,11 @@ pub struct PeerShared {
     pub identity_hash: entity_hash::Hash,
     pub content_store: Arc<dyn ContentStore>,
     pub location_index: Arc<dyn LocationIndex>,
+    /// ⛔ **The write pipeline** (K-54 (b)): the same object as
+    /// `location_index`, typed for what a write runs above the store — the
+    /// Phase-1 consumers with a context, keepers, arrival passes. Readers take
+    /// `location_index`; a writer that attributes its write takes this.
+    pub pipeline: Arc<dyn entity_store::WritePipeline>,
     pub handler_registry: Arc<HandlerRegistry>,
     pub tree: Arc<TreeHandler>,
     pub config: PeerConfig,
@@ -444,6 +449,7 @@ pub struct Peer {
     identity_hash: entity_hash::Hash,
     content_store: Arc<dyn ContentStore>,
     location_index: Arc<dyn LocationIndex>,
+    pipeline: Arc<dyn entity_store::WritePipeline>,
     handler_registry: Arc<HandlerRegistry>,
     tree: Arc<TreeHandler>,
     config: PeerConfig,
@@ -543,6 +549,12 @@ impl Peer {
         &self.location_index
     }
 
+    /// The write pipeline: the same object as [`Peer::location_index`], typed
+    /// for an attributed write (K-54 (b)).
+    pub fn pipeline(&self) -> &Arc<dyn entity_store::WritePipeline> {
+        &self.pipeline
+    }
+
     /// The IndexedDB write-behind checkpoint handle, present only when the peer
     /// was built with `PeerBuilder::idb()`. Returns `None` for every other
     /// backend (memory, SQLite, OPFS — those are flush-on-write or ephemeral).
@@ -603,6 +615,7 @@ impl Peer {
             identity_hash: self.identity_hash,
             content_store: self.content_store.clone(),
             location_index: self.location_index.clone(),
+            pipeline: self.pipeline.clone(),
             handler_registry: self.handler_registry.clone(),
             tree: self.tree.clone(),
             config: self.config.clone(),
@@ -1023,7 +1036,7 @@ impl Peer {
         let shared = self.shared();
         let engine = published_root::PublishRootEngine::new(
             shared.content_store.clone(),
-            shared.location_index.clone(),
+            shared.pipeline.clone(),
             shared.keypair.clone_identity(),
             shared.peer_id.as_str().to_string(),
             shared.identity_hash,
@@ -1048,7 +1061,7 @@ impl Peer {
         let shared = self.shared();
         let engine = published_root::PublishRootEngine::new(
             shared.content_store.clone(),
-            shared.location_index.clone(),
+            shared.pipeline.clone(),
             shared.keypair.clone_identity(),
             shared.peer_id.as_str().to_string(),
             shared.identity_hash,
@@ -1760,6 +1773,8 @@ impl PeerBuilder {
             }),
         ));
         let notifying_li: Arc<dyn LocationIndex> = emit_dispatcher.clone();
+        // The same object, typed as the pipeline (K-54 (b)).
+        let pipeline: Arc<dyn entity_store::WritePipeline> = emit_dispatcher.clone();
         // ⛔ **A retention ends when its authority is no longer bound, however
         // that happens** (companion DRAFT 9 item 6): a plain `tree:put` removal
         // or replacement of a stored authority's binding ends its retention at
@@ -1774,7 +1789,7 @@ impl PeerBuilder {
 
         let tree = Arc::new(TreeHandler::new(
             content_store.clone(),
-            notifying_li.clone(),
+            pipeline.clone(),
             peer_id.to_string(),
         ));
         let handler_registry = Arc::new(HandlerRegistry::new());
@@ -1965,7 +1980,7 @@ impl PeerBuilder {
             let continuation = Arc::new(
                 entity_continuation::ContinuationHandler::new(
                     content_store.clone(),
-                    notifying_li.clone(),
+                    pipeline.clone(),
                     pid.clone(),
                 )
                 .with_retentions(retentions.clone()),
@@ -1985,7 +2000,7 @@ impl PeerBuilder {
             let sub_engine = Arc::new(
                 entity_subscription::engine::Engine::new(
                     content_store.clone(),
-                    notifying_li.clone(),
+                    pipeline.clone(),
                     pid.clone(),
                 )
                 .with_retentions(retentions.clone()),
@@ -2049,7 +2064,7 @@ impl PeerBuilder {
         {
             let revision_handler = Arc::new(entity_revision::RevisionHandler::new(
                 content_store.clone(),
-                notifying_li.clone(),
+                pipeline.clone(),
                 pid.clone(),
             ));
             handler_registry.register(revision_handler.clone());
@@ -2083,7 +2098,7 @@ impl PeerBuilder {
         #[cfg(feature = "compute")]
         let compute_engine = Arc::new(entity_compute::engine::ComputeEngine::new(
             content_store.clone(),
-            notifying_li.clone(),
+            pipeline.clone(),
             pid.clone(),
             identity_hash,
         ));
@@ -2720,7 +2735,7 @@ impl PeerBuilder {
         let network_handler = {
             let handler = Arc::new(entity_network::NetworkHandler::new(
                 content_store.clone(),
-                notifying_li.clone(),
+                pipeline.clone(),
                 pid.clone(),
             ));
             handler_registry.register(handler.clone());
@@ -3009,7 +3024,7 @@ impl PeerBuilder {
         #[cfg(feature = "clock")]
         let clock_engine = Arc::new(entity_clock::engine::ClockEngine::new(
             content_store.clone(),
-            notifying_li.clone(),
+            pipeline.clone(),
             identity_hash,
             pid.clone(),
         ));
@@ -3017,14 +3032,14 @@ impl PeerBuilder {
         #[cfg(feature = "revision")]
         let revision_engine = Arc::new(entity_revision::engine::RevisionEngine::new(
             content_store.clone(),
-            notifying_li.clone(),
+            pipeline.clone(),
             pid.clone(),
         ));
 
         #[cfg(feature = "history")]
         let history_engine = Arc::new(entity_history::engine::HistoryEngine::new(
             content_store.clone(),
-            notifying_li.clone(),
+            pipeline.clone(),
             pid.clone(),
             identity_hash,
         ));
@@ -3054,7 +3069,7 @@ impl PeerBuilder {
         // (EXTENSION-TREE §3.4, SYSTEM-COMPOSITION §2.2).
         let root_tracker = Arc::new(entity_tree::root_tracker::RootTrackerEngine::new(
             content_store.clone(),
-            notifying_li.clone(),
+            pipeline.clone(),
             pid.clone(),
         ));
         root_tracker.bootstrap();
@@ -3068,7 +3083,7 @@ impl PeerBuilder {
             let hook = Arc::new(published_root::PublishRootHook::new(
                 published_root::PublishRootEngine::new(
                     content_store.clone(),
-                    notifying_li.clone(),
+                    pipeline.clone(),
                     keypair.clone_identity(),
                     pid.clone(),
                     identity_hash,
@@ -3093,7 +3108,7 @@ impl PeerBuilder {
         {
             let config_coord = Arc::new(entity_revision::engine::ConfigCoordinationHook::new(
                 content_store.clone(),
-                notifying_li.clone(),
+                pipeline.clone(),
                 pid.clone(),
             ));
             emit_dispatcher.register_hook(config_coord);
@@ -3245,6 +3260,7 @@ impl PeerBuilder {
             identity_hash,
             content_store,
             location_index: notifying_li,
+            pipeline,
             handler_registry,
             tree,
             config: self.config,
@@ -3601,6 +3617,10 @@ fn write_seed_policy_entry(
     Ok(())
 }
 
+// step 4: called only from the synchronous `PeerBuilder::build` (`pub`). A
+// grant it cannot read is not re-recorded, and root trust then refuses it
+// (-K §5.5): the fail-closed direction.
+#[allow(clippy::disallowed_methods)]
 fn create_handler_grant(
     bare_pattern: &str,
     scope: Vec<entity_capability::GrantEntry>,
@@ -3807,6 +3827,8 @@ pub enum PeerError {
 
 #[cfg(test)]
 mod tests {
+    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::transport::{Connector, Listener};
 
@@ -12601,6 +12623,8 @@ mod tests {
             &entity_crypto::PeerId::from("2Ksome-counterpart"),
             entity_capability::wall_clock_ms(),
         )
+        .await
+        .expect("a memory store reads")
         .grants;
 
         assert!(

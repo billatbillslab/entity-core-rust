@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use entity_entity::{canonical_deletion_marker_hash, Entity};
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::{ContentStore, LocationIndex, StoreError};
 
 /// EXTENSION-REVISION v3.1 §2.3 Amendment 4 — `merge-config.deletion_resolution`.
 /// Applies when the three-way merge classifies a (local, remote) pair as
@@ -265,8 +265,12 @@ pub fn normalize_merge_sides<'a>(
 /// `local` and `remote` are the two diverged snapshot bindings.
 /// `prefix` is used for conflict storage paths.
 /// `strategy_override` overrides per-path config lookup.
+///
+/// ⛔ **`Err` when a merge config or an entity whose type selects one cannot
+/// be READ** (PLAN-2026-11-18-a step 3, K-41): skipping it selected a
+/// different strategy, and the merge resolved paths by a rule nobody set.
 #[allow(clippy::too_many_arguments)]
-pub fn merge_snapshots(
+pub async fn merge_snapshots(
     ancestor: Option<&BTreeMap<String, Hash>>,
     local: &BTreeMap<String, Hash>,
     remote: &BTreeMap<String, Hash>,
@@ -277,7 +281,7 @@ pub fn merge_snapshots(
     _local_version: Hash,
     _remote_version: Hash,
     local_peer_id: &str,
-) -> MergeResult {
+) -> Result<MergeResult, StoreError> {
     // The pre-H-7 reading of a bare override, kept for the callers that carry
     // one without validating it (cherry-pick, revert): a value outside the
     // table falls to the cascade, as it always has.
@@ -297,12 +301,13 @@ pub fn merge_snapshots(
         _remote_version,
         local_peer_id,
     )
+    .await
 }
 
 /// [`merge_snapshots`] under a validated [`PerCallRule`] — H-7's two halves,
 /// each outranking every step of §5.1 for this merge only.
 #[allow(clippy::too_many_arguments)]
-pub fn merge_snapshots_with_rule(
+pub async fn merge_snapshots_with_rule(
     ancestor: Option<&BTreeMap<String, Hash>>,
     local: &BTreeMap<String, Hash>,
     remote: &BTreeMap<String, Hash>,
@@ -313,7 +318,7 @@ pub fn merge_snapshots_with_rule(
     _local_version: Hash,
     _remote_version: Hash,
     local_peer_id: &str,
-) -> MergeResult {
+) -> Result<MergeResult, StoreError> {
     let empty = BTreeMap::new();
     let base = ancestor.unwrap_or(&empty);
 
@@ -397,9 +402,13 @@ pub fn merge_snapshots_with_rule(
                     } else {
                         // Both changed differently — `deletion_resolution`:
                         // the per-call half first (H-7), else the cascade.
-                        let dr = rule.deletion_resolution.unwrap_or_else(|| {
-                            find_deletion_resolution(path, location_index, store, local_peer_id)
-                        });
+                        let dr = match rule.deletion_resolution {
+                            Some(dr) => dr,
+                            None => {
+                                find_deletion_resolution(path, location_index, store, local_peer_id)
+                                    .await?
+                            }
+                        };
                         let entity_side_hash = if l_marker { *r } else { *l };
                         match dr {
                             DeletionResolution::PreserveOnConflict => {
@@ -444,15 +453,18 @@ pub fn merge_snapshots_with_rule(
                     // The per-call half first (H-7), else the cascade.
                     let strategy = match &rule.strategy {
                         Some(s) => s.clone(),
-                        None => find_merge_strategy(
-                            path,
-                            None,
-                            location_index,
-                            store,
-                            Some(l),
-                            Some(r),
-                            local_peer_id,
-                        ),
+                        None => {
+                            find_merge_strategy(
+                                path,
+                                None,
+                                location_index,
+                                store,
+                                Some(l),
+                                Some(r),
+                                local_peer_id,
+                            )
+                            .await?
+                        }
                     };
                     match strategy {
                         MergeStrategy::SourceWins => {
@@ -520,24 +532,24 @@ pub fn merge_snapshots_with_rule(
         }
     }
 
-    MergeResult {
+    Ok(MergeResult {
         merged_bindings: merged,
         deletions,
         conflicts,
         additional_bindings,
-    }
+    })
 }
 
 /// Look up `deletion_resolution` for a path. Currently scans the
 /// global merge-config paths at `system/revision/config/merge/path/*`
 /// (same convention as `find_merge_strategy`). Default
 /// `preserve-on-conflict` if no matching config or no field.
-fn find_deletion_resolution(
+async fn find_deletion_resolution(
     path: &str,
     location_index: &dyn LocationIndex,
     store: &dyn ContentStore,
     local_peer_id: &str,
-) -> DeletionResolution {
+) -> Result<DeletionResolution, StoreError> {
     let path_config_prefix = format!("/{}/system/revision/config/merge/path/", local_peer_id,);
     // §4.4.18's total order. This is the *sibling site* of `find_merge_strategy`
     // below: §4.4.18's pseudocode names Step 2's strategy selection, and the
@@ -545,8 +557,8 @@ fn find_deletion_resolution(
     // `deletion_resolution`. One routed pointer, two binding sites — a fix at
     // only one leaves half the merge outcome resolved by store enumeration.
     let mut best_match: Option<((u8, usize), String, String, DeletionResolution)> = None;
-    for entry in location_index.list(&path_config_prefix) {
-        if let Some(config_entity) = store.get(&entry.hash) {
+    for entry in entity_store::scan_all(location_index, &path_config_prefix).await? {
+        if let Some(config_entity) = store.load(&entry.hash).await? {
             if let Some((pattern, dr)) = decode_deletion_resolution_config(&config_entity.data) {
                 if !path_pattern_matches(&pattern, path) {
                     continue;
@@ -565,7 +577,7 @@ fn find_deletion_resolution(
             }
         }
     }
-    best_match.map(|(_, _, _, dr)| dr).unwrap_or_default()
+    Ok(best_match.map(|(_, _, _, dr)| dr).unwrap_or_default())
 }
 
 fn decode_deletion_resolution_config(data: &[u8]) -> Option<(String, DeletionResolution)> {
@@ -682,7 +694,7 @@ pub fn store_conflict(
 /// Global merge configs (not prefix-scoped) stored at:
 ///   `system/revision/config/merge/type/{type_name}` (per-type)
 ///   `system/revision/config/merge/path/{name}` (per-path pattern)
-pub fn find_merge_strategy(
+pub async fn find_merge_strategy(
     path: &str,
     override_strategy: Option<&str>,
     location_index: &dyn LocationIndex,
@@ -690,10 +702,10 @@ pub fn find_merge_strategy(
     local_hash: Option<&Hash>,
     remote_hash: Option<&Hash>,
     local_peer_id: &str,
-) -> MergeStrategy {
+) -> Result<MergeStrategy, StoreError> {
     if let Some(s) = override_strategy {
         if let Some(strategy) = MergeStrategy::parse(s, None) {
-            return strategy;
+            return Ok(strategy);
         }
     }
 
@@ -703,9 +715,11 @@ pub fn find_merge_strategy(
     // is what makes two peers merging the same pair select the same config.
     let mut types_to_check: Vec<String> = Vec::new();
     for h in [local_hash, remote_hash].into_iter().flatten() {
-        if let Some(entity) = store.get(h) {
-            if !types_to_check.contains(&entity.entity_type) {
-                types_to_check.push(entity.entity_type);
+        // The header names the type and is in memory on every medium; only a
+        // body that is not held at all yields none.
+        if let Some(header) = store.header(h) {
+            if !types_to_check.contains(&header.entity_type) {
+                types_to_check.push(header.entity_type);
             }
         }
     }
@@ -714,13 +728,13 @@ pub fn find_merge_strategy(
             "/{}/system/revision/config/merge/type/{}",
             local_peer_id, type_name
         );
-        if let Some(config_hash) = location_index.get(&type_config_path) {
-            if let Some(config_entity) = store.get(&config_hash) {
+        if let Some(config_hash) = location_index.lookup(&type_config_path).await? {
+            if let Some(config_entity) = store.load(&config_hash).await? {
                 // A type-scoped config is keyed by the type name, so it
                 // carries no `pattern` — requiring one here silently skipped
                 // step 1 for every canonically-shaped per-type config.
                 if let Some(strategy) = decode_merge_config(&config_entity.data).strategy {
-                    return strategy;
+                    return Ok(strategy);
                 }
             }
         }
@@ -734,8 +748,8 @@ pub fn find_merge_strategy(
     // and it ranks `*.lock` above `docs/*` (MERGE-SPEC-ORDER-1), because
     // length is not form.
     let mut best_match: Option<((u8, usize), String, String, MergeStrategy)> = None;
-    for entry in location_index.list(&path_config_prefix) {
-        if let Some(config_entity) = store.get(&entry.hash) {
+    for entry in entity_store::scan_all(location_index, &path_config_prefix).await? {
+        if let Some(config_entity) = store.load(&entry.hash).await? {
             let config = decode_merge_config(&config_entity.data);
             if let (Some(pattern), Some(strategy)) = (config.pattern, config.strategy) {
                 if !path_pattern_matches(&pattern, path) {
@@ -756,11 +770,11 @@ pub fn find_merge_strategy(
         }
     }
     if let Some((_, _, _, strategy)) = best_match {
-        return strategy;
+        return Ok(strategy);
     }
 
     // Step 3 — default three-way (§5.2).
-    MergeStrategy::ThreeWay
+    Ok(MergeStrategy::ThreeWay)
 }
 
 /// The fields of a `system/revision/merge-config` entity this module reads.
@@ -896,6 +910,17 @@ fn config_name_of(path: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    #![allow(clippy::disallowed_methods)]
+    /// The merge waits now (PLAN-2026-11-18-a step 3); a test drives one to
+    /// completion and expects no failed read.
+    fn run<T>(f: impl std::future::Future<Output = Result<T, entity_store::StoreError>>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(f)
+            .expect("no read fails here")
+    }
     use super::*;
     use entity_store::{MemoryContentStore, MemoryLocationIndex};
 
@@ -927,7 +952,7 @@ mod tests {
         remote.insert("a".to_string(), h1); // unchanged
         remote.insert("c".to_string(), h3); // remote added
 
-        let result = merge_snapshots(
+        let result = run(merge_snapshots(
             Some(&base),
             &local,
             &remote,
@@ -938,7 +963,7 @@ mod tests {
             Hash::zero(),
             Hash::zero(),
             "test-peer",
-        );
+        ));
 
         assert!(result.conflicts.is_empty());
         assert!(result.deletions.is_empty());
@@ -963,7 +988,7 @@ mod tests {
         let mut remote = BTreeMap::new();
         remote.insert("a".to_string(), h2);
 
-        let result = merge_snapshots(
+        let result = run(merge_snapshots(
             Some(&base),
             &local,
             &remote,
@@ -974,7 +999,7 @@ mod tests {
             Hash::zero(),
             Hash::zero(),
             "test-peer",
-        );
+        ));
 
         assert!(result.conflicts.is_empty());
         assert_eq!(result.merged_bindings["a"], h2);
@@ -995,7 +1020,7 @@ mod tests {
         let mut remote = BTreeMap::new();
         remote.insert("a".to_string(), h2); // changed
 
-        let result = merge_snapshots(
+        let result = run(merge_snapshots(
             Some(&base),
             &local,
             &remote,
@@ -1006,7 +1031,7 @@ mod tests {
             Hash::zero(),
             Hash::zero(),
             "test-peer",
-        );
+        ));
 
         assert!(result.conflicts.is_empty());
         assert_eq!(result.merged_bindings["a"], h2); // takes remote
@@ -1028,7 +1053,7 @@ mod tests {
         let mut remote = BTreeMap::new();
         remote.insert("a".to_string(), h2);
 
-        let result = merge_snapshots(
+        let result = run(merge_snapshots(
             Some(&base),
             &local,
             &remote,
@@ -1039,7 +1064,7 @@ mod tests {
             Hash::zero(),
             Hash::zero(),
             "test-peer",
-        );
+        ));
 
         assert_eq!(result.conflicts.len(), 1);
         assert_eq!(result.conflicts[0].path, "a");
@@ -1068,7 +1093,7 @@ mod tests {
         let mut remote = BTreeMap::new();
         remote.insert("a".to_string(), h1);
 
-        let result = merge_snapshots(
+        let result = run(merge_snapshots(
             Some(&base),
             &local,
             &remote,
@@ -1079,7 +1104,7 @@ mod tests {
             Hash::zero(),
             Hash::zero(),
             "test-peer",
-        );
+        ));
 
         // Default preserve-on-conflict: no conflict; remote entity wins.
         assert_eq!(result.conflicts.len(), 0);
@@ -1103,7 +1128,7 @@ mod tests {
         let mut remote = BTreeMap::new();
         remote.insert("a".to_string(), h1);
 
-        let result = merge_snapshots(
+        let result = run(merge_snapshots(
             Some(&base),
             &local,
             &remote,
@@ -1114,7 +1139,7 @@ mod tests {
             Hash::zero(),
             Hash::zero(),
             "test-peer",
-        );
+        ));
 
         assert_eq!(result.conflicts.len(), 0);
         assert_eq!(result.merged_bindings["a"], h1);
@@ -1136,7 +1161,7 @@ mod tests {
         let mut remote = BTreeMap::new();
         remote.insert("a".to_string(), h2);
 
-        let result = merge_snapshots(
+        let result = run(merge_snapshots(
             Some(&base),
             &local,
             &remote,
@@ -1147,7 +1172,7 @@ mod tests {
             Hash::zero(),
             Hash::zero(),
             "test-peer",
-        );
+        ));
 
         assert!(result.conflicts.is_empty());
         assert_eq!(result.merged_bindings["a"], h2); // remote wins
@@ -1169,7 +1194,7 @@ mod tests {
         let mut remote = BTreeMap::new();
         remote.insert("a".to_string(), h2);
 
-        let result = merge_snapshots(
+        let result = run(merge_snapshots(
             Some(&base),
             &local,
             &remote,
@@ -1180,7 +1205,7 @@ mod tests {
             Hash::zero(),
             Hash::zero(),
             "test-peer",
-        );
+        ));
 
         assert!(result.conflicts.is_empty());
         assert_eq!(result.merged_bindings["a"], h1); // local wins
@@ -1233,7 +1258,7 @@ mod tests {
         let mut remote = BTreeMap::new();
         remote.insert("a".to_string(), h2);
 
-        let result = merge_snapshots(
+        let result = run(merge_snapshots(
             Some(&base),
             &local,
             &remote,
@@ -1244,7 +1269,7 @@ mod tests {
             Hash::zero(),
             Hash::zero(),
             "test-peer",
-        );
+        ));
 
         assert!(result.conflicts.is_empty());
         assert_eq!(result.merged_bindings["a"], h1);
@@ -1279,7 +1304,7 @@ mod tests {
         let mut remote = BTreeMap::new();
         remote.insert("a".to_string(), h1);
 
-        let result = merge_snapshots(
+        let result = run(merge_snapshots(
             Some(&base),
             &local,
             &remote,
@@ -1290,7 +1315,7 @@ mod tests {
             Hash::zero(),
             Hash::zero(),
             "test-peer",
-        );
+        ));
 
         assert_eq!(result.conflicts.len(), 0);
         assert!(result.additional_bindings.is_empty());
@@ -1322,7 +1347,7 @@ mod tests {
         remote.insert("a".to_string(), h2);
 
         // No strategy override — should discover from config
-        let result = merge_snapshots(
+        let result = run(merge_snapshots(
             Some(&base),
             &local,
             &remote,
@@ -1333,7 +1358,7 @@ mod tests {
             Hash::zero(),
             Hash::zero(),
             "test-peer",
-        );
+        ));
 
         assert!(result.conflicts.is_empty());
         assert_eq!(result.merged_bindings["a"], h2); // source-wins → remote
@@ -1366,7 +1391,7 @@ mod tests {
         let mut remote = BTreeMap::new();
         remote.insert("docs/readme".to_string(), h2);
 
-        let result = merge_snapshots(
+        let result = run(merge_snapshots(
             Some(&base),
             &local,
             &remote,
@@ -1377,7 +1402,7 @@ mod tests {
             Hash::zero(),
             Hash::zero(),
             "test-peer",
-        );
+        ));
 
         assert!(result.conflicts.is_empty());
         assert_eq!(result.merged_bindings["docs/readme"], h1); // target-wins → local
@@ -1407,7 +1432,7 @@ mod tests {
         let mut remote = BTreeMap::new();
         remote.insert("shared".to_string(), h2);
 
-        let result = merge_snapshots(
+        let result = run(merge_snapshots(
             Some(&base),
             &local,
             &remote,
@@ -1418,7 +1443,7 @@ mod tests {
             Hash::zero(),
             Hash::zero(),
             "test-peer",
-        );
+        ));
 
         assert!(
             result.conflicts.is_empty(),
@@ -1456,7 +1481,7 @@ mod tests {
         let mut remote = BTreeMap::new();
         remote.insert("doc".to_string(), h2);
 
-        let result = merge_snapshots(
+        let result = run(merge_snapshots(
             Some(&base),
             &local,
             &remote,
@@ -1467,7 +1492,7 @@ mod tests {
             Hash::zero(),
             Hash::zero(),
             "test-peer",
-        );
+        ));
         (result, h1, h2)
     }
 
@@ -1652,7 +1677,15 @@ mod tests {
     }
 
     fn strategy_for(li: &dyn LocationIndex, store: &dyn ContentStore, path: &str) -> MergeStrategy {
-        find_merge_strategy(path, None, li, store, None, None, "test-peer")
+        run(find_merge_strategy(
+            path,
+            None,
+            li,
+            store,
+            None,
+            None,
+            "test-peer",
+        ))
     }
 
     /// `MERGE-PATTERN-SUFFIX-1` — form 3 is a **whole-subject byte suffix**
@@ -1884,7 +1917,12 @@ mod tests {
             put_dr(&store, li.as_ref(), "z-star", "*", "deletion-wins");
             put_dr(&store, li.as_ref(), "a-exact", "a", "preserve-on-conflict");
             assert_eq!(
-                find_deletion_resolution("a", li.as_ref(), &store, "test-peer"),
+                run(find_deletion_resolution(
+                    "a",
+                    li.as_ref(),
+                    &store,
+                    "test-peer"
+                )),
                 DeletionResolution::PreserveOnConflict,
                 "enumeration: {label}"
             );

@@ -64,6 +64,11 @@ pub fn identity_entitled_signers_arriving(
     signers
 }
 
+// step 4: reads only for a hash in `binds` — a write the sync keeper
+// (`PreBindHook`) is inside, synchronously; a local create passes no `binds`
+// and reads nothing here. A quorum this write binds that fails to read is not
+// seen as one: nothing is kept for it (fail closed).
+#[allow(clippy::disallowed_methods)]
 fn identity_entitled_by_topology(
     att: &AttestationData,
     ctx: &IdentityCtx,
@@ -106,6 +111,10 @@ impl entity_store::PreBindHook for IdentityHandler {
         "identity/sync-keeper"
     }
 
+    // step 4: a `PreBindHook` runs inside the synchronous bind and cannot
+    // wait. A read that fails is `None`: nothing is kept, and the arrival
+    // pass then judges the statement over what was kept (fail closed).
+    #[allow(clippy::disallowed_methods)]
     fn before_bind(
         &self,
         _path: &str,
@@ -137,12 +146,40 @@ impl entity_store::PreBindHook for IdentityHandler {
             return None;
         }
         let window = entity_store::Retentions::new();
-        self.keep_entitled_carried(&hash, &att, carried, binds, &window);
+        let identities: Vec<(Hash, Entity)> = self
+            .entitled_with_carried_signatures(&hash, &att, carried, binds)
+            .into_iter()
+            .filter_map(|signer| {
+                let identity = carried
+                    .get(&signer)
+                    .cloned()
+                    .or_else(|| self.content_store.get(&signer))?;
+                Some((signer, identity))
+            })
+            .collect();
+        self.keep_entitled_carried(&hash, &identities, carried, &window);
         Some(Box::new(move || drop(window)))
     }
 }
 
 impl IdentityHandler {
+    /// The entitled signers of `att` (one selection for both roads) with at
+    /// least one signature over `hash` in `carried`: the only ones whose
+    /// identity a keep needs.
+    pub(crate) fn entitled_with_carried_signatures(
+        &self,
+        hash: &Hash,
+        att: &AttestationData,
+        carried: &HashMap<Hash, Entity>,
+        binds: &HashSet<Hash>,
+    ) -> Vec<Hash> {
+        let ictx = self.ctx(carried);
+        identity_entitled_signers_arriving(att, &ictx, binds)
+            .into_iter()
+            .filter(|s| !entity_entity::signatures_by_signer(carried.values(), hash, s).is_empty())
+            .collect()
+    }
+
     /// ⛔ **Keep the entitled signers' carried signatures over `att`, BEFORE
     /// it binds** — held until then by `window` (item 22). One selection for
     /// both roads: a `tree:merge` ([`PreBindHook`](entity_store::PreBindHook))
@@ -150,28 +187,23 @@ impl IdentityHandler {
     /// nothing carried until companion DRAFT 15 item 52 made a local create
     /// verify — so every create carrying its signatures would have answered
     /// `400 attestation_not_verified`.
+    ///
+    /// The keep loop over resolved `(signer, identity)` pairs — selected by
+    /// [`Self::entitled_with_carried_signatures`]; each road resolves the
+    /// identities its own way (a local create waits on `load` and refuses a
+    /// failed read; the sync hook cannot wait, step 4).
     pub(crate) fn keep_entitled_carried(
         &self,
         hash: &Hash,
-        att: &AttestationData,
+        identities: &[(Hash, Entity)],
         carried: &HashMap<Hash, Entity>,
-        binds: &HashSet<Hash>,
         window: &entity_store::Retentions,
     ) {
-        let ictx = self.ctx(carried);
-        let signers = identity_entitled_signers_arriving(att, &ictx, binds);
-        for signer in &signers {
-            let Some(identity) = carried
-                .get(signer)
-                .cloned()
-                .or_else(|| self.content_store.get(signer))
-            else {
-                continue;
-            };
+        for (signer, identity) in identities {
             for candidate in entity_entity::signatures_by_signer(carried.values(), hash, signer) {
                 let (kept, _effect) = entity_handler::keep_ahead(
                     candidate,
-                    &identity,
+                    identity,
                     self.content_store.as_ref(),
                     self.location_index.as_ref(),
                     window,

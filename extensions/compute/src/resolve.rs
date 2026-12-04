@@ -14,6 +14,9 @@ use crate::types::{is_compute_type, ComputeError, ComputeValue};
 /// 3. Check content store.
 ///
 /// Post-resolution: validate_compute_resolvable — Tier 0/1/2 checks.
+// step 4: the evaluator is synchronous (a trampoline under `stacker`) and is
+// reached from the engine's `SyncTreeHook`; every evaluator read is here or beside it.
+#[allow(clippy::disallowed_methods)]
 pub fn resolve(
     hash: &Hash,
     included: &HashMap<Hash, Entity>,

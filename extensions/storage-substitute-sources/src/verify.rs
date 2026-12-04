@@ -7,7 +7,7 @@
 
 use entity_entity::Entity;
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::{ContentStore, LocationIndex, StoreError};
 use entity_types::PeerData;
 
 /// Verify a substitute entry's signature against its claimed `source_peer_id`.
@@ -22,23 +22,31 @@ use entity_types::PeerData;
 /// hex, take the FIRST signature naming the source (F159's shape), and verify
 /// it Ed25519-only. The consultation carries nothing, so the configuring party
 /// keeps the source's signature through `keep` (item 19) and this reads it.
-pub fn verify_entry_signature_against(
+///
+/// ⛔ **`Err` when the source's identity, its pointer or the signature at it
+/// could not be read** — never *unsigned*: a dropped entry changes which
+/// source the chain consults.
+pub async fn verify_entry_signature_against(
     entry_hash: &Hash,
     source_peer_id: &Hash,
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
-) -> bool {
+) -> Result<bool, StoreError> {
     let Some(source) = content_store
-        .get(source_peer_id)
+        .load(source_peer_id)
+        .await?
         .and_then(|e| PeerData::from_entity(&e).ok())
     else {
-        return false;
+        return Ok(false);
     };
     let Some(pid) = source.canonical_peer_id() else {
-        return false;
+        return Ok(false);
     };
-    entity_handler::entity_at_pointer(location_index, content_store, &pid, entry_hash)
-        .is_some_and(|e| entity_handler::pointer_signature_verifies(&e, entry_hash, &source))
+    Ok(
+        entity_handler::load_at_pointer(location_index, content_store, &pid, entry_hash)
+            .await?
+            .is_some_and(|e| entity_handler::pointer_signature_verifies(&e, entry_hash, &source)),
+    )
 }
 
 /// Verify a fetched entity's computed `(type, data)` hash matches the

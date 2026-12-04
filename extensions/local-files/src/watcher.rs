@@ -99,14 +99,15 @@ impl Watcher {
                 };
                 tokio::select! {
                     _ = shutdown_rx.recv() => {
-                        flush_pending(
+                        flush_scoped(
                             &root_for_task,
                             &pending_for_task,
                             &cs_for_task,
                             &li_for_task,
                             &peer_for_task,
                             &cache_for_task,
-                        );
+                        )
+                        .await;
                         break;
                     }
                     maybe_event = event_rx.recv() => {
@@ -146,14 +147,15 @@ impl Watcher {
                         }
                     }
                     _ = tokio::time::sleep(sleep_for), if flush_timer.is_some() => {
-                        flush_pending(
+                        flush_scoped(
                             &root_for_task,
                             &pending_for_task,
                             &cs_for_task,
                             &li_for_task,
                             &peer_for_task,
                             &cache_for_task,
-                        );
+                        )
+                        .await;
                         flush_timer = None;
                     }
                 }
@@ -369,6 +371,35 @@ fn coalesce(prev: Option<FsEvent>, next: FsEvent) -> Option<FsEvent> {
     })
 }
 
+/// [`flush_pending`] on the watcher's own task, in its own write scope
+/// (`entity_store::scope`). The task is a root, so nothing else opens one, and
+/// unscoped a flush is visible before it is kept, one commit per binding on a
+/// deferred store (`PLAN-2026-11-18-a` step 1). The seed flush in
+/// [`Watcher::start`] runs on its caller's road and joins that road's scope.
+async fn flush_scoped(
+    root: &RootMapping,
+    pending: &Arc<Mutex<HashMap<PathBuf, FsEvent>>>,
+    content_store: &Arc<dyn ContentStore>,
+    location_index: &Arc<dyn LocationIndex>,
+    local_peer_id: &str,
+    stat_cache: &Arc<crate::stat_cache::StatCache>,
+) {
+    let ((), kept) = entity_store::scope::run(async {
+        flush_pending(
+            root,
+            pending,
+            content_store,
+            location_index,
+            local_peer_id,
+            stat_cache,
+        )
+    })
+    .await;
+    if let Err(e) = kept {
+        tracing::warn!(root = ?root.fs_root, error = %e, "local-files watcher: flush not kept");
+    }
+}
+
 fn flush_pending(
     root: &RootMapping,
     pending: &Arc<Mutex<HashMap<PathBuf, FsEvent>>>,
@@ -542,6 +573,55 @@ mod tests {
     use super::{disk_says_gone, flush_pending, FsEvent};
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
+
+    /// ⛔ **The watcher's task flushes in its own write scope**
+    /// (`PLAN-2026-11-18-a` step 1). Driven through [`super::Watcher::start`]
+    /// on an empty root, so the seed flush writes nothing and every binding
+    /// comes from the spawned loop. Unscoped, each was visible before it was
+    /// kept.
+    #[tokio::test]
+    async fn the_watcher_task_binds_only_inside_a_write_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = "2KE7KzyoN21YiJyRe2ys7KidHQ4AEo3kjHpvEtHr3LgZsT";
+        let probe = Arc::new(entity_store::testing::ScopeProbe::new());
+        let mapping = crate::config::RootMapping {
+            name: "scoped".into(),
+            prefix: "local/files/scoped/".into(),
+            fs_root: dir.path().canonicalize().unwrap(),
+            read_only: false,
+            exclude: vec![],
+            include: vec![],
+            publish_descriptors: false,
+        };
+        let watcher = super::Watcher::start(
+            mapping,
+            10,
+            Arc::new(entity_store::MemoryContentStore::new()),
+            probe.clone(),
+            pid.to_string(),
+            Arc::new(crate::stat_cache::StatCache::new()),
+        )
+        .unwrap();
+        assert!(probe.writes().is_empty(), "an empty root seeds nothing");
+
+        std::fs::write(dir.path().join("f"), b"x").unwrap();
+        for _ in 0..500 {
+            if !probe.writes().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        watcher.stop();
+        assert!(
+            !probe.writes().is_empty(),
+            "the watcher never flushed the new file"
+        );
+        assert_eq!(
+            probe.unscoped(),
+            Vec::<String>::new(),
+            "a watcher flush bound outside any scope"
+        );
+    }
 
     /// The call site (A-57): a `Deleted` event flushed while the root is
     /// unplugged leaves the binding; the same event under the present root,

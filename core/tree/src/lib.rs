@@ -25,7 +25,7 @@ use entity_handler::{
 };
 use entity_hash::{Hash, HashError as EntityHashError};
 use entity_store::{
-    CasError, CascadeResult, ContentStore, ExecutionContext, LocationEntry, LocationIndex,
+    CasError, CascadeResult, ContentStore, ExecutionContext, LocationEntry, WritePipeline,
 };
 use thiserror::Error;
 
@@ -36,7 +36,7 @@ type IngestedEnvelope = (Hash, BTreeMap<Hash, Entity>);
 /// The tree handler implementing get, put, snapshot, diff, merge, extract.
 pub struct TreeHandler {
     content_store: Arc<dyn ContentStore>,
-    location_index: Arc<dyn LocationIndex>,
+    location_index: Arc<dyn WritePipeline>,
     local_peer_id: String,
     qualified_pattern: String,
 }
@@ -56,7 +56,7 @@ impl Drop for ReleaseOnDrop {
 impl TreeHandler {
     pub fn new(
         content_store: Arc<dyn ContentStore>,
-        location_index: Arc<dyn LocationIndex>,
+        location_index: Arc<dyn WritePipeline>,
         local_peer_id: String,
     ) -> Self {
         let qualified_pattern = format!("/{}/system/tree", local_peer_id);
@@ -317,6 +317,9 @@ impl TreeHandler {
     }
 
     /// Get an entity by path.
+    // step 5 deletes: the toolkit's synchronous read, kept for its callers;
+    // [`Self::load`] is the waiting form.
+    #[allow(clippy::disallowed_methods)]
     pub fn get(&self, path: &str) -> Option<Entity> {
         let hash = self.location_index.get(path)?;
         self.content_store.get(&hash)
@@ -337,8 +340,26 @@ impl TreeHandler {
     }
 
     /// Get an entity by hash.
+    // step 5 deletes: the toolkit's synchronous read, kept for its callers;
+    // [`Self::load_by_hash`] is the waiting form.
+    #[allow(clippy::disallowed_methods)]
     pub fn get_by_hash(&self, hash: &Hash) -> Option<Entity> {
         self.content_store.get(hash)
+    }
+
+    /// [`Self::get`] through reads that may wait and fail: `Ok(None)` when the
+    /// path is unbound or its body is not held, `Err` when either read failed
+    /// (never answered as unbound).
+    pub async fn load(&self, path: &str) -> entity_store::LoadResult {
+        let Some(hash) = self.location_index.lookup(path).await? else {
+            return Ok(None);
+        };
+        self.content_store.load(&hash).await
+    }
+
+    /// [`Self::get_by_hash`] through a read that may wait and fail.
+    pub async fn load_by_hash(&self, hash: &Hash) -> entity_store::LoadResult {
+        self.content_store.load(hash).await
     }
 
     /// Put an entity at a path. Returns the content hash.
@@ -507,6 +528,9 @@ impl TreeHandler {
     }
 
     /// Remove a path. Returns the removed entity if it existed.
+    // step 4: a synchronous write; its read of the removed body waits when the
+    // write path can (PLAN-2026-11-18-a step 4).
+    #[allow(clippy::disallowed_methods)]
     pub fn remove(&self, path: &str) -> Option<Entity> {
         let hash = self.location_index.remove(path)?;
         self.content_store.get(&hash)
@@ -974,8 +998,8 @@ impl Handler for TreeHandler {
             "get" => self.handle_get(ctx).await,
             "put" => self.handle_put(ctx),
             "snapshot" => self.handle_snapshot(ctx),
-            "diff" => self.handle_diff(ctx),
-            "merge" => self.handle_merge(ctx),
+            "diff" => self.handle_diff(ctx).await,
+            "merge" => self.handle_merge(ctx).await,
             "extract" => self.handle_extract(ctx).await,
             // Advertised but unbuilt. Same code SLOT as the fall-through
             // below and therefore the same spelling: §3.3's 501 row says the
@@ -1740,7 +1764,21 @@ impl TreeHandler {
         Ok(HandlerResult::ok(snapshot))
     }
 
-    fn handle_diff(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    /// A snapshot named by `diff`/`merge`: the content store first, then the
+    /// request's `included`. ⛔ K-41: a snapshot held and unreadable is `Err`
+    /// (`500 storage_error`), never `404 snapshot_not_found`.
+    async fn load_snapshot(
+        &self,
+        ctx: &HandlerContext,
+        hash: &Hash,
+    ) -> Result<Option<Entity>, entity_store::StoreError> {
+        Ok(match self.content_store.load(hash).await? {
+            Some(e) => Some(e),
+            None => ctx.included.get(hash).cloned(),
+        })
+    }
+
+    async fn handle_diff(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         let params = decode_params(ctx)
             .ok_or_else(|| HandlerError::InvalidParams("params required for diff".into()))?;
         let params_map = params
@@ -1758,13 +1796,10 @@ impl TreeHandler {
             .map_err(|e| HandlerError::InvalidParams(e.to_string()))?;
 
         // Resolve snapshots (content store first, then included)
-        let base_entity = match self
-            .content_store
-            .get(&base_hash)
-            .or_else(|| ctx.included.get(&base_hash).cloned())
-        {
-            Some(e) => e,
-            None => {
+        let base_entity = match self.load_snapshot(ctx, &base_hash).await {
+            Err(e) => return storage_error(&base_hash, &e),
+            Ok(Some(e)) => e,
+            Ok(None) => {
                 return error_result(
                     STATUS_NOT_FOUND,
                     "snapshot_not_found",
@@ -1772,13 +1807,10 @@ impl TreeHandler {
                 )
             }
         };
-        let target_entity = match self
-            .content_store
-            .get(&target_hash)
-            .or_else(|| ctx.included.get(&target_hash).cloned())
-        {
-            Some(e) => e,
-            None => {
+        let target_entity = match self.load_snapshot(ctx, &target_hash).await {
+            Err(e) => return storage_error(&target_hash, &e),
+            Ok(Some(e)) => e,
+            Ok(None) => {
                 return error_result(
                     STATUS_NOT_FOUND,
                     "snapshot_not_found",
@@ -2086,7 +2118,7 @@ impl TreeHandler {
         Ok(Ok((root_hash, envelope.included)))
     }
 
-    fn handle_merge(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_merge(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         let params = decode_params(ctx)
             .ok_or_else(|| HandlerError::InvalidParams("params required for merge".into()))?;
         let params_map = params
@@ -2161,13 +2193,10 @@ impl TreeHandler {
         let namespace_is_peer_id = entity_entity::EntityUri::is_peer_id(namespace);
 
         // Resolve source snapshot (content store — already ingested above if from envelope)
-        let source_entity = match self
-            .content_store
-            .get(&source_hash)
-            .or_else(|| ctx.included.get(&source_hash).cloned())
-        {
-            Some(e) => e,
-            None => {
+        let source_entity = match self.load_snapshot(ctx, &source_hash).await {
+            Err(e) => return storage_error(&source_hash, &e),
+            Ok(Some(e)) => e,
+            Ok(None) => {
                 return error_result(
                     STATUS_NOT_FOUND,
                     "snapshot_not_found",
@@ -2685,6 +2714,7 @@ mod tests {
     use super::*;
     use entity_capability::ResourceTarget;
     use entity_handler::STATUS_OK;
+    use entity_store::LocationIndex;
     use entity_store::{MemoryContentStore, MemoryLocationIndex};
 
     fn test_peer_id() -> String {
@@ -2709,7 +2739,9 @@ mod tests {
     fn make_tree() -> TreeHandler {
         TreeHandler::new(
             Arc::new(MemoryContentStore::new()),
-            Arc::new(MemoryLocationIndex::new()),
+            Arc::new(entity_store::Unhooked::new(Arc::new(
+                MemoryLocationIndex::new(),
+            ))),
             test_peer_id(),
         )
     }
@@ -5661,6 +5693,54 @@ mod tests {
         let result = tree.handle(&ctx).await;
         let result = result.unwrap();
         assert_eq!(result.status, STATUS_NOT_FOUND);
+    }
+
+    /// ⛔ K-41: **a snapshot that is held and unreadable is `(500,
+    /// storage_error)`**, never `(404, snapshot_not_found)` — which tells the
+    /// caller this peer does not hold a snapshot it holds.
+    #[tokio::test]
+    async fn test_handler_diff_an_unreadable_snapshot_is_a_storage_error_not_not_found() {
+        let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let tree = TreeHandler::new(
+            store.clone(),
+            Arc::new(entity_store::Unhooked::new(Arc::new(
+                MemoryLocationIndex::new(),
+            ))),
+            test_peer_id(),
+        );
+        tree.put(&qp("data/a"), make_entity("test", "a1")).unwrap();
+        let snap_ctx = make_handler_context("snapshot", None, Some(vec![qp("data/")]));
+        let snap = tree.handle(&snap_ctx).await.unwrap();
+        let snap_hash = tree.content_store.put(snap.result.clone()).unwrap();
+        let diff = |h: Hash| {
+            entity_ecf::Value::Map(vec![
+                (
+                    entity_ecf::text("base"),
+                    entity_ecf::Value::Bytes(h.to_bytes().to_vec()),
+                ),
+                (
+                    entity_ecf::text("target"),
+                    entity_ecf::Value::Bytes(h.to_bytes().to_vec()),
+                ),
+            ])
+        };
+        let control = tree
+            .handle(&make_handler_context("diff", Some(diff(snap_hash)), None))
+            .await
+            .unwrap();
+        assert_eq!(control.status, STATUS_OK, "control: the snapshot reads");
+
+        store.make_unreadable(snap_hash);
+        let result = tree
+            .handle(&make_handler_context("diff", Some(diff(snap_hash)), None))
+            .await
+            .unwrap();
+        let code = entity_handler::decode_error_entity(&result.result).and_then(|(c, _)| c);
+        assert_eq!(
+            (result.status, code.as_deref()),
+            (500, Some("storage_error")),
+            "a held snapshot this peer could not read was answered as not held"
+        );
     }
 
     // -----------------------------------------------------------------------

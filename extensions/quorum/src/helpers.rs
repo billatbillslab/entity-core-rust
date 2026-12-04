@@ -51,6 +51,11 @@ impl<'a> QuorumCtx<'a> {
 /// The lookup is path-based (not content-store-only): a quorum is "known"
 /// only when bound at its canonical path. Stateless — re-evaluates per
 /// call (per §4.3 race semantics during bootstrap / sync catch-up).
+// step 4: under the synchronous verification stack (QUORUM's registered
+// verifier, `current_signer_set`, the sync keepers), which sync hooks reach.
+// A read that fails is skipped: the quorum is not found here, which fails
+// closed (nothing verifies as Q).
+#[allow(clippy::disallowed_methods)]
 pub fn is_quorum_id(hash: &Hash, ctx: &QuorumCtx) -> bool {
     // Path is peer-relative per spec. Caller's tree convention may include
     // a `/{peer_id}/` prefix; we walk all paths matching the peer-relative
@@ -630,6 +635,10 @@ pub fn entitled_signers(att: &AttestationData, ctx: &QuorumCtx) -> Vec<Hash> {
 /// kept — go's `46467aa`, and ours at `5f161da`. Members are resolved by the
 /// quorum's mode, as [`entitled_signers`] resolves them — a keeper that keeps
 /// for the unresolved set keeps nothing a reader counts.
+// step 4: QUORUM's and IDENTITY's sync keepers (`PreBindHook`s) call this
+// inside the synchronous bind. A read that fails selects no signer: nothing
+// is kept, and a reader then counts nothing (fail closed).
+#[allow(clippy::disallowed_methods)]
 pub fn entitled_signers_arriving(
     att: &AttestationData,
     ctx: &QuorumCtx,
@@ -900,6 +909,11 @@ fn quorum_update_threshold(att: &AttestationData) -> Option<u64> {
     Some(n as u64)
 }
 
+// step 4: under the synchronous verification stack (QUORUM's registered
+// verifier, `current_signer_set`, the sync keepers), which sync hooks reach.
+// A read that fails is skipped: the quorum is not found here, which fails
+// closed (nothing verifies as Q).
+#[allow(clippy::disallowed_methods)]
 fn load_quorum(quorum_id: &Hash, ctx: &QuorumCtx) -> Result<QuorumData, QuorumError> {
     // Per the cross-impl ACME ruling R-7' (Round-6): we walk all paths
     // matching the suffix and CONTINUE on type mismatch / decode failure

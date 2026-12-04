@@ -98,6 +98,10 @@ pub(crate) fn write_peer_status(
 /// read-modify-write: [`write_peer_status`] stays a straight write. A
 /// miss (never written, evicted, undecodable) is an ordinary "no status
 /// known" — every caller has a defined behaviour for it.
+// step 4: read by the network link's synchronous writers, the liveness
+// demotion and the keepalive's synchronous escalation; it waits when the
+// write path can.
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn read_peer_status(
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
@@ -300,6 +304,8 @@ pub(crate) fn write_connected_status(
 
 #[cfg(test)]
 mod tests {
+    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    #![allow(clippy::disallowed_methods)]
     use std::collections::HashMap;
     use std::sync::Arc;
 

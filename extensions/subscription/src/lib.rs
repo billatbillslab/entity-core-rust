@@ -15,7 +15,7 @@ use entity_handler::{
     STATUS_NOT_FOUND, STATUS_NOT_SUPPORTED, STATUS_OK, STATUS_REDIRECT,
 };
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::{ContentStore, LocationIndex, StoreError};
 
 use crate::engine::{Engine, SubscriptionData, SubscriptionLimits};
 
@@ -249,18 +249,27 @@ impl SubscriptionHandler {
         // `None` is reserved for direct-context tests / bootstrap fixtures that
         // bypass dispatch — those code paths are out of SB1's scope.
         if let Some(author) = ctx.author {
-            let resolve = |h: &Hash| -> Option<Entity> {
-                ctx.included
-                    .get(h)
-                    .cloned()
-                    .or_else(|| self.content_store.get(h))
+            // ⛔ A link this peer could not READ is `500`/`507`, never
+            // `chain_unreachable` or *not in the chain* (`404`/`403`).
+            let walked = walk_with_loads(self.content_store.as_ref(), &ctx.included, |resolve| {
+                entity_protocol::check_creator_authority(
+                    &sub_req.deliver_token,
+                    &author,
+                    &ctx.included,
+                    |h: &Hash| resolve(h),
+                )
+            })
+            .await;
+            let walked = match walked {
+                Ok(w) => w,
+                Err(e) => {
+                    return Ok(entity_handler::store_refusal_result(
+                        &e,
+                        "subscription:subscribe: the deliver_token's chain",
+                    ))
+                }
             };
-            let auth_result = match entity_protocol::check_creator_authority(
-                &sub_req.deliver_token,
-                &author,
-                &ctx.included,
-                resolve,
-            ) {
+            let auth_result = match walked {
                 Ok(r) => r,
                 Err(_) => {
                     return Ok(error_result(
@@ -344,13 +353,28 @@ impl SubscriptionHandler {
                     ));
                 }
             };
-            let content_store_for_resolve = self.content_store.clone();
-            let operator_class = entity_protocol::is_operator_class_for(
-                &cap_hash,
-                &pattern,
-                &self.identity_hash,
-                |h| content_store_for_resolve.get(h),
-            );
+            // ⛔ A link this peer could not READ is `500`/`507`, never
+            // `403 sensitive_path`.
+            let carried_none = std::collections::HashMap::new();
+            let operator_class =
+                match walk_with_loads(self.content_store.as_ref(), &carried_none, |resolve| {
+                    entity_protocol::is_operator_class_for(
+                        &cap_hash,
+                        &pattern,
+                        &self.identity_hash,
+                        |h: &Hash| resolve(h),
+                    )
+                })
+                .await
+                {
+                    Ok(o) => o,
+                    Err(e) => {
+                        return Ok(entity_handler::store_refusal_result(
+                            &e,
+                            "subscription:subscribe: the capability's chain",
+                        ))
+                    }
+                };
             if !operator_class {
                 tracing::warn!(
                     request_id = %ctx.request_id,
@@ -418,32 +442,47 @@ impl SubscriptionHandler {
         let author = ctx.author.unwrap_or(Hash::zero());
 
         // Check for renewal: engine match OR orphaned tree entity
-        let existing_id = self
+        let existing_id = match self
             .engine
             .find_renewal(author, &pattern, &sub_req.deliver_uri)
-            .or_else(|| {
-                // Fallback: scan tree for orphaned subscription entities
-                // (engine may have terminated the subscription during delivery)
-                self.find_tree_duplicate(&pattern, &sub_req.deliver_uri)
-            });
+        {
+            Some(id) => Some(id),
+            // Fallback: scan tree for orphaned subscription entities
+            // (engine may have terminated the subscription during delivery).
+            // ⛔ One that could not be READ is `500`, never *no duplicate*.
+            None => match self
+                .find_tree_duplicate(&pattern, &sub_req.deliver_uri)
+                .await
+            {
+                Ok(found) => found,
+                Err(e) => {
+                    return Ok(entity_handler::store_refusal_result(
+                        &e,
+                        "subscription:subscribe: the stored subscriptions",
+                    ))
+                }
+            },
+        };
 
         // S1: Capacity check — only for new subscriptions (renewals don't increase count)
         if existing_id.is_none() {
-            if let Some(redirect) = self.check_capacity(&pattern)? {
-                return Ok(redirect);
+            if let Some(answer) = self.check_capacity(&pattern).await? {
+                return Ok(answer);
             }
         }
 
         if let Some(existing_id) = existing_id {
-            return self.handle_renewal(
-                &existing_id,
-                &pattern,
-                author,
-                &sub_req,
-                &events,
-                &token_entity,
-                &ctx.included,
-            );
+            return self
+                .handle_renewal(
+                    &existing_id,
+                    &pattern,
+                    author,
+                    &sub_req,
+                    &events,
+                    &token_entity,
+                    &ctx.included,
+                )
+                .await;
         }
 
         // Generate subscription ID
@@ -589,14 +628,27 @@ impl SubscriptionHandler {
     /// Reads `max_subscribers_per_prefix` from `/{peer_id}/system/config/subscription`.
     /// If the limit is set and the current count of subscriptions for the prefix
     /// meets or exceeds it, returns a 303 redirect response.
-    fn check_capacity(&self, pattern: &str) -> Result<Option<HandlerResult>, HandlerError> {
+    ///
+    /// ⛔ **A config or a subscription this peer could not READ answers `500
+    /// storage_error` / `507`** (`Some` of the refusal) — never *no limit*, and
+    /// never a count that leaves it out: either admits past the operator's cap.
+    async fn check_capacity(&self, pattern: &str) -> Result<Option<HandlerResult>, HandlerError> {
+        let refused = |e: StoreError| {
+            Ok(Some(entity_handler::store_refusal_result(
+                &e,
+                "subscription:subscribe: the subscriber capacity",
+            )))
+        };
         let config_path = format!("/{}/system/config/subscription", self.local_peer_id);
-        let max_subscribers = match self.location_index.get(&config_path) {
-            Some(hash) => match self.content_store.get(&hash) {
-                Some(entity) => decode_max_subscribers_per_prefix(&entity.data),
-                None => None,
-            },
-            None => None,
+        let config = match self.location_index.lookup(&config_path).await {
+            Ok(Some(hash)) => self.content_store.load(&hash).await,
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
+        let max_subscribers = match config {
+            Ok(Some(entity)) => decode_max_subscribers_per_prefix(&entity.data),
+            Ok(None) => None,
+            Err(e) => return refused(e),
         };
 
         let max = match max_subscribers {
@@ -605,7 +657,10 @@ impl SubscriptionHandler {
         };
 
         // Count existing subscriptions matching this prefix
-        let count = self.count_subscriptions_for_prefix(pattern);
+        let count = match self.count_subscriptions_for_prefix(pattern).await {
+            Ok(c) => c,
+            Err(e) => return refused(e),
+        };
 
         if count >= max {
             tracing::debug!(
@@ -641,12 +696,13 @@ impl SubscriptionHandler {
     ///
     /// Iterates stored subscription entities under the subscription tree prefix
     /// and counts those whose pattern matches the requested prefix.
-    fn count_subscriptions_for_prefix(&self, pattern: &str) -> u64 {
+    /// `Err` when a subscription could not be read.
+    async fn count_subscriptions_for_prefix(&self, pattern: &str) -> Result<u64, StoreError> {
         let prefix = format!("/{}/system/subscription/", self.local_peer_id);
-        let entries = self.location_index.list(&prefix);
+        let entries = entity_store::scan_all(self.location_index.as_ref(), &prefix).await?;
         let mut count = 0u64;
         for entry in &entries {
-            if let Some(entity) = self.content_store.get(&entry.hash) {
+            if let Some(entity) = self.content_store.load(&entry.hash).await? {
                 if entity.entity_type == "system/subscription" {
                     if let Some(sub_pattern) = extract_pattern_from_sub_entity(&entity) {
                         if sub_pattern == pattern {
@@ -656,33 +712,40 @@ impl SubscriptionHandler {
                 }
             }
         }
-        count
+        Ok(count)
     }
 
     /// Scan tree for an orphaned subscription entity matching (pattern, deliver_uri).
     /// This catches cases where the engine terminated a subscription (e.g., during
     /// delivery) but the tree entity was not cleaned up.
-    fn find_tree_duplicate(&self, pattern: &str, deliver_uri: &str) -> Option<String> {
+    /// `Err` when a subscription could not be read.
+    async fn find_tree_duplicate(
+        &self,
+        pattern: &str,
+        deliver_uri: &str,
+    ) -> Result<Option<String>, StoreError> {
         let prefix = format!("/{}/system/subscription/", self.local_peer_id);
-        let entries = self.location_index.list(&prefix);
+        let entries = entity_store::scan_all(self.location_index.as_ref(), &prefix).await?;
         for entry in &entries {
-            if let Some(entity) = self.content_store.get(&entry.hash) {
+            if let Some(entity) = self.content_store.load(&entry.hash).await? {
                 if entity.entity_type == "system/subscription" {
                     let ep = extract_pattern_from_sub_entity(&entity);
                     let edu = extract_deliver_uri_from_entity(&entity);
                     if ep.as_deref() == Some(pattern) && edu.as_deref() == Some(deliver_uri) {
                         // Extract subscription ID from path
-                        let id = entry.path.strip_prefix(&prefix)?;
-                        return Some(id.to_string());
+                        let Some(id) = entry.path.strip_prefix(&prefix) else {
+                            return Ok(None);
+                        };
+                        return Ok(Some(id.to_string()));
                     }
                 }
             }
         }
-        None
+        Ok(None)
     }
 
     #[allow(clippy::too_many_arguments)] // renewal carries the full §4.2 subscription tuple
-    fn handle_renewal(
+    async fn handle_renewal(
         &self,
         existing_id: &str,
         pattern: &str,
@@ -739,13 +802,25 @@ impl SubscriptionHandler {
         self.content_store
             .put(token_entity.clone())
             .map_err(|e| HandlerError::Internal(e.to_string()))?;
-        let renewed_chain: Vec<Entity> =
-            entity_protocol::collect_authority_chain(&token_entity.content_hash, |h| {
-                included
-                    .get(h)
-                    .cloned()
-                    .or_else(|| self.content_store.get(h))
+        // ⛔ A link this peer could not READ is `500`/`507`, never a chain cut
+        // short at it (kept short, the renewed subscription's deliveries fail).
+        let walked = walk_with_loads(self.content_store.as_ref(), included, |resolve| {
+            entity_protocol::collect_authority_chain(&token_entity.content_hash, |h: &Hash| {
+                resolve(h)
             })
+        })
+        .await;
+        let walked = match walked {
+            Ok(w) => w,
+            Err(e) => {
+                generation.abandon(self.location_index.as_ref(), self.content_store.as_ref());
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "subscription:subscribe: the renewed deliver_token's chain",
+                ));
+            }
+        };
+        let renewed_chain: Vec<Entity> = walked
             .map(|c| c.into_iter().map(|(e, _)| e).collect())
             .unwrap_or_else(|_| vec![token_entity.clone()]);
         if let Err(entity_handler::KeepRefusal::Internal(e)) = entity_handler::keep_chain(
@@ -817,19 +892,35 @@ impl SubscriptionHandler {
             "/{}/system/subscription/{}",
             self.local_peer_id, subscription_id
         );
-        let hash = match self.location_index.get(&sub_path) {
-            Some(h) => h,
-            None => {
+        let hash = match self.location_index.lookup(&sub_path).await {
+            Ok(Some(h)) => h,
+            Ok(None) => {
                 return Ok(error_result(
                     STATUS_NOT_FOUND,
                     "subscription_not_found",
                     &format!("subscription {} not found", subscription_id),
                 ));
             }
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "subscription:unsubscribe: the subscription",
+                ))
+            }
         };
 
-        // Verify ownership
-        if let Some(entity) = self.content_store.get(&hash) {
+        // Verify ownership. ⛔ A subscription this peer could not READ is
+        // `500`: skipping the check let ANY caller unsubscribe it.
+        let stored = match self.content_store.load(&hash).await {
+            Ok(stored) => stored,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "subscription:unsubscribe: the subscription",
+                ))
+            }
+        };
+        if let Some(entity) = stored {
             if let Some(owner) = extract_subscriber_from_entity(&entity) {
                 if let Some(author) = ctx.author {
                     if owner != author {
@@ -879,6 +970,48 @@ struct SubscribeRequest {
     /// server to bundle the changed entity into the delivery envelope's
     /// `included` map. Default false.
     include_payload: bool,
+}
+
+// ---------------------------------------------------------------------------
+// A synchronous walk over a store that may wait
+// ---------------------------------------------------------------------------
+
+/// Run `walk` — a synchronous chain walk that resolves through a callback —
+/// with `carried` then the store behind its resolver, reading each entity it
+/// misses with `load` and walking again, until a pass reads nothing new: the
+/// answer the walk gives over `carried`-then-`get`, on a healthy store.
+/// ⛔ **`Err` when a read failed**, never *not found* (PLAN-2026-11-18-a
+/// step 3): the walks' own *unreachable* verdicts are refusals of a
+/// different cause.
+async fn walk_with_loads<T>(
+    content_store: &dyn ContentStore,
+    carried: &std::collections::HashMap<Hash, Entity>,
+    walk: impl Fn(&dyn Fn(&Hash) -> Option<Entity>) -> T,
+) -> Result<T, StoreError> {
+    let mut held: std::collections::HashMap<Hash, Entity> = std::collections::HashMap::new();
+    loop {
+        let missed = std::cell::RefCell::new(Vec::new());
+        let out = walk(&|h: &Hash| {
+            let found = carried.get(h).or_else(|| held.get(h)).cloned();
+            if found.is_none() {
+                missed.borrow_mut().push(*h);
+            }
+            found
+        });
+        let mut grew = false;
+        for h in missed.into_inner() {
+            if held.contains_key(&h) {
+                continue;
+            }
+            if let Some(e) = content_store.load(&h).await? {
+                held.insert(h, e);
+                grew = true;
+            }
+        }
+        if !grew {
+            return Ok(out);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1333,7 +1466,11 @@ mod tests {
     fn make_handler() -> (SubscriptionHandler, Arc<Engine>) {
         let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
         let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
-        let engine = Arc::new(Engine::new(store.clone(), index.clone(), test_peer_id()));
+        let engine = Arc::new(Engine::new(
+            store.clone(),
+            entity_store::Unhooked::over(index.clone()),
+            test_peer_id(),
+        ));
         let handler =
             SubscriptionHandler::new(engine.clone(), store, index, test_peer_id(), Hash::zero());
         (handler, engine)
@@ -1731,16 +1868,16 @@ mod tests {
         assert_eq!(limits.max_events, Some(2), "max_events should be 2");
     }
 
-    #[test]
-    fn test_check_capacity_no_config() {
+    #[tokio::test]
+    async fn test_check_capacity_no_config() {
         let (handler, _) = make_handler();
         // No config entity stored — should return None (no limit)
-        let result = handler.check_capacity("app/*").unwrap();
+        let result = handler.check_capacity("app/*").await.unwrap();
         assert!(result.is_none(), "no config means no capacity limit");
     }
 
-    #[test]
-    fn test_check_capacity_under_limit() {
+    #[tokio::test]
+    async fn test_check_capacity_under_limit() {
         let (handler, _) = make_handler();
 
         // Store config with max_subscribers_per_prefix = 2
@@ -1755,15 +1892,15 @@ mod tests {
         handler.location_index.set(&config_path, hash);
 
         // No subscriptions yet — should be under limit
-        let result = handler.check_capacity("app/*").unwrap();
+        let result = handler.check_capacity("app/*").await.unwrap();
         assert!(
             result.is_none(),
             "should be under limit with 0 subscriptions"
         );
     }
 
-    #[test]
-    fn test_check_capacity_at_limit() {
+    #[tokio::test]
+    async fn test_check_capacity_at_limit() {
         let (handler, _) = make_handler();
 
         // Store config with max_subscribers_per_prefix = 1
@@ -1796,15 +1933,15 @@ mod tests {
         handler.location_index.set(&sub_path, sub_hash);
 
         // Now capacity check for "app/*" should return a redirect
-        let result = handler.check_capacity("app/*").unwrap();
+        let result = handler.check_capacity("app/*").await.unwrap();
         assert!(result.is_some(), "should be at capacity");
         let redirect = result.unwrap();
         assert_eq!(redirect.status, STATUS_REDIRECT);
         assert_eq!(redirect.result.entity_type, "system/subscription/redirect");
     }
 
-    #[test]
-    fn test_check_capacity_different_prefix() {
+    #[tokio::test]
+    async fn test_check_capacity_different_prefix() {
         let (handler, _) = make_handler();
 
         // Store config with max_subscribers_per_prefix = 1
@@ -1837,7 +1974,7 @@ mod tests {
         handler.location_index.set(&sub_path, sub_hash);
 
         // Different prefix "other/*" — should NOT be at capacity
-        let result = handler.check_capacity("other/*").unwrap();
+        let result = handler.check_capacity("other/*").await.unwrap();
         assert!(
             result.is_none(),
             "different prefix should not be at capacity"
@@ -1865,8 +2002,8 @@ mod tests {
         assert_eq!(decode_max_subscribers_per_prefix(&data), None);
     }
 
-    #[test]
-    fn test_count_subscriptions_for_prefix() {
+    #[tokio::test]
+    async fn test_count_subscriptions_for_prefix() {
         let (handler, _) = make_handler();
 
         // Store two subscriptions for "app/*" and one for "other/*"
@@ -1889,9 +2026,27 @@ mod tests {
             handler.location_index.set(&sub_path, sub_hash);
         }
 
-        assert_eq!(handler.count_subscriptions_for_prefix("app/*"), 2);
-        assert_eq!(handler.count_subscriptions_for_prefix("other/*"), 1);
-        assert_eq!(handler.count_subscriptions_for_prefix("missing/*"), 0);
+        assert_eq!(
+            handler
+                .count_subscriptions_for_prefix("app/*")
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            handler
+                .count_subscriptions_for_prefix("other/*")
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            handler
+                .count_subscriptions_for_prefix("missing/*")
+                .await
+                .unwrap(),
+            0
+        );
     }
 
     // -------------------------------------------------------------------
@@ -2057,8 +2212,12 @@ mod tests {
         let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
         let retentions = Arc::new(entity_store::Retentions::new());
         let engine = Arc::new(
-            Engine::new(store.clone(), index.clone(), test_peer_id())
-                .with_retentions(retentions.clone()),
+            Engine::new(
+                store.clone(),
+                entity_store::Unhooked::over(index.clone()),
+                test_peer_id(),
+            )
+            .with_retentions(retentions.clone()),
         );
         let handler = SubscriptionHandler::new(
             engine.clone(),
@@ -2472,5 +2631,100 @@ mod tests {
         let ctx = make_subscribe_ctx(b, token_hash, "user/inbox", included);
         let result = handler.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_OK);
+    }
+
+    /// ⛔ **A subscription that is held and cannot be read is `500`, never an
+    /// unchecked unsubscribe** (PLAN-2026-11-18-a step 3). Owned by A, asked to
+    /// cancel by B: readable, `403 not_subscription_owner` (the control). Read
+    /// with `get`, the unreadable body skipped the ownership check and B
+    /// removed A's subscription with `200`. Now `(500, storage_error)`, and it
+    /// stays bound.
+    #[tokio::test]
+    async fn unsubscribe_over_an_unreadable_subscription_is_a_storage_error_not_an_unchecked_cancel(
+    ) {
+        let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let store: Arc<dyn ContentStore> = cold.clone();
+        let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let engine = Arc::new(Engine::new(
+            store.clone(),
+            entity_store::Unhooked::over(index.clone()),
+            test_peer_id(),
+        ));
+        let handler = SubscriptionHandler::new(
+            engine,
+            store.clone(),
+            index.clone(),
+            test_peer_id(),
+            Hash::zero(),
+        );
+        let owner = Hash::compute("system/peer", b"owner-a");
+        let other = Hash::compute("system/peer", b"caller-b");
+        let sub = SubscriptionData {
+            subscription_id: "sub-a".to_string(),
+            pattern: "app/*".to_string(),
+            events: vec!["created".into()],
+            deliver_uri: "user/inbox".to_string(),
+            deliver_operation: "receive".to_string(),
+            subscriber_identity: owner,
+            deliver_token: Hash::zero(),
+            created_at: 12345,
+            limits: None,
+            include_payload: false,
+        };
+        let sub_hash = store
+            .put(encode_subscription_entity(&sub).unwrap())
+            .unwrap();
+        let sub_path = format!("/{}/system/subscription/sub-a", test_peer_id());
+        index.set(&sub_path, sub_hash);
+        let cancel = || HandlerContext {
+            handler_grant: None,
+            caller_capability: None,
+            principal_capability: None,
+            serve_bound: None,
+            peer_root: false,
+            execute: make_execute(),
+            params: make_params(
+                "system/subscription/cancel-params",
+                entity_ecf::Value::Map(vec![(
+                    entity_ecf::text("subscription_id"),
+                    entity_ecf::text("sub-a"),
+                )]),
+            ),
+            pattern: "/test_peer/system/subscription".to_string(),
+            suffix: String::new(),
+            resource_target: None,
+            author: Some(other),
+            session_peer_id: None,
+            request_id: "r1".to_string(),
+            operation: "unsubscribe".to_string(),
+            execute_fn: None,
+            included: std::collections::HashMap::new(),
+            matching_grant: None,
+            capability_hash: None,
+            handler_grant_hash: None,
+            bounds: None,
+            is_external: false,
+            reactive_trigger: false,
+        };
+        let code = |r: &HandlerResult| {
+            (
+                r.status,
+                entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c),
+            )
+        };
+        let r = handler.handle(&cancel()).await.unwrap();
+        assert_eq!(
+            code(&r),
+            (403, Some("not_subscription_owner".to_string())),
+            "control: another caller may not cancel A's subscription"
+        );
+        cold.make_unreadable(sub_hash);
+        let r = handler.handle(&cancel()).await.unwrap();
+        assert_eq!(
+            code(&r),
+            (500, Some("storage_error".to_string())),
+            "an unreadable subscription skipped the ownership check"
+        );
+        assert_eq!(index.get(&sub_path), Some(sub_hash), "it stays bound");
     }
 }

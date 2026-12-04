@@ -51,7 +51,7 @@ async fn reverse_write_loop(
     loop {
         match events.recv().await {
             Ok(evt) => {
-                if let Err(e) = process_event(&handler, &evt, &tracker) {
+                if let Err(e) = process_event(&handler, &evt, &tracker).await {
                     tracing::trace!(error = %e, path = %evt.path, "reverse write skipped");
                 }
             }
@@ -61,7 +61,7 @@ async fn reverse_write_loop(
     }
 }
 
-fn process_event(
+async fn process_event(
     handler: &LocalFilesHandler,
     evt: &TreeChangeEvent,
     tracker: &ReverseTracker,
@@ -116,12 +116,14 @@ fn process_event(
             Ok(())
         }
         ChangeType::Created | ChangeType::Modified => {
-            reverse_write_file(handler, &root.fs_root, &fs_path, evt.hash, tracker, bare)
+            reverse_write_file(handler, &root.fs_root, &fs_path, evt.hash, tracker, bare).await
         }
     }
 }
 
-fn reverse_write_file(
+/// ⛔ `Err` when the file entity or its blob is held and could not be read —
+/// never *not arrived yet*: the loop logs the skip.
+async fn reverse_write_file(
     handler: &LocalFilesHandler,
     _root_fs: &std::path::Path,
     fs_path: &std::path::Path,
@@ -129,9 +131,10 @@ fn reverse_write_file(
     tracker: &ReverseTracker,
     bare_path: &str,
 ) -> Result<(), String> {
-    let entity = match handler.content_store.get(&file_entity_hash) {
-        Some(e) => e,
-        None => return Ok(()),
+    let entity = match handler.content_store.load(&file_entity_hash).await {
+        Ok(Some(e)) => e,
+        Ok(None) => return Ok(()),
+        Err(e) => return Err(format!("the file entity could not be read: {e}")),
     };
     if entity.entity_type != TYPE_FILE {
         return Ok(());
@@ -147,9 +150,10 @@ fn reverse_write_file(
     // pre-A2 4 MiB vs. post-A2 1 MiB) re-chunks the on-disk file at the
     // wrong size, hashes diverge, and the circuit-breaker spuriously
     // rewrites identical content. Spec §5.5 normative MUST.
-    let incoming_blob = match handler.content_store.get(&file_data.content) {
-        Some(b) => b,
-        None => return Ok(()), // Blob not yet arrived; await next sync delivery.
+    let incoming_blob = match handler.content_store.load(&file_data.content).await {
+        Ok(Some(b)) => b,
+        Ok(None) => return Ok(()), // Blob not yet arrived; await next sync delivery.
+        Err(e) => return Err(format!("the incoming blob could not be read: {e}")),
     };
     let incoming_chunk_size = match blob_chunk_size(&incoming_blob) {
         Ok(size) => size as usize,

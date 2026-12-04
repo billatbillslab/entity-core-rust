@@ -842,10 +842,11 @@ async fn handle_init(
 
     let mut builder = EntitySDK::builder()
         .keypair(primary_keypair)
-        .config(PeerConfig {
-            debug_open_grants: true,
-            ..PeerConfig::default()
-        })
+        // ⛔ browser-rust `B-163`: every Worker peer ran `debug_open_grants:
+        // true` from the first release until 2026-11-18. Enforced, as core
+        // `I-1` made `PeerManager` (`a46471c`): a debug posture is the
+        // operator's choice, never this host's default.
+        .config(PeerConfig::default())
         .connector(primary_connector)
         .with_dispatch_hook("worker/inspect-default", move |ev| {
             if !primary_inspect_enabled_for_hooks.load(Ordering::Relaxed) {
@@ -1010,10 +1011,8 @@ async fn handle_init(
         let pp_flag = Arc::new(AtomicBool::new(false));
         let pp_builder = PeerContextBuilder::new()
             .keypair(kp)
-            .config(PeerConfig {
-                debug_open_grants: true,
-                ..PeerConfig::default()
-            })
+            // ⛔ browser-rust `B-163` — enforced, as the primary above.
+            .config(PeerConfig::default())
             .connector(pp_connector);
         let mut pp_builder = install_inspect_hooks_on_builder(
             pp_builder,
@@ -1885,10 +1884,8 @@ fn handle_create_peer(
     // MessagePortConnector (OpenChannel.from_peer needs the source id).
     let new_pid = keypair.peer_id().to_string();
 
-    let config = PeerConfig {
-        debug_open_grants: true,
-        ..PeerConfig::default()
-    };
+    // ⛔ browser-rust `B-163` — enforced, as the primary in `init`.
+    let config = PeerConfig::default();
 
     let control_client = state.borrow().control_client.clone();
     let connector = build_per_peer_connector(control_client.as_ref(), &new_pid);

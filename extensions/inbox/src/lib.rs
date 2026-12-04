@@ -184,7 +184,21 @@ impl InboxHandler {
         // continuation dispatch may make remote calls that block if the
         // serve loop is occupied (same rationale as Go's goroutine approach).
         if let Some(cont_hash) = self.location_index.get(&path) {
-            if let Some(cont_entity) = self.content_store.get(&cont_hash) {
+            // ⛔ A body read may wait, and a failed one is not an absent one
+            // (PLAN-2026-11-17-c stage 1): answered `500 storage_error`, not
+            // "accepted" with the advance silently skipped. The message is
+            // stored write-ahead under its `request_id`, so a retry is the
+            // same binding.
+            let cont = match self.content_store.load(&cont_hash).await {
+                Ok(cont) => cont,
+                Err(e) => {
+                    return Ok(entity_handler::store_refusal_result(
+                        &e,
+                        "inbox receive: the continuation at the path could not be read",
+                    ))
+                }
+            };
+            if let Some(cont_entity) = cont {
                 if cont_entity.entity_type == "system/continuation"
                     || cont_entity.entity_type == "system/continuation/join"
                 {
@@ -196,17 +210,30 @@ impl InboxHandler {
                         let location_index = self.location_index.clone();
 
                         tracing::debug!(path = %path, "inbox: continuation found, spawning async advance");
+                        // ⛔ **A spawned task is its own root, so it opens its
+                        // own write scope** (`entity_store::scope`). The advance
+                        // joins it, and so does the cleanup that follows it:
+                        // one commit, so a message is never removed while its
+                        // advance is lost. Unscoped, the cleanup was visible
+                        // before it was kept (K-50 (b)).
                         spawn_task(async move {
-                            let advance_result = try_advance_continuation_async(
-                                &execute_fn,
-                                &path,
-                                &params_entity,
-                                &storage_path,
-                                &location_index,
-                            )
-                            .await;
-                            if advance_result {
-                                tracing::debug!(path = %path, "inbox: async continuation advanced");
+                            let (advance_result, kept) =
+                                entity_store::scope::run(try_advance_continuation_async(
+                                    &execute_fn,
+                                    &path,
+                                    &params_entity,
+                                    &storage_path,
+                                    &location_index,
+                                ))
+                                .await;
+                            match kept {
+                                Err(e) => {
+                                    tracing::warn!(path = %path, error = %e, "inbox: continuation advance not kept; the message stays")
+                                }
+                                Ok(()) if advance_result => {
+                                    tracing::debug!(path = %path, "inbox: async continuation advanced")
+                                }
+                                Ok(()) => {}
                             }
                         });
 
@@ -519,6 +546,116 @@ mod tests {
         assert!(entries[0]
             .path
             .starts_with(&format!("/{}/user/messages/", test_peer_id())));
+    }
+
+    /// ⛔ **A continuation that is held and cannot be read is not an absent
+    /// one** (PLAN-2026-11-17-c stage 1). Bound at the delivery path, held, and
+    /// unreadable: `receive` answers `(500, storage_error)`. Read with `get`, it
+    /// was `None`, so the message was "accepted" and the advance silently
+    /// skipped.
+    #[tokio::test]
+    async fn an_unreadable_continuation_is_a_storage_error_not_an_accepted_message() {
+        let pid = test_peer_id();
+        let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let index = Arc::new(MemoryLocationIndex::new());
+        let inbox = InboxHandler::new(store.clone(), index.clone(), pid.clone());
+        let cont = Entity::new("system/continuation", vec![0xa0]).unwrap();
+        let cont_hash = store.put(cont).unwrap();
+        index.set(&format!("/{pid}/user/messages"), cont_hash);
+        store.make_unreadable(cont_hash);
+
+        let ctx = make_ctx(&inbox, "receive", "user/messages");
+        let result = inbox.handle(&ctx).await.unwrap();
+        let code = entity_handler::decode_error_entity(&result.result).and_then(|(c, _)| c);
+        assert_eq!(
+            (result.status, code.as_deref()),
+            (500, Some("storage_error")),
+            "a failed read of the continuation answered as no continuation"
+        );
+    }
+
+    /// ⛔ **The spawned advance is one write scope, its cleanup included**
+    /// (K-50 (b), `PLAN-2026-11-18-a` step 1). Driven through `receive`, the
+    /// road's real entry point. The fake `execute_fn` opens no scope and binds
+    /// a path as an advance does, so both writes are unscoped unless the
+    /// spawned task opens one. Asserted: neither write is unscoped, and both
+    /// are in the **same** scope, so they commit together.
+    #[tokio::test]
+    async fn the_spawned_advance_and_its_cleanup_are_one_write_scope() {
+        let pid = test_peer_id();
+        let probe = Arc::new(entity_store::testing::ScopeProbe::new());
+        let content = Arc::new(MemoryContentStore::new());
+        let inbox = InboxHandler::new(content.clone(), probe.clone(), pid.clone());
+
+        let inbox_path = format!("/{pid}/user/messages");
+        let cont = Entity::new(
+            "system/continuation",
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![])),
+        )
+        .unwrap();
+        let cont_hash = content.put(cont).unwrap();
+        probe.set(&inbox_path, cont_hash);
+
+        let advance_write = format!("/{pid}/system/continuation/state");
+        let (advance_write_f, probe_f) = (advance_write.clone(), probe.clone());
+        let execute_fn: entity_handler::ExecuteFn = Arc::new(move |_, _, _, _| {
+            let (path, probe) = (advance_write_f.clone(), probe_f.clone());
+            Box::pin(async move {
+                probe.set(&path, entity_hash::Hash::zero());
+                let advanced = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
+                    entity_ecf::text("advanced"),
+                    entity_ecf::Value::Bool(true),
+                )]));
+                Ok(HandlerResult {
+                    status: STATUS_OK,
+                    result: Entity::new("system/continuation/advance-result", advanced).unwrap(),
+                    included: std::collections::HashMap::new(),
+                })
+            })
+        });
+
+        let mut ctx = make_ctx(&inbox, "receive", "user/messages");
+        ctx.execute_fn = Some(execute_fn);
+        let before = probe.writes().len();
+        let result = inbox.handle(&ctx).await.unwrap();
+        assert_eq!(result.status, STATUS_OK);
+
+        let stored = format!("{inbox_path}/test-req-1");
+        for _ in 0..1000 {
+            if !probe.has(&stored) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !probe.has(&stored),
+            "the advance never cleaned up the message"
+        );
+
+        // The receive's own store of `stored` is in its caller's scope, and
+        // here there is no caller. The cleanup is the LAST write to `stored`.
+        let spawned = probe.writes().split_off(before);
+        let advance = spawned
+            .iter()
+            .find(|(p, _)| *p == advance_write)
+            .expect("the advance wrote");
+        let cleanup = spawned
+            .iter()
+            .rev()
+            .find(|(p, _)| *p == stored)
+            .expect("the cleanup removed");
+        assert!(
+            advance.1.is_some(),
+            "the advance's write was made in no scope"
+        );
+        assert!(
+            cleanup.1.is_some(),
+            "the cleanup was made in no scope (K-50 (b))"
+        );
+        assert_eq!(
+            advance.1, cleanup.1,
+            "the advance and its cleanup must commit as one scope"
+        );
     }
 
     #[tokio::test]

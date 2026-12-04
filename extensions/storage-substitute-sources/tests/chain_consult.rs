@@ -221,3 +221,46 @@ async fn empty_chain_returns_disabled() {
 
     assert_eq!(result, Err(ConsultMiss::Disabled));
 }
+
+/// ⛔ **A chain entry that is held and cannot be read is not a missing one**
+/// (PLAN-2026-11-18-a step 3). Read with `get`, it was dropped, the chain
+/// read empty and the consult answered `Disabled` — "no substitute installed".
+/// Now the consult fails as `Transient` (503 `substitute_chain_pending`):
+/// retry, never a chain consulted without the entry it could not read.
+#[tokio::test]
+async fn an_unreadable_chain_entry_is_a_transient_failure_not_an_empty_chain() {
+    let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    let content_store: Arc<dyn entity_store::ContentStore> = cold.clone();
+    let location_index: Arc<dyn entity_store::LocationIndex> =
+        Arc::new(MemoryLocationIndex::default());
+    let entry = entity_entity::Entity::new(
+        entity_storage_substitute_sources::TYPE_SUBSTITUTE_SOURCE,
+        vec![0xa0],
+    )
+    .unwrap();
+    let entry_hash = content_store.put(entry).unwrap();
+    location_index.set(
+        &format!(
+            "/{}/{}one",
+            LOCAL_PEER,
+            entity_storage_substitute_sources::PATH_PREFIX_SUBSTITUTE_SOURCES
+        ),
+        entry_hash,
+    );
+    cold.make_unreadable(entry_hash);
+    let hook = ChainConsultHook::new(content_store, location_index, LOCAL_PEER);
+    let cap = token_with_grant(properly_scoped_consult_grant());
+    let result = hook
+        .consult(
+            &fake_hash(0xE1),
+            Some(&fake_hash(0xE2)),
+            Some(&cap),
+            None,
+            &nop_execute_fn(),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(ConsultMiss::Transient { attempted: 0, .. })),
+        "an unreadable entry was dropped and the chain read empty: {result:?}"
+    );
+}

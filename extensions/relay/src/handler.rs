@@ -20,7 +20,7 @@ use entity_ecf::Value;
 use entity_handler::{
     Handler, HandlerContext, HandlerError, HandlerResult, STATUS_BAD_REQUEST, STATUS_NOT_SUPPORTED,
 };
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::{ContentStore, LocationIndex, StoreError};
 
 use crate::data::{ForwardRequest, ForwardResult, PollRequest, PollResult, PutResult, StoreEntry};
 use crate::forwarder::{ForwardCtx, ForwardOutcome, RelayForwarder};
@@ -408,25 +408,38 @@ impl RelayHandler {
     /// owns the match semantics ([`entity_route::resolve`]). Returns the chosen
     /// next-hop peer-id (the destination itself for a `deliver` route → terminal),
     /// or `None` on no match → the caller surfaces `no_route`/502.
-    fn resolve_from_table(&self, destination: &str) -> Option<String> {
+    ///
+    /// ⛔ **A route that cannot be READ is `Err`, never skipped**: skipping one
+    /// changes which route wins, so a failed read became a less specific route
+    /// and a different next hop. The caller answers `500 storage_error`. A route
+    /// whose body is not held, or that does not decode as a route, is not a
+    /// route here and is skipped, as before.
+    async fn resolve_from_table(&self, destination: &str) -> Result<Option<String>, StoreError> {
         let prefix = format!("/{}/{}", self.peer_id, entity_route::ROUTE_PREFIX);
-        let listed = self.location_index.list(&prefix);
+        let listed = entity_store::scan_all(self.location_index.as_ref(), &prefix).await?;
         if listed.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let routes: Vec<entity_route::RouteData> = listed
-            .into_iter()
-            .filter_map(|e| self.content_store.get(&e.hash))
-            .filter_map(|ent| entity_route::RouteData::from_entity(&ent).ok())
-            .collect();
+        let mut routes: Vec<entity_route::RouteData> = Vec::with_capacity(listed.len());
+        for e in listed {
+            let Some(ent) = self.content_store.load(&e.hash).await? else {
+                continue;
+            };
+            if let Ok(route) = entity_route::RouteData::from_entity(&ent) {
+                routes.push(route);
+            }
+        }
 
-        match entity_route::resolve(&routes, destination, now_ms())? {
-            // A `deliver` route makes this relay terminal: name the destination
-            // as `next` so the §3.1.1 `next == destination` gate dispatches the
-            // bare inner envelope.
-            entity_route::RouteResolution::Deliver => Some(destination.to_string()),
-            entity_route::RouteResolution::Forward(via) => Some(via),
-        }
+        Ok(
+            match entity_route::resolve(&routes, destination, now_ms()) {
+                None => None,
+                // A `deliver` route makes this relay terminal: name the destination
+                // as `next` so the §3.1.1 `next == destination` gate dispatches the
+                // bare inner envelope.
+                Some(entity_route::RouteResolution::Deliver) => Some(destination.to_string()),
+                Some(entity_route::RouteResolution::Forward(via)) => Some(via),
+            },
+        )
     }
 
     async fn handle_forward(&self, ctx: &HandlerContext) -> HandlerResult {
@@ -470,9 +483,15 @@ impl RelayHandler {
             // No source route, no explicit next_hop — consult the local route
             // table (EXTENSION-ROUTE §3). A `deliver` route yields the
             // destination itself (terminal); a `forward` route yields `via`.
-            match self.resolve_from_table(&req.destination) {
-                Some(next) => (next, Vec::new()),
-                None => {
+            match self.resolve_from_table(&req.destination).await {
+                Ok(Some(next)) => (next, Vec::new()),
+                Err(e) => {
+                    return entity_handler::store_refusal_result(
+                        &e,
+                        "relay:forward: the route table",
+                    )
+                }
+                Ok(None) => {
                     return error(
                         STATUS_BAD_GATEWAY,
                         CODE_NO_ROUTE,
@@ -564,23 +583,31 @@ impl RelayHandler {
             // put_by = the relay (placement-identity); authorship stays the
             // inner-envelope signature (§3.2 — the two diverge here by design).
             ForwardOutcome::Unreachable => {
-                let namespace = match self
-                    .inbox_relay_resolver
-                    .resolve(&req.destination)
-                    .await
-                    .and_then(|decl| decl.namespace_for_relay(&self.peer_id))
-                {
-                    Some(ns) => ns, // (1) declared, targets us
-                    None if !self.disable_default_fallback => req.destination.clone(), // (2)
-                    None => {
-                        // (3) MX-required + no declaration targeting us.
-                        return error(
-                            STATUS_BAD_GATEWAY,
-                            CODE_NO_INBOX_RELAY,
-                            "destination unreachable and no usable inbox-relay declaration",
-                        );
+                // ⛔ A declaration this peer could not READ is not an absent one:
+                // falling back on it places the mail where the destination did
+                // not say. `500`, and nothing stored.
+                let declared = match self.inbox_relay_resolver.resolve(&req.destination).await {
+                    Ok(declared) => declared,
+                    Err(e) => {
+                        return entity_handler::store_refusal_result(
+                            &e,
+                            "relay:forward: the destination's inbox-relay declaration",
+                        )
                     }
                 };
+                let namespace =
+                    match declared.and_then(|decl| decl.namespace_for_relay(&self.peer_id)) {
+                        Some(ns) => ns, // (1) declared, targets us
+                        None if !self.disable_default_fallback => req.destination.clone(), // (2)
+                        None => {
+                            // (3) MX-required + no declaration targeting us.
+                            return error(
+                                STATUS_BAD_GATEWAY,
+                                CODE_NO_INBOX_RELAY,
+                                "destination unreachable and no usable inbox-relay declaration",
+                            );
+                        }
+                    };
 
                 // §3.1 v1.3 + §8.1 — store-write producer 2 of 2, and the
                 // reason `expires_at` exists on the OUTER forward-request at

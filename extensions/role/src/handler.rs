@@ -32,7 +32,7 @@ use entity_handler::{
     STATUS_FORBIDDEN, STATUS_NOT_FOUND, STATUS_NOT_SUPPORTED, STATUS_OK,
 };
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::{ContentStore, LocationIndex, StoreError};
 use entity_types::{TYPE_ROLE, TYPE_ROLE_ASSIGN_RESULT, TYPE_ROLE_EXCLUDE_RESULT};
 
 use crate::data::{
@@ -229,24 +229,38 @@ impl RoleHandler {
         }
 
         // Step 3: resolve role definition (handler reads under its own grant)
+        // ⛔ A definition this peer could not READ is not an absent one: `500`
+        // (or `507`), never `404 role_not_found` (PLAN-2026-11-18-a step 3).
         let role_def_path = self.qualify(&path_role_definition(&context, &role_name));
-        let role_hash = match self.location_index.get(&role_def_path) {
-            Some(h) => h,
-            None => {
+        let role_hash = match self.location_index.lookup(&role_def_path).await {
+            Ok(Some(h)) => h,
+            Ok(None) => {
                 return Ok(error(
                     STATUS_NOT_FOUND,
                     "role_not_found",
                     &format!("no role definition at {}", role_def_path),
                 ))
             }
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "role:assign: the role definition",
+                ))
+            }
         };
-        let role_entity = match self.content_store.get(&role_hash) {
-            Some(e) => e,
-            None => {
+        let role_entity = match self.content_store.load(&role_hash).await {
+            Ok(Some(e)) => e,
+            Ok(None) => {
                 return Ok(error(
                     STATUS_NOT_FOUND,
                     "role_not_found",
                     "role definition path bound but entity missing in content store",
+                ))
+            }
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "role:assign: the role definition",
                 ))
             }
         };
@@ -469,10 +483,10 @@ impl RoleHandler {
                 // The revoke first: a store failure in it then leaves the
                 // assignment, the link and the token as they were, and a retry
                 // finds all three (K-46).
-                match self.revoke_via_linkage(&context, &assignee, rn) {
+                match self.revoke_via_linkage(&context, &assignee, rn).await {
                     Ok(Some(h)) => revoked.push(h),
                     Ok(None) => {}
-                    Err(why) => return Ok(marker_not_written(&why)),
+                    Err(refused) => return Ok(*refused),
                 }
                 let assignment_path = self.qualify(&path_role_assignment(&context, &assignee, rn));
                 self.location_index.remove(&assignment_path);
@@ -482,12 +496,28 @@ impl RoleHandler {
                 // tokens precisely; then sweep the assignment subtree.
                 let link_prefix =
                     self.qualify(&prefix_role_derived_links_peer(&context, &assignee));
-                for link_entry in self.location_index.list(&link_prefix) {
+                // ⛔ A link set this peer could not READ revokes nothing it
+                // can name: `500`, nothing unbound (K-46).
+                let links = match entity_store::scan_all(self.location_index.as_ref(), &link_prefix)
+                    .await
+                {
+                    Ok(l) => l,
+                    Err(e) => {
+                        return Ok(entity_handler::store_refusal_result(
+                            &e,
+                            "role:unassign: the role links",
+                        ))
+                    }
+                };
+                for link_entry in links {
                     let role_seg = link_entry.path.rsplit('/').next().unwrap_or("").to_string();
-                    match self.revoke_via_linkage(&context, &assignee, &role_seg) {
+                    match self
+                        .revoke_via_linkage(&context, &assignee, &role_seg)
+                        .await
+                    {
                         Ok(Some(h)) => revoked.push(h),
                         Ok(None) => {}
-                        Err(why) => return Ok(marker_not_written(&why)),
+                        Err(refused) => return Ok(*refused),
                     }
                 }
                 let assn_prefix = self.qualify(&prefix_role_assignment_peer(&context, &assignee));
@@ -536,13 +566,26 @@ impl RoleHandler {
     }
 
     /// The token the linkage for `(context, peer, role)` names, if any.
-    fn linked_token(&self, context: &str, peer_id_hex: &str, role_name: &str) -> Option<Hash> {
+    ///
+    /// ⛔ **`Err` when the link is bound and could not be read** — never
+    /// *no T_old*: the re-derive would then issue T_new and leave T_old (which
+    /// may be WIDER) live with no marker (K-46).
+    async fn linked_token(
+        &self,
+        context: &str,
+        peer_id_hex: &str,
+        role_name: &str,
+    ) -> Result<Option<Hash>, StoreError> {
         let link_path = self.qualify(&path_role_derived_link(context, peer_id_hex, role_name));
-        let link_hash = self.location_index.get(&link_path)?;
-        let link_entity = self.content_store.get(&link_hash)?;
-        RoleDerivedTokenLinkData::from_entity(&link_entity)
+        let Some(link_hash) = self.location_index.lookup(&link_path).await? else {
+            return Ok(None);
+        };
+        let Some(link_entity) = self.content_store.load(&link_hash).await? else {
+            return Ok(None);
+        };
+        Ok(RoleDerivedTokenLinkData::from_entity(&link_entity)
             .ok()
-            .map(|l| l.token_hash)
+            .map(|l| l.token_hash))
     }
 
     /// SI-5 + IA12: read the linkage entity for `(context, peer, role)`,
@@ -554,21 +597,31 @@ impl RoleHandler {
     /// ⛔ **`Err`: a store failure, and NOTHING was unbound** (K-46). A link
     /// that is bound and does not read used to be unbound here as if it were
     /// garbage — and the link is the only road to its token, so the token was
-    /// left live with no marker and nothing left that could find it.
-    fn revoke_via_linkage(
+    /// left live with no marker and nothing left that could find it. The
+    /// `Err` is the refusal the operation answers (`500`/`507`).
+    async fn revoke_via_linkage(
         &self,
         context: &str,
         peer_id_hex: &str,
         role_name: &str,
-    ) -> Result<Option<Hash>, String> {
+    ) -> Result<Option<Hash>, Box<HandlerResult>> {
         let link_path = self.qualify(&path_role_derived_link(context, peer_id_hex, role_name));
-        let Some(link_hash) = self.location_index.get(&link_path) else {
-            return Ok(None);
+        let what = format!("role: the role link at {link_path}");
+        let link_hash = match self.location_index.lookup(&link_path).await {
+            Ok(Some(h)) => h,
+            Ok(None) => return Ok(None),
+            Err(e) => return Err(Box::new(entity_handler::store_refusal_result(&e, &what))),
         };
-        let Some(link_entity) = self.content_store.get(&link_hash) else {
-            return Err(format!(
-                "the role link at {link_path} is bound and could not be read"
-            ));
+        // A link bound and not held is refused as before: it is the only road
+        // to its token, so nothing is unbound.
+        let link_entity = match self.content_store.load(&link_hash).await {
+            Ok(Some(e)) => e,
+            Ok(None) => {
+                return Err(Box::new(marker_not_written(&format!(
+                    "the role link at {link_path} is bound and could not be read"
+                ))))
+            }
+            Err(e) => return Err(Box::new(entity_handler::store_refusal_result(&e, &what))),
         };
         let link = match RoleDerivedTokenLinkData::from_entity(&link_entity) {
             Ok(l) => l,
@@ -586,10 +639,10 @@ impl RoleHandler {
         // S-7 deletes the path-binding rule, so removing `token_path` alone
         // revokes nothing — see `write_revocation_marker_for`.
         if !self.write_revocation_marker_for(link.token_hash, None) {
-            return Err(format!(
+            return Err(Box::new(marker_not_written(&format!(
                 "the revocation marker for {} did not land",
                 link.token_hash
-            ));
+            ))));
         }
         let removed = self.location_index.remove(&token_path);
         // ⚠ **The signature is NOT unbound.** S-10: *a verified binding is
@@ -1033,13 +1086,19 @@ impl RoleHandler {
         // Re-derive cascade per §5.5 / IA9 (issue-first ordering). The
         // caller's cap is passed for the per-assignee RL2 re-check
         // (SI-15 skip-and-continue).
-        let re_derived = self.re_derive_role_assignees(
-            &context,
-            &role_name,
-            ctx.caller_capability.as_ref(),
-            &ctx.included,
-            ctx.author,
-        )?;
+        let re_derived = match self
+            .re_derive_role_assignees(
+                &context,
+                &role_name,
+                ctx.caller_capability.as_ref(),
+                &ctx.included,
+                ctx.author,
+            )
+            .await
+        {
+            Ok(s) => s,
+            Err(refused) => return Ok(*refused),
+        };
         if let Some(token) = re_derived.marker_not_written {
             return Ok(marker_not_written(&format!(
                 "the definition is bound; the re-derive stopped where the marker for {token} did not land"
@@ -1086,7 +1145,16 @@ impl RoleHandler {
         // 404 if the role-definition path is unbound — necessary so the
         // op surfaces the missing-role case before walking assignments.
         let role_def_path = self.qualify(&path_role_definition(&context, &role_name));
-        if self.location_index.get(&role_def_path).is_none() {
+        let bound = match self.location_index.probe(&role_def_path).await {
+            Ok(b) => b,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "role:re-derive: the role definition",
+                ))
+            }
+        };
+        if !bound {
             return Ok(error(
                 STATUS_NOT_FOUND,
                 "role_not_found",
@@ -1112,13 +1180,19 @@ impl RoleHandler {
             ));
         }
 
-        let summary = self.re_derive_role_assignees(
-            &context,
-            &role_name,
-            ctx.caller_capability.as_ref(),
-            &ctx.included,
-            ctx.author,
-        )?;
+        let summary = match self
+            .re_derive_role_assignees(
+                &context,
+                &role_name,
+                ctx.caller_capability.as_ref(),
+                &ctx.included,
+                ctx.author,
+            )
+            .await
+        {
+            Ok(s) => s,
+            Err(refused) => return Ok(*refused),
+        };
         if let Some(token) = summary.marker_not_written {
             return Ok(marker_not_written(&format!(
                 "the re-derive stopped where the marker for {token} did not land"
@@ -1236,7 +1310,16 @@ impl RoleHandler {
             &delegator_segment,
             &role_name,
         ));
-        if self.location_index.get(&assignment_path).is_none() {
+        let holds = match self.location_index.probe(&assignment_path).await {
+            Ok(b) => b,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "role:delegate: the delegator's assignment",
+                ))
+            }
+        };
+        if !holds {
             return Ok(error(
                 STATUS_FORBIDDEN,
                 "delegator_does_not_hold_role",
@@ -1250,23 +1333,37 @@ impl RoleHandler {
             &delegator_segment,
             &role_name,
         ));
-        let link_hash = match self.location_index.get(&link_path) {
-            Some(h) => h,
-            None => {
+        // ⛔ A link or parent this peer could not READ is `500`/`507`, never
+        // `403 no_parent_cap`: that code names a cause that is not this one.
+        let link_hash = match self.location_index.lookup(&link_path).await {
+            Ok(Some(h)) => h,
+            Ok(None) => {
                 return Ok(error(
                     STATUS_FORBIDDEN,
                     "no_parent_cap",
                     "no derived-token linkage entity for delegator's role assignment",
                 ))
             }
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "role:delegate: the delegator's role link",
+                ))
+            }
         };
-        let link_entity = match self.content_store.get(&link_hash) {
-            Some(e) => e,
-            None => {
+        let link_entity = match self.content_store.load(&link_hash).await {
+            Ok(Some(e)) => e,
+            Ok(None) => {
                 return Ok(error(
                     STATUS_FORBIDDEN,
                     "no_parent_cap",
                     "linkage entity bound but missing in content store",
+                ))
+            }
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "role:delegate: the delegator's role link",
                 ))
             }
         };
@@ -1281,13 +1378,19 @@ impl RoleHandler {
             }
         };
         let parent_token_hash = link.token_hash;
-        let parent_entity = match self.content_store.get(&parent_token_hash) {
-            Some(e) => e,
-            None => {
+        let parent_entity = match self.content_store.load(&parent_token_hash).await {
+            Ok(Some(e)) => e,
+            Ok(None) => {
                 return Ok(error(
                     STATUS_FORBIDDEN,
                     "no_parent_cap",
                     "linkage references token hash that is missing from content store",
+                ))
+            }
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "role:delegate: the delegator's role-derived cap",
                 ))
             }
         };
@@ -1453,7 +1556,14 @@ impl RoleHandler {
     /// per-peer RL2 check fails mid-cascade is recorded in
     /// `skipped_grantees` and the cascade continues; that assignee
     /// keeps T_old.
-    fn re_derive_role_assignees(
+    ///
+    /// ⛔ **`Err` is the refusal the operation answers** when a read the
+    /// cascade decides on fails (`500`/`507`): the definition, the assignment
+    /// set, the handler grant's `expires_at`, a T_old link. Answered as absent
+    /// they meant no re-derive, a cap with no handler-grant bound, or T_new
+    /// issued with T_old left live — so the cascade stops there instead, as it
+    /// does on a marker the store refused.
+    async fn re_derive_role_assignees(
         &self,
         context: &str,
         role_name: &str,
@@ -1467,16 +1577,24 @@ impl RoleHandler {
         // one it replaces, which is the direction that makes skipping the
         // clause here a live escalation rather than an inconsistency.
         author: Option<Hash>,
-    ) -> Result<ReDeriveSummary, HandlerError> {
+    ) -> Result<ReDeriveSummary, Box<HandlerResult>> {
+        let refused = |e: StoreError, what: &str| {
+            Box::new(entity_handler::store_refusal_result(
+                &e,
+                &format!("role: re-derive: {what}"),
+            ))
+        };
         // Read current role definition for grant templates.
         let role_def_path = self.qualify(&path_role_definition(context, role_name));
-        let role_hash = match self.location_index.get(&role_def_path) {
-            Some(h) => h,
-            None => return Ok(ReDeriveSummary::default()),
+        let role_hash = match self.location_index.lookup(&role_def_path).await {
+            Ok(Some(h)) => h,
+            Ok(None) => return Ok(ReDeriveSummary::default()),
+            Err(e) => return Err(refused(e, "the role definition")),
         };
-        let role_entity = match self.content_store.get(&role_hash) {
-            Some(e) => e,
-            None => return Ok(ReDeriveSummary::default()),
+        let role_entity = match self.content_store.load(&role_hash).await {
+            Ok(Some(e)) => e,
+            Ok(None) => return Ok(ReDeriveSummary::default()),
+            Err(e) => return Err(refused(e, "the role definition")),
         };
         let role_def = match RoleData::from_entity(&role_entity) {
             Ok(r) => r,
@@ -1484,7 +1602,9 @@ impl RoleHandler {
         };
 
         let assignment_prefix = self.qualify(&prefix_role_assignment(context));
-        let entries = self.location_index.list(&assignment_prefix);
+        let entries = entity_store::scan_all(self.location_index.as_ref(), &assignment_prefix)
+            .await
+            .map_err(|e| refused(e, "the assignments"))?;
 
         let mut summary = ReDeriveSummary::default();
         // v1.7 §5.3: handler grant's expires_at feeds the MIN_DEFINED bound
@@ -1492,13 +1612,26 @@ impl RoleHandler {
         // grant hash is NOT used as the issued cap's `parent` — role-derived
         // caps are root caps. We still load the handler-grant token here to
         // read its `expires_at`.
-        let handler_grant_hash = self.location_index.get(
-            &self
-                .qualified_pattern
-                .replace("/system/role", "/system/capability/grants/system/role"),
-        );
-        let parent_expires = handler_grant_hash
-            .and_then(|h| self.content_store.get(&h))
+        // ⛔ A handler grant this peer could not READ is not an absent one:
+        // absent drops its `expires_at` from MIN_DEFINED, so every cap the
+        // cascade issued would outlive the authority it was derived under.
+        let handler_grant_path = self
+            .qualified_pattern
+            .replace("/system/role", "/system/capability/grants/system/role");
+        let handler_grant_hash = self
+            .location_index
+            .lookup(&handler_grant_path)
+            .await
+            .map_err(|e| refused(e, "the handler grant"))?;
+        let handler_grant = match handler_grant_hash {
+            Some(h) => self
+                .content_store
+                .load(&h)
+                .await
+                .map_err(|e| refused(e, "the handler grant"))?,
+            None => None,
+        };
+        let parent_expires = handler_grant
             .and_then(|e| CapabilityToken::from_entity(&e).ok())
             .and_then(|t| t.expires_at);
         let role_ttl = role_metadata_ttl(&role_def.metadata);
@@ -1597,7 +1730,10 @@ impl RoleHandler {
             // whole `role-derived/{ctx}/{peer}/` prefix also holds the peer's
             // OTHER roles' tokens and the delegations it received, and
             // re-deriving one role used to revoke all of them.
-            let t_old = self.linked_token(context, &assignee_hex, role_name);
+            let t_old = self
+                .linked_token(context, &assignee_hex, role_name)
+                .await
+                .map_err(|e| refused(e, "the assignee's role link (T_old)"))?;
 
             // PR-1: parent: None — role-derived caps are root caps.
             let new_token_hash = match self.derive_and_persist_token(

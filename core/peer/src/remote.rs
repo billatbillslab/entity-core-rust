@@ -1336,7 +1336,23 @@ impl RemoteState {
 /// Amendment 12 §A3 liveness surface was never produced for connections those arms
 /// established. Call THIS instead (it takes `&Arc<PeerShared>`, so there is no
 /// `&Peer`-across-await problem to dodge); do not hand-roll the handshake.
+///
+/// ⛔ **A dial is one write scope** (`entity_store::scope`,
+/// `PLAN-2026-11-18-a` step 1): the held grant, the session entity, the
+/// connection state and the liveness status it writes commit together before
+/// the endpoint is handed back, and a commit that failed is the dial's `Err`.
+/// Called from a dispatch it joins that scope; from the app, a worker message
+/// or a spawned delivery it is its own root, where it wrote unscoped before.
 pub async fn connect_and_pool(
+    shared: &Arc<crate::PeerShared>,
+    addr: &str,
+) -> Result<Arc<dyn RemoteEndpoint>, PeerError> {
+    let (dialed, kept) = entity_store::scope::run(connect_and_pool_unscoped(shared, addr)).await;
+    dialed.and_then(|endpoint| kept.map(|()| endpoint).map_err(PeerError::from))
+}
+
+/// [`connect_and_pool`]'s body, outside a scope.
+async fn connect_and_pool_unscoped(
     shared: &Arc<crate::PeerShared>,
     addr: &str,
 ) -> Result<Arc<dyn RemoteEndpoint>, PeerError> {
@@ -1379,7 +1395,8 @@ pub async fn connect_and_pool(
         shared.location_index.as_ref(),
         shared.peer_id.as_str(),
         &remote,
-    );
+    )
+    .await;
     // §3.13 establish transition (ruling C) + §A3 `connected` write
     // (§6.2, dialer side) carrying the `connection` path ref.
     let conn_path = crate::connection_state::write_connection_active(
@@ -1422,8 +1439,43 @@ pub async fn connect_and_pool(
 ///
 /// On connection failure, the pool entry is NOT created.
 /// On send/recv failure, the caller should call `pool.remove(peer_id)`.
+///
+/// ⛔ **A dial is one write scope** (`entity_store::scope`,
+/// `PLAN-2026-11-18-a` step 1): the held grant, the session entity, the
+/// connection state and the liveness status it writes commit together before
+/// the endpoint is handed back, and a commit that failed is the dial's `Err`.
+/// Called from a dispatch it joins that scope; from the app, a worker message
+/// or a spawned delivery it is its own root, where it wrote unscoped before.
 #[allow(clippy::too_many_arguments)]
 pub async fn get_or_connect(
+    pool: &RemoteState,
+    peer_id: &str,
+    keypair: &IdentityKeypair,
+    content_store: &dyn ContentStore,
+    location_index: &dyn LocationIndex,
+    local_peer_id: &str,
+    connector: &dyn Connector,
+    home_format: u8,
+    reentry: Option<Arc<crate::PeerShared>>,
+) -> Result<Arc<dyn RemoteEndpoint>, PeerError> {
+    let (dialed, kept) = entity_store::scope::run(get_or_connect_unscoped(
+        pool,
+        peer_id,
+        keypair,
+        content_store,
+        location_index,
+        local_peer_id,
+        connector,
+        home_format,
+        reentry,
+    ))
+    .await;
+    dialed.and_then(|endpoint| kept.map(|()| endpoint).map_err(PeerError::from))
+}
+
+/// [`get_or_connect`]'s body, outside a scope.
+#[allow(clippy::too_many_arguments)]
+async fn get_or_connect_unscoped(
     pool: &RemoteState,
     peer_id: &str,
     keypair: &IdentityKeypair,
@@ -1469,8 +1521,13 @@ pub async fn get_or_connect(
         content_store,
         location_index,
         local_peer_id,
-    ) {
+    )
+    .await
+    {
         Ok(a) => a,
+        // ⛔ A profile this peer could not READ is not a resolution miss: the
+        // fallbacks below are for a peer with no durable profile.
+        Err(PeerError::Storage(e)) => return Err(PeerError::Storage(e)),
         Err(e) => {
             if let Some(inbound) = pool.get_inbound(peer_id) {
                 tracing::debug!(
@@ -1709,7 +1766,7 @@ async fn adopt_transport_connection(
     // {remote_peer_id}`. Preserves any pre-existing
     // `minted_capability` from a prior inbound dial from this peer
     // (§9.1 R6-a — one entity per peer, two cap fields).
-    write_held_session_entity(content_store, location_index, local_peer_id, &conn);
+    write_held_session_entity(content_store, location_index, local_peer_id, &conn).await;
 
     // §3.13 establish transition (ruling C, full-conformance surface):
     // record how we are attached, then the Amendment 12 §A3 `connected`
@@ -2116,7 +2173,21 @@ fn keep_a_held_grant(
 /// silent success** — [`RemoteEndpoint::install_renewed_grant`] says whether it
 /// took it, rather than this reporting a renew the next request will not
 /// present.
+///
+/// ⛔ **A renew is one write scope**, as a dial is ([`connect_and_pool`]): the
+/// rewritten session capability and the kept grant commit before the token's
+/// hash is handed back.
 pub async fn renew_held_grant(
+    shared: &Arc<crate::PeerShared>,
+    peer_id: &str,
+) -> Result<Hash, PeerError> {
+    let (renewed, kept) =
+        entity_store::scope::run(renew_held_grant_unscoped(shared, peer_id)).await;
+    renewed.and_then(|token| kept.map(|()| token).map_err(PeerError::from))
+}
+
+/// [`renew_held_grant`]'s body, outside a scope.
+async fn renew_held_grant_unscoped(
     shared: &Arc<crate::PeerShared>,
     peer_id: &str,
 ) -> Result<Hash, PeerError> {
@@ -2177,7 +2248,8 @@ pub async fn renew_held_grant(
         &shared.peer_id.to_string(),
         peer_id,
         &cap,
-    );
+    )
+    .await?;
     if endpoint.install_renewed_grant(cap, resp.included.clone()) {
         Ok(token)
     } else {
@@ -2200,31 +2272,36 @@ pub async fn renew_held_grant(
 /// connection, renew `Ok`, pull `403`.
 ///
 /// No session row means nothing to replace — there is no standing credential to
-/// relax with either way — so it is logged and left.
-fn rewrite_held_session_capability(
+/// relax with either way — so it is logged and left. ⛔ **A row that cannot be
+/// READ is `Err`**, and the renew fails: left unrewritten, a sub-dispatch kept
+/// presenting the old grant while the renew answered `Ok`.
+async fn rewrite_held_session_capability(
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
     local_peer_id: &str,
     remote_peer_id: &str,
     cap: &Entity,
-) {
+) -> Result<(), entity_store::StoreError> {
     let Some(hex) =
-        resolve_peer_id_hex(remote_peer_id, content_store, location_index, local_peer_id)
+        load_peer_id_hex(remote_peer_id, content_store, location_index, local_peer_id).await?
     else {
         tracing::debug!(
             remote_peer_id,
             "connect:renew: no identity hash; session row not rewritten"
         );
-        return;
+        return Ok(());
     };
     let path = format!("/{local_peer_id}/system/peer/session/{hex}");
-    let Some(prior) = location_index
-        .get(&path)
-        .and_then(|h| content_store.get(&h))
-        .and_then(|e| crate::session_entity::PeerSession::from_entity(&e).ok())
-    else {
+    let prior = match location_index.lookup(&path).await? {
+        Some(h) => content_store
+            .load(&h)
+            .await?
+            .and_then(|e| crate::session_entity::PeerSession::from_entity(&e).ok()),
+        None => None,
+    };
+    let Some(prior) = prior else {
         tracing::debug!(path = %path, "connect:renew: no session row to rewrite");
-        return;
+        return Ok(());
     };
     let now_ms = web_time::SystemTime::now()
         .duration_since(web_time::UNIX_EPOCH)
@@ -2241,6 +2318,7 @@ fn rewrite_held_session_capability(
             tracing::warn!(path = %path, error = %e, "connect:renew: session row not rewritten")
         }
     }
+    Ok(())
 }
 
 /// R6 dialer-side write: record the cap received from remote at handshake
@@ -2249,7 +2327,9 @@ fn rewrite_held_session_capability(
 /// any pre-existing `minted_capability` (granter-side bookkeeping from
 /// a prior inbound dial). Errors are logged + ignored — a failure
 /// here forces the next dial to re-write, no correctness loss.
-pub(crate) fn write_held_session_entity(
+/// ⛔ **A prior row that cannot be READ writes nothing** (logged): written
+/// over as if absent, it dropped the row's `minted_capability`.
+pub(crate) async fn write_held_session_entity(
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
     local_peer_id: &str,
@@ -2295,10 +2375,22 @@ pub(crate) fn write_held_session_entity(
 
     // Read existing session entity (if any) and merge, preserving
     // any pre-existing minted_capability.
-    let existing = location_index
-        .get(&path)
-        .and_then(|h| content_store.get(&h))
-        .and_then(|e| crate::session_entity::PeerSession::from_entity(&e).ok());
+    let read = match location_index.lookup(&path).await {
+        Ok(Some(h)) => content_store.load(&h).await,
+        Ok(None) => Ok(None),
+        Err(e) => Err(e),
+    };
+    let existing = match read {
+        Ok(found) => found.and_then(|e| crate::session_entity::PeerSession::from_entity(&e).ok()),
+        Err(e) => {
+            tracing::warn!(
+                path = %path,
+                error = %e,
+                "R6 dialer: the session row could not be read; not overwritten"
+            );
+            return;
+        }
+    };
 
     let session_to_write = match existing {
         Some(prior) => prior.with_held(held, now_ms),
@@ -2411,6 +2503,10 @@ pub fn resolve_peer_identity_hash(
     Hash::from_bytes(&bytes).ok()
 }
 
+// step 5 deletes: kept for `resolve_peer_identity_hash` (`pub`, called by
+// `bindings/sdk`) and its synchronous callers; [`load_peer_id_hex`] is the
+// waiting form, through the same per-entry matches.
+#[allow(clippy::disallowed_methods)]
 pub fn resolve_peer_id_hex(
     peer_id: &str,
     content_store: &dyn ContentStore,
@@ -2430,11 +2526,8 @@ pub fn resolve_peer_id_hex(
         let Some(entity) = content_store.get(&entry.hash) else {
             continue;
         };
-        let Ok(session) = crate::session_entity::PeerSession::from_entity(&entity) else {
-            continue;
-        };
-        if session.remote_peer_id == peer_id {
-            return Some(session.remote_identity_hash.to_hex());
+        if let Some(hex) = session_names_peer(&entity, peer_id) {
+            return Some(hex);
         }
     }
 
@@ -2450,32 +2543,81 @@ pub fn resolve_peer_id_hex(
         let Some(entity) = content_store.get(&entry.hash) else {
             continue;
         };
-        let profile_peer_id = match entity.entity_type.as_str() {
-            crate::transport_profile::TYPE_PEER_TRANSPORT_TCP => {
-                crate::transport_profile::TcpProfileData::from_entity(&entity)
-                    .ok()
-                    .map(|p| p.peer_id)
-            }
-            crate::transport_profile::TYPE_PEER_TRANSPORT_HTTP => {
-                crate::transport_profile::HttpProfileData::from_entity(&entity)
-                    .ok()
-                    .map(|p| p.peer_id)
-            }
-            _ => None,
-        };
-        if profile_peer_id.as_deref() == Some(peer_id) {
-            // `entry.path` is `/{local}/system/peer/transport/{hex}/{id}`.
-            // The hex is the first segment after `transport_prefix`.
-            if let Some(rest) = entry.path.strip_prefix(&transport_prefix) {
-                if let Some(hex) = rest.split('/').next() {
-                    if !hex.is_empty() {
-                        return Some(hex.to_string());
-                    }
-                }
-            }
+        if let Some(hex) = profile_names_peer(&entry.path, &entity, peer_id, &transport_prefix) {
+            return Some(hex);
         }
     }
     None
+}
+
+/// [`resolve_peer_id_hex`] through reads that may wait and fail: `Ok(None)`
+/// when neither source resolves, and ⛔ **`Err` when a session or a profile
+/// could not be READ** — never skipped, because the entry skipped may be the
+/// one that names `peer_id`, and the answer is then *cannot derive* or a later
+/// source's, not this peer's.
+pub async fn load_peer_id_hex(
+    peer_id: &str,
+    content_store: &dyn ContentStore,
+    location_index: &dyn LocationIndex,
+    local_peer_id: &str,
+) -> Result<Option<String>, entity_store::StoreError> {
+    if let Some(hex) = entity_crypto::PeerId::from(peer_id).identity_hex_local() {
+        return Ok(Some(hex));
+    }
+    let session_prefix = format!("/{}/system/peer/session/", local_peer_id);
+    for entry in entity_store::scan_all(location_index, &session_prefix).await? {
+        let Some(entity) = content_store.load(&entry.hash).await? else {
+            continue;
+        };
+        if let Some(hex) = session_names_peer(&entity, peer_id) {
+            return Ok(Some(hex));
+        }
+    }
+    let transport_prefix = format!("/{}/system/peer/transport/", local_peer_id);
+    for entry in entity_store::scan_all(location_index, &transport_prefix).await? {
+        let Some(entity) = content_store.load(&entry.hash).await? else {
+            continue;
+        };
+        if let Some(hex) = profile_names_peer(&entry.path, &entity, peer_id, &transport_prefix) {
+            return Ok(Some(hex));
+        }
+    }
+    Ok(None)
+}
+
+/// Source 1's match: a session entity whose `remote_peer_id` is `peer_id`.
+fn session_names_peer(entity: &Entity, peer_id: &str) -> Option<String> {
+    let session = crate::session_entity::PeerSession::from_entity(entity).ok()?;
+    (session.remote_peer_id == peer_id).then(|| session.remote_identity_hash.to_hex())
+}
+
+/// Source 2's match: a live transport profile embedding `peer_id`, whose hex
+/// is the first path segment after `transport_prefix`.
+fn profile_names_peer(
+    path: &str,
+    entity: &Entity,
+    peer_id: &str,
+    transport_prefix: &str,
+) -> Option<String> {
+    let profile_peer_id = match entity.entity_type.as_str() {
+        crate::transport_profile::TYPE_PEER_TRANSPORT_TCP => {
+            crate::transport_profile::TcpProfileData::from_entity(entity)
+                .ok()
+                .map(|p| p.peer_id)
+        }
+        crate::transport_profile::TYPE_PEER_TRANSPORT_HTTP => {
+            crate::transport_profile::HttpProfileData::from_entity(entity)
+                .ok()
+                .map(|p| p.peer_id)
+        }
+        _ => None,
+    };
+    if profile_peer_id.as_deref() != Some(peer_id) {
+        return None;
+    }
+    // `path` is `/{local}/system/peer/transport/{hex}/{id}`.
+    let hex = path.strip_prefix(transport_prefix)?.split('/').next()?;
+    (!hex.is_empty()).then(|| hex.to_string())
 }
 
 /// Resolve a peer's transport address from the tree.
@@ -2509,7 +2651,12 @@ pub fn resolve_peer_id_hex(
 /// shape `system/peer/transport/{peer_id}` with `{address}` field is
 /// no longer accepted; callers that wrote the flat shape MUST republish
 /// as `system/peer/transport/tcp` profiles per §6.5.2a.
-pub fn resolve_transport_address(
+///
+/// ⛔ **A profile that cannot be READ is `PeerError::Storage`, never skipped**
+/// (PLAN-2026-11-18-a step 3): its `priority` decides the order, so skipping
+/// it dialed a different endpoint. A profile not held, or one that does not
+/// decode, is a diagnostic and the walk goes on, as before.
+pub async fn resolve_transport_address(
     peer_id: &str,
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
@@ -2520,7 +2667,8 @@ pub fn resolve_transport_address(
     // locally; SHA-256-form (the canonical form for Ed448 and other keys
     // exceeding the v7.65 §4 substrate floor) recovers the hex from the
     // cached session entity written at handshake (v7.67 Phase 2).
-    let peer_hex = resolve_peer_id_hex(peer_id, content_store, location_index, local_peer_id)
+    let peer_hex = load_peer_id_hex(peer_id, content_store, location_index, local_peer_id)
+        .await?
         .ok_or_else(|| {
             PeerError::ConnectionError(format!(
                 "cannot derive {{peer_id_hex}} for PeerID {} (identity-form derivation failed and no cached system/peer/session entity found)",
@@ -2528,7 +2676,7 @@ pub fn resolve_transport_address(
             ))
         })?;
     let prefix = format!("/{}/system/peer/transport/{}/", local_peer_id, peer_hex);
-    let entries = location_index.list(&prefix);
+    let entries = entity_store::scan_all(location_index, &prefix).await?;
     if entries.is_empty() {
         return Err(PeerError::ConnectionError(format!(
             "no transport profile for peer {} (checked prefix {})",
@@ -2551,13 +2699,12 @@ pub fn resolve_transport_address(
     // from the store are treated as low-priority fallbacks via the
     // default; the inner loop's decode will then surface them as
     // diagnostics.
-    let mut triples: Vec<(u32, &str, &entity_store::LocationEntry)> =
+    let mut triples: Vec<(u32, &str, &entity_store::LocationEntry, Option<Entity>)> =
         Vec::with_capacity(entries.len());
     for e in entries.iter() {
         let profile_id = profile_id_from_path(&e.path, &prefix);
-        let explicit_priority = content_store
-            .get(&e.hash)
-            .and_then(|ent| extract_priority_from_entity(&ent));
+        let loaded = content_store.load(&e.hash).await?;
+        let explicit_priority = loaded.as_ref().and_then(extract_priority_from_entity);
         let effective = explicit_priority.unwrap_or_else(|| {
             if profile_id == PROFILE_ID_PRIMARY {
                 0
@@ -2565,18 +2712,20 @@ pub fn resolve_transport_address(
                 100
             }
         });
-        triples.push((effective, profile_id, e));
+        triples.push((effective, profile_id, e, loaded));
     }
     triples.sort_by(|a, b| match a.0.cmp(&b.0) {
         std::cmp::Ordering::Equal => a.1.cmp(b.1),
         ord => ord,
     });
-    let ordered: Vec<&entity_store::LocationEntry> =
-        triples.into_iter().map(|(_, _, e)| e).collect();
+    let ordered: Vec<(&entity_store::LocationEntry, Option<Entity>)> = triples
+        .into_iter()
+        .map(|(_, _, e, loaded)| (e, loaded))
+        .collect();
 
     let mut diagnostics: Vec<String> = Vec::new();
-    for entry in ordered {
-        let entity = match content_store.get(&entry.hash) {
+    for (entry, loaded) in ordered {
+        let entity = match loaded {
             Some(e) => e,
             None => {
                 diagnostics.push(format!("{}: entity not in store", entry.path));
@@ -2988,30 +3137,39 @@ pub async fn perform_connect_with_dispatch(
         // fixed lifetime for everyone until it hit this). One assembly, two
         // callers — and the lifetime travels with the grants rather than being
         // re-derived here, where the policy entry is not in hand.
+        // A policy entry that cannot be READ is the storage pair, never the
+        // floor alone: the Err arm below sends nothing.
         let assembled = crate::connection::assemble_inbound_grants(
             shared,
             &remote_identity_hash,
             &entity_crypto::PeerId::from(remote_peer_id.as_str()),
             entity_capability::wall_clock_ms(),
-        );
+        )
+        .await
+        .map_err(PeerError::Storage);
         // ⛔ -K §5.1: the reciprocal root is recorded BEFORE it leaves the
         // peer; a record that does not land sends nothing (the Err arm below).
-        let recorded =
-            build_reentry_grant_envelope(keypair, remote_identity_hash, active_format, assembled)
-                .and_then(|grant| {
-                    let cap = reentry_grant_cap(&grant).ok_or_else(|| {
-                        PeerError::ConnectionError(
-                            "reentry grant carries no unique capability".into(),
-                        )
-                    })?;
-                    entity_handler::record_issuance(
-                        shared.peer_id.as_str(),
-                        &cap,
-                        shared.content_store.as_ref(),
-                        shared.location_index.as_ref(),
-                    )?;
-                    Ok(grant)
-                });
+        let recorded = assembled
+            .and_then(|assembled| {
+                build_reentry_grant_envelope(
+                    keypair,
+                    remote_identity_hash,
+                    active_format,
+                    assembled,
+                )
+            })
+            .and_then(|grant| {
+                let cap = reentry_grant_cap(&grant).ok_or_else(|| {
+                    PeerError::ConnectionError("reentry grant carries no unique capability".into())
+                })?;
+                entity_handler::record_issuance(
+                    shared.peer_id.as_str(),
+                    &cap,
+                    shared.content_store.as_ref(),
+                    shared.location_index.as_ref(),
+                )?;
+                Ok(grant)
+            });
         // ⛔ …and KEPT before it leaves: the record is a write, and the frame
         // is output (`PLAN-2026-11-17-b` §1). A record that did not land sends
         // nothing, exactly as a record refused at `record_issuance` does.
@@ -4518,6 +4676,33 @@ pub fn extract_peer_id_from_uri(uri: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// Poll a future once: every store these rows build answers without waiting.
+    fn now<F: std::future::Future>(f: F) -> F::Output {
+        let mut f = std::pin::pin!(f);
+        match f
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        {
+            std::task::Poll::Ready(v) => v,
+            std::task::Poll::Pending => panic!("a memory store's read pended"),
+        }
+    }
+
+    /// The waiting resolution, polled once, under the name these rows call.
+    fn resolve_transport_address(
+        peer_id: &str,
+        content_store: &dyn ContentStore,
+        location_index: &dyn LocationIndex,
+        local_peer_id: &str,
+    ) -> Result<String, PeerError> {
+        now(super::resolve_transport_address(
+            peer_id,
+            content_store,
+            location_index,
+            local_peer_id,
+        ))
+    }
     use super::*;
 
     /// ⛔ Cut D D-5: only an absolute path names a peer by its first segment.
@@ -4604,6 +4789,42 @@ mod tests {
     }
 
     // ---------- resolve_transport_address (Chunk C — §6.5 shape) ----------
+
+    /// ⛔ K-41: **a profile that is held and unreadable is
+    /// `PeerError::Storage`**, never skipped — skipped, the `primary` profile
+    /// fell out of the order and the dial went to the next endpoint.
+    #[test]
+    fn an_unreadable_profile_is_a_storage_error_not_the_next_endpoint() {
+        let local = test_peer_id();
+        let remote = entity_crypto::Keypair::from_seed([97u8; 32])
+            .peer_id()
+            .to_string();
+        let store = entity_store::testing::ColdBodiesStore::new();
+        let index = MemoryLocationIndex::default();
+        let hex = b58_to_hex(&remote);
+        let mut primary_hash = None;
+        for (id, url) in [
+            ("primary", "tcp://127.0.0.1:4040"),
+            ("backup", "tcp://127.0.0.1:5050"),
+        ] {
+            let entity = TcpProfileData::for_local_listener(&remote, url, 1_000).to_entity();
+            let h = store.put(entity).unwrap();
+            index.set(&format!("/{local}/system/peer/transport/{hex}/{id}"), h);
+            if id == "primary" {
+                primary_hash = Some(h);
+            }
+        }
+        assert_eq!(
+            resolve_transport_address(&remote, &store, &index, &local).unwrap(),
+            "tcp://127.0.0.1:4040",
+            "control: `primary` is dialed first"
+        );
+        store.make_unreadable(primary_hash.unwrap());
+        match resolve_transport_address(&remote, &store, &index, &local) {
+            Err(PeerError::Storage(_)) => {}
+            other => panic!("an unreadable `primary` profile resolved {other:?}"),
+        }
+    }
 
     #[test]
     fn resolve_returns_endpoint_url_from_tcp_profile() {

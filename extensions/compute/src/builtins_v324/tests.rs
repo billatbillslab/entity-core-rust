@@ -7,6 +7,9 @@
 //! dispositions, so a uniform per-primitive rule fails exactly one arm, and a
 //! test that exercises only one of them measures nothing.
 
+// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+#![allow(clippy::disallowed_methods)]
+
 use std::collections::HashMap;
 
 use ciborium::Value;

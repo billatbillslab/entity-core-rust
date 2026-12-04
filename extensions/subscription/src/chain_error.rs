@@ -133,7 +133,7 @@ pub(crate) fn capture_failure_timestamp_ms() -> u64 {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_lost_error_marker(
     content_store: &Arc<dyn ContentStore>,
-    location_index: &Arc<dyn LocationIndex>,
+    location_index: &Arc<dyn entity_store::WritePipeline>,
     local_peer_id: &str,
     chain_id: &str,
     subscription_id: &str,
@@ -227,7 +227,7 @@ pub(crate) fn write_lost_error_marker(
             // itself is byte-identical to a plain `set`. A `None` grant (the
             // grant not yet bootstrapped, or a foreign build) degrades to the
             // pre-W6 unattributed bind, exactly as the continuation twin.
-            let component_grant = resolve_component_grant(location_index, local_peer_id);
+            let component_grant = resolve_component_grant(location_index.as_ref(), local_peer_id);
             let bind_ctx = ExecutionContext {
                 chain_id: Some(chain_id_original.to_string()),
                 author: attribution.author,
@@ -259,7 +259,7 @@ pub(crate) fn write_lost_error_marker(
 /// engine is constructed before the grant is minted, but every marker bind
 /// happens long after. `None` when the grant is absent.
 fn resolve_component_grant(
-    location_index: &Arc<dyn LocationIndex>,
+    location_index: &dyn LocationIndex,
     local_peer_id: &str,
 ) -> Option<Hash> {
     location_index.get(&format!(
@@ -333,7 +333,7 @@ mod tests {
         );
 
         let content_store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
-        let location_index: Arc<dyn LocationIndex> = notifying;
+        let location_index: Arc<dyn entity_store::WritePipeline> = notifying;
 
         let caller_cap = Hash::compute("test", b"w6-caller-cap");
         let author = Hash::compute("test", b"w6-author");
@@ -392,7 +392,8 @@ mod tests {
     #[test]
     fn w6_absent_grant_degrades_to_unattributed_bind() {
         let content_store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
-        let location_index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let location_index: Arc<dyn entity_store::WritePipeline> =
+            entity_store::Unhooked::over(Arc::new(MemoryLocationIndex::new()));
         // No grant bound at the canonical path.
         write_lost_error_marker(
             &content_store,

@@ -25,6 +25,7 @@ tokio = { version = "1", features = ["rt", "time"] }
 wasm-bindgen-futures = "0.4"
 
 [dev-dependencies]
+entity-store = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
 entity-types.workspace = true
 entity-crypto.workspace = true

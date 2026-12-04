@@ -554,6 +554,10 @@ pub fn store_trie_node(store: &dyn ContentStore, node: &SnapshotNodeData) -> Res
 }
 
 /// Load a trie node from the content store.
+// step 4: the trie is maintained inside the synchronous write
+// (`RootTrackerEngine` is a `SyncTreeHook`) and every trie walk reads through
+// here; it waits when the write path can (PLAN-2026-11-18-a step 4).
+#[allow(clippy::disallowed_methods)]
 pub fn load_trie_node(store: &dyn ContentStore, hash: Hash) -> Option<SnapshotNodeData> {
     let entity = store.get(&hash)?;
     SnapshotNodeData::from_cbor(&entity.data)
@@ -704,6 +708,9 @@ pub fn collect_reachable_hashes(
 /// a subtree whose root hash matches the receiver's is shared verbatim and
 /// need not be transmitted; same for any value entity already in the
 /// receiver's base closure. Used by `revision:fetch-diff`.
+// step 4: a synchronous trie walk, as `load_trie_node` (and its caller in
+// `extensions/revision` is synchronous `pub` here).
+#[allow(clippy::disallowed_methods)]
 pub fn collect_trie_entities_except(
     store: &dyn ContentStore,
     node_hash: Hash,

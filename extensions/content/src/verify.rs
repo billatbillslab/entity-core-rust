@@ -57,11 +57,42 @@ async fn load_or(
 
 /// Verify a blob's chunks are all present, non-empty, and total size
 /// matches the manifest's `total_size`. Returns Ok(()) on success.
+///
+/// A synchronous read: a held body that cannot be read is `ChunkMissing` here.
+/// An async caller uses [`verify_content_async`].
+// step 5 deletes: kept for the public sync API (no in-tree production caller;
+// `verify_content_async` is the waiting form).
+#[allow(clippy::disallowed_methods)]
 pub fn verify_content(store: &Arc<dyn ContentStore>, blob_hash: &Hash) -> Result<(), VerifyError> {
     let (declared, chunk_hashes) = decode_blob(store, blob_hash)?;
     let mut actual: u64 = 0;
     for ch in &chunk_hashes {
         let chunk = store.get(ch).ok_or(VerifyError::ChunkMissing(*ch))?;
+        let payload_len = chunk_payload_len(&chunk)
+            .map_err(|e| VerifyError::BadBlob(format!("chunk decode: {}", e)))?;
+        if payload_len == 0 {
+            return Err(VerifyError::EmptyChunk(*ch));
+        }
+        actual = actual.saturating_add(payload_len as u64);
+    }
+    if actual != declared {
+        return Err(VerifyError::SizeMismatch { declared, actual });
+    }
+    Ok(())
+}
+
+/// [`verify_content`] for a caller that can await: the blob entity and each
+/// chunk are read with `ContentStore::load`, and ⛔ a held body that cannot be
+/// read is [`VerifyError::Unreadable`], never `ChunkMissing` — an incomplete
+/// upload is fetched again, an unreadable one is `storage_error` (K-41).
+pub async fn verify_content_async(
+    store: &Arc<dyn ContentStore>,
+    blob_hash: &Hash,
+) -> Result<(), VerifyError> {
+    let (declared, chunk_hashes) = decode_blob_async(store, blob_hash).await?;
+    let mut actual: u64 = 0;
+    for ch in &chunk_hashes {
+        let chunk = load_or(store, ch, VerifyError::ChunkMissing(*ch)).await?;
         let payload_len = chunk_payload_len(&chunk)
             .map_err(|e| VerifyError::BadBlob(format!("chunk decode: {}", e)))?;
         if payload_len == 0 {
@@ -84,6 +115,9 @@ pub fn verify_content(store: &Arc<dyn ContentStore>, blob_hash: &Hash) -> Result
 /// this function at `extensions/content/src/lib.rs`. Pure local helper
 /// over a complete closure (no protocol surface; cap discipline is
 /// guarded by [`crate::ensure_closure`]).
+// step 5 deletes: kept for `entity-local-files` (`operations`, `reverse`);
+// `reassemble_async` is the waiting form.
+#[allow(clippy::disallowed_methods)]
 pub fn reassemble(store: &Arc<dyn ContentStore>, blob_hash: &Hash) -> Result<Vec<u8>, VerifyError> {
     let (total_size, chunk_hashes) = decode_blob(store, blob_hash)?;
     let mut out: Vec<u8> = Vec::with_capacity(total_size as usize);
@@ -127,6 +161,9 @@ pub async fn reassemble_async(
 ///
 /// `writer` MUST handle the write durably (e.g., be a temp-file in an
 /// atomic-write sequence) — this function does not buffer for atomicity.
+// step 5 deletes: kept for `entity-local-files` (`operations`, `reverse`);
+// `reassemble_stream_async` is the waiting form.
+#[allow(clippy::disallowed_methods)]
 pub fn reassemble_stream<W: std::io::Write>(
     store: &Arc<dyn ContentStore>,
     blob_hash: &Hash,
@@ -136,6 +173,29 @@ pub fn reassemble_stream<W: std::io::Write>(
     let mut written: u64 = 0;
     for ch in &chunk_hashes {
         let chunk = store.get(ch).ok_or(VerifyError::ChunkMissing(*ch))?;
+        let payload = chunk_payload_bytes(&chunk)
+            .map_err(|e| VerifyError::BadBlob(format!("chunk decode: {}", e)))?;
+        writer
+            .write_all(&payload)
+            .map_err(|e| VerifyError::BadBlob(format!("write: {e}")))?;
+        written += payload.len() as u64;
+    }
+    Ok(written)
+}
+
+/// [`reassemble_stream`] for a caller that can await: the blob entity and each
+/// chunk are read with `ContentStore::load`, one chunk at a time, and a held
+/// body that cannot be read is [`VerifyError::Unreadable`], never
+/// `ChunkMissing` (K-41).
+pub async fn reassemble_stream_async<W: std::io::Write>(
+    store: &Arc<dyn ContentStore>,
+    blob_hash: &Hash,
+    mut writer: W,
+) -> Result<u64, VerifyError> {
+    let (_total_size, chunk_hashes) = decode_blob_async(store, blob_hash).await?;
+    let mut written: u64 = 0;
+    for ch in &chunk_hashes {
+        let chunk = load_or(store, ch, VerifyError::ChunkMissing(*ch)).await?;
         let payload = chunk_payload_bytes(&chunk)
             .map_err(|e| VerifyError::BadBlob(format!("chunk decode: {}", e)))?;
         writer
@@ -191,6 +251,9 @@ pub fn blob_chunk_size(blob_entity: &Entity) -> Result<u64, VerifyError> {
 /// Decode a blob entity to `(total_size, chunk_hashes_in_order)`. A synchronous
 /// read: a manifest the store keeps on disk is `BlobMissing` here, so an async
 /// caller uses [`decode_blob_async`].
+// step 5 deletes: the read under the sync `verify_content`, `reassemble`,
+// `reassemble_stream` and `blob_chunk_hashes`, kept for `entity-local-files`.
+#[allow(clippy::disallowed_methods)]
 fn decode_blob(
     store: &Arc<dyn ContentStore>,
     blob_hash: &Hash,
@@ -266,6 +329,8 @@ fn value_to_u64(v: &Value) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::chunker::{create_blob_fastcdc, create_blob_fixed};
     use entity_store::MemoryContentStore;
@@ -331,5 +396,34 @@ mod tests {
         s.remove(&first_chunk_hash);
         let err = verify_content(&s, &h).unwrap_err();
         matches!(err, VerifyError::ChunkMissing(_));
+    }
+
+    /// ⛔ K-41 for the waiting form: a chunk that is held and cannot be read is
+    /// `Unreadable`, and an absent one is still `ChunkMissing` — the sync form
+    /// answers both `ChunkMissing`, which re-fetches what is held.
+    #[tokio::test]
+    async fn verify_content_async_names_an_unreadable_chunk_not_a_missing_one() {
+        let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let s: Arc<dyn ContentStore> = cold.clone();
+        let raw = vec![0xAAu8; 8192];
+        let h = create_blob_fixed(&s, &raw, 4096).unwrap();
+        verify_content_async(&s, &h).await.unwrap();
+        let (_, chunks) = blob_chunk_hashes_async(&s, &h).await.unwrap();
+        cold.make_unreadable(chunks[0]);
+        assert!(
+            matches!(verify_content_async(&s, &h).await, Err(VerifyError::Unreadable(c, _)) if c == chunks[0]),
+            "an unreadable chunk is not a missing one"
+        );
+        let mut sink = Vec::new();
+        assert!(matches!(
+            reassemble_stream_async(&s, &h, &mut sink).await,
+            Err(VerifyError::Unreadable(..))
+        ));
+        s.remove(&chunks[1]);
+        cold.make_unreadable(h);
+        assert!(matches!(
+            verify_content_async(&s, &h).await,
+            Err(VerifyError::Unreadable(b, _)) if b == h
+        ));
     }
 }

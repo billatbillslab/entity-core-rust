@@ -418,7 +418,7 @@ async fn keepalive_loop(ctx: KeepaliveCtx) {
         let last_activity = endpoint.last_activity_ms();
         if should_suppress_ping(last_activity, own_ping_mark, now_ms(), cfg.interval_ms) {
             missed = 0;
-            recover_connected(&ctx, &endpoint, last_activity);
+            recover_connected(&ctx, &endpoint, last_activity).await;
             continue;
         }
 
@@ -428,7 +428,7 @@ async fn keepalive_loop(ctx: KeepaliveCtx) {
             // Read the stamp our own ping just left, so the next tick can tell
             // it apart from somebody else's traffic.
             own_ping_mark = endpoint.last_activity_ms();
-            recover_connected(&ctx, &endpoint, now_ms());
+            recover_connected(&ctx, &endpoint, now_ms()).await;
             continue;
         }
 
@@ -487,7 +487,7 @@ async fn keepalive_loop(ctx: KeepaliveCtx) {
         };
         if endpoint.last_activity_ms() > grace_start {
             missed = 0;
-            recover_connected(&ctx, &endpoint, endpoint.last_activity_ms());
+            recover_connected(&ctx, &endpoint, endpoint.last_activity_ms()).await;
             continue;
         }
 
@@ -718,18 +718,33 @@ async fn ping(
 ///
 /// The recovery write preserves `connected_at` and snapshots
 /// `last_seen = seen_ms` — the observed activity that proved recovery.
-fn recover_connected(ctx: &KeepaliveCtx, endpoint: &Arc<dyn RemoteEndpoint>, seen_ms: u64) {
+///
+/// ⛔ **A status this peer could not READ is not rewritten** (logged; the next
+/// tick retries): written over as if absent, it dropped `connected_at` and the
+/// `connection` ref.
+async fn recover_connected(ctx: &KeepaliveCtx, endpoint: &Arc<dyn RemoteEndpoint>, seen_ms: u64) {
     let remote_hash = endpoint.remote_identity_hash();
     let path = format!(
         "/{}/{}",
         ctx.local_peer_id,
         PeerStatusData::relative_path(&remote_hash)
     );
-    let existing = ctx
-        .location_index
-        .get(&path)
-        .and_then(|h| ctx.content_store.get(&h))
-        .and_then(|e| PeerStatusData::from_entity(&e).ok());
+    let read = match ctx.location_index.lookup(&path).await {
+        Ok(Some(h)) => ctx.content_store.load(&h).await,
+        Ok(None) => Ok(None),
+        Err(e) => Err(e),
+    };
+    let existing = match read {
+        Ok(found) => found.and_then(|e| PeerStatusData::from_entity(&e).ok()),
+        Err(e) => {
+            tracing::warn!(
+                path = %path,
+                error = %e,
+                "keepalive: the peer status could not be read; recovery not written"
+            );
+            return;
+        }
+    };
     if existing
         .as_ref()
         .is_some_and(|d| d.status == PEER_STATUS_CONNECTED)

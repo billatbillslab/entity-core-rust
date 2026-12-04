@@ -12,6 +12,9 @@
 //! - a dropped record: refused, and that is not revocation;
 //! - a record cannot un-revoke;
 //! - an `authenticate` whose record write fails delivers no token.
+
+// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+#![allow(clippy::disallowed_methods)]
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::collections::HashMap;

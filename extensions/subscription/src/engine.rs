@@ -23,9 +23,7 @@ use entity_capability::CapabilityToken;
 use entity_entity::Entity;
 use entity_handler::HandlerError;
 use entity_hash::Hash;
-use entity_store::{
-    ChangeType, ContentStore, ExecutionContext, LocationIndex, SyncTreeHook, TreeChangeEvent,
-};
+use entity_store::{ChangeType, ContentStore, ExecutionContext, SyncTreeHook, TreeChangeEvent};
 
 // Platform-aware task spawning: tokio::spawn on native, wasm_bindgen_futures::spawn_local on WASM.
 // On native, the start() method uses tokio::spawn directly for JoinHandle return type,
@@ -199,7 +197,7 @@ pub struct Engine {
     subscriptions: RwLock<HashMap<String, ActiveSubscription>>,
     path_index: RwLock<HashMap<String, Vec<String>>>,
     content_store: Arc<dyn ContentStore>,
-    location_index: Arc<dyn LocationIndex>,
+    location_index: Arc<dyn entity_store::WritePipeline>,
     pub deliver: RwLock<Option<DeliverFn>>,
     local_peer_id: String,
     /// One sender per shard. The sync hook computes `shard_for(sub_id)` and
@@ -263,7 +261,7 @@ fn shard_for(subscription_id: &str) -> usize {
 impl Engine {
     pub fn new(
         content_store: Arc<dyn ContentStore>,
-        location_index: Arc<dyn LocationIndex>,
+        location_index: Arc<dyn entity_store::WritePipeline>,
         local_peer_id: String,
     ) -> Self {
         let mut delivery_txs = Vec::with_capacity(DELIVERY_SHARD_COUNT);
@@ -360,6 +358,10 @@ impl Engine {
     /// path_index entry is append-only, so subsequent rebuilds would
     /// duplicate. This method is intended to be called once per build,
     /// before any runtime `register()` calls.
+    // step 4: called once from the synchronous peer builder (`core/peer`). A
+    // subscription whose body fails to read is skipped here, so its
+    // notifications drop until this read can wait and refuse the boot.
+    #[allow(clippy::disallowed_methods)]
     pub fn load(&self) {
         let prefix = format!("/{}/system/subscription/", self.local_peer_id);
         let mut loaded = 0usize;
@@ -455,12 +457,24 @@ impl Engine {
             let engine = self.clone();
             handles.push(tokio::spawn(async move {
                 while let Some(work) = rx.recv().await {
-                    engine.deliver_notification(work).await;
+                    engine.deliver_scoped(work).await;
                 }
                 tracing::info!(shard, "subscription engine: delivery channel closed");
             }));
         }
         handles
+    }
+
+    /// [`Self::deliver_notification`] on a worker task, in its own write
+    /// scope (`entity_store::scope`, `PLAN-2026-11-18-a` step 1). The worker
+    /// is a root: the delivery's dispatch joins this scope, and so does the
+    /// `lost` marker a failed delivery binds, which was otherwise written
+    /// outside any scope, visible before it was kept.
+    async fn deliver_scoped(&self, work: DeliveryWork) {
+        let ((), kept) = entity_store::scope::run(self.deliver_notification(work)).await;
+        if let Err(e) = kept {
+            tracing::warn!(error = %e, "subscription engine: delivery's writes not kept");
+        }
     }
 
     /// Start the async delivery worker pool (WASM). Same sharding shape as
@@ -480,7 +494,7 @@ impl Engine {
             let engine = self.clone();
             spawn_task(async move {
                 while let Some(work) = rx.recv().await {
-                    engine.deliver_notification(work).await;
+                    engine.deliver_scoped(work).await;
                 }
                 tracing::info!(shard, "subscription engine: delivery channel closed");
             });
@@ -497,6 +511,11 @@ impl Engine {
 const CASCADE_DEPTH_SUBSCRIPTION_SUPPRESS: u32 = 8;
 
 impl SyncTreeHook for Engine {
+    // step 4: a `SyncTreeHook` runs inside the synchronous bind and cannot
+    // wait. A deliver_token that fails to read is the §4.7 capability
+    // rejection (a lost marker, the subscription ended); a payload that fails
+    // to read is delivered hash-only, as a resolution miss is (§2.2).
+    #[allow(clippy::disallowed_methods)]
     fn on_tree_change(
         &self,
         event: &TreeChangeEvent,
@@ -1011,12 +1030,13 @@ fn now_nanos() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use entity_store::LocationIndex;
     use entity_store::{MemoryContentStore, MemoryLocationIndex};
 
     fn make_engine() -> Arc<Engine> {
         Arc::new(Engine::new(
             Arc::new(MemoryContentStore::new()),
-            Arc::new(MemoryLocationIndex::new()),
+            entity_store::Unhooked::over(Arc::new(MemoryLocationIndex::new())),
             "test_peer".to_string(),
         ))
     }
@@ -1141,7 +1161,7 @@ mod tests {
         let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
         let engine = Arc::new(Engine::new(
             store.clone(),
-            index.clone(),
+            entity_store::Unhooked::over(index.clone()),
             "peer1".to_string(),
         ));
 
@@ -1219,7 +1239,11 @@ mod tests {
         for fail in [false, true] {
             let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
             let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
-            let engine = Arc::new(Engine::new(store.clone(), index, "peer1".to_string()));
+            let engine = Arc::new(Engine::new(
+                store.clone(),
+                entity_store::Unhooked::over(index),
+                "peer1".to_string(),
+            ));
             let token = Entity::new(
                 "system/capability/token",
                 entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
@@ -1277,6 +1301,72 @@ mod tests {
         }
     }
 
+    /// ⛔ **A delivery worker writes only inside a write scope**
+    /// (`PLAN-2026-11-18-a` step 1). Driven through [`Engine::start`]'s
+    /// worker, the road's real entry: a write notifies, the delivery fails,
+    /// and the worker binds the `lost` marker. Every binding the worker makes
+    /// is in a scope. Unscoped, the marker was visible before it was kept.
+    #[tokio::test]
+    async fn a_failed_deliverys_lost_marker_is_written_in_a_scope() {
+        let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let probe = Arc::new(entity_store::testing::ScopeProbe::new());
+        let engine = Arc::new(Engine::new(
+            store.clone(),
+            entity_store::Unhooked::over(probe.clone()),
+            "peer1".to_string(),
+        ));
+        let token = Entity::new(
+            "system/capability/token",
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                (
+                    entity_ecf::text("granter"),
+                    entity_ecf::Value::Bytes(Hash::zero().to_bytes().to_vec()),
+                ),
+                (
+                    entity_ecf::text("grantee"),
+                    entity_ecf::Value::Bytes(Hash::zero().to_bytes().to_vec()),
+                ),
+            ])),
+        )
+        .unwrap();
+        let mut sub = make_sub_data("sub-lost", "app/*");
+        sub.deliver_token = store.put(token).unwrap();
+        engine.register(sub);
+        let err_fn: DeliverFn = Arc::new(|_req| {
+            Box::pin(async move {
+                Err::<(), HandlerError>(HandlerError::Internal("connection broken".to_string()))
+            })
+        });
+        *engine.deliver.write().unwrap() = Some(err_fn);
+        let _workers = engine.start();
+
+        let before = probe.writes().len();
+        let changed = Hash::compute("app/data", b"x");
+        let event = TreeChangeEvent {
+            path: "app/data".to_string(),
+            hash: changed,
+            previous_hash: None,
+            new_hash: Some(changed),
+            change_type: ChangeType::Created,
+            context: None,
+        };
+        engine
+            .on_tree_change(&event, &mut ExecutionContext::default())
+            .unwrap();
+        for _ in 0..500 {
+            if probe.writes().len() > before {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let worker = probe.writes().split_off(before);
+        assert!(!worker.is_empty(), "the failed delivery bound no marker");
+        assert!(
+            worker.iter().all(|(_, s)| s.is_some()),
+            "a delivery worker bound outside any scope: {worker:?}"
+        );
+    }
+
     #[tokio::test]
     async fn a2_deliver_hook_fires_on_success_and_failure() {
         // GUIDE-INSPECTABILITY v1.2 §2.1 #7: deliver hook fires once per
@@ -1285,7 +1375,7 @@ mod tests {
         let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
         let engine = Arc::new(Engine::new(
             store.clone(),
-            index.clone(),
+            entity_store::Unhooked::over(index.clone()),
             "peer1".to_string(),
         ));
 
@@ -1356,7 +1446,7 @@ mod tests {
         let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
         let engine = Arc::new(Engine::new(
             store.clone(),
-            index.clone(),
+            entity_store::Unhooked::over(index.clone()),
             "peer1".to_string(),
         ));
 
@@ -1419,7 +1509,7 @@ mod tests {
         let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
         let engine = Arc::new(Engine::new(
             store.clone(),
-            index.clone(),
+            entity_store::Unhooked::over(index.clone()),
             "peer1".to_string(),
         ));
 
@@ -1471,7 +1561,7 @@ mod tests {
         let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
         let engine = Arc::new(Engine::new(
             store.clone(),
-            index.clone(),
+            entity_store::Unhooked::over(index.clone()),
             "peer1".to_string(),
         ));
 
@@ -1553,7 +1643,7 @@ mod tests {
         let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
         let engine = Arc::new(Engine::new(
             store.clone(),
-            index.clone(),
+            entity_store::Unhooked::over(index.clone()),
             "peer1".to_string(),
         ));
 
@@ -1603,7 +1693,7 @@ mod tests {
         let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
         let engine = Arc::new(Engine::new(
             store.clone(),
-            index.clone(),
+            entity_store::Unhooked::over(index.clone()),
             "peer1".to_string(),
         ));
 
@@ -1702,7 +1792,7 @@ mod tests {
         let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
         let engine = Arc::new(Engine::new(
             store.clone(),
-            index.clone(),
+            entity_store::Unhooked::over(index.clone()),
             "peer1".to_string(),
         ));
 
@@ -1783,7 +1873,11 @@ mod tests {
         // shape: the channel is no longer a single queue.
         let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
         let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
-        let engine = Engine::new(store, index, "peer1".to_string());
+        let engine = Engine::new(
+            store,
+            entity_store::Unhooked::over(index),
+            "peer1".to_string(),
+        );
 
         // Generate enough subscription_ids that at least two shards are hit
         // with overwhelming probability (uniform DefaultHasher over 4

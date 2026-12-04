@@ -2,6 +2,9 @@
 //! `ingest` end-to-end against an in-memory content store and assert the
 //! v3.5 `path_required` tightening.
 
+// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+#![allow(clippy::disallowed_methods)]
+
 use std::sync::Arc;
 
 use ciborium::Value;

@@ -36,6 +36,8 @@ pub(super) fn eval_lookup_scope(data: &Value, scope: &Scope) -> ComputeValue {
     }
 }
 
+// step 4: the evaluator is synchronous (a trampoline under `stacker`) and is reached from the engine's `SyncTreeHook`.
+#[allow(clippy::disallowed_methods)]
 pub(super) fn eval_lookup_tree(
     data: &Value,
     scope: &Scope,

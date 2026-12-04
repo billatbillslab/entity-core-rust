@@ -835,10 +835,18 @@ async fn handle_content_get(
         }
     }
 
-    // In scope — try the content store.
-    let entity = match shared.content_store.get(&h) {
-        Some(e) => e,
-        None => return not_found_opaque(),
+    // In scope — try the content store. ⛔ Held and unreadable is `500`,
+    // never the not-held `404` (K-41).
+    let entity = match shared.content_store.load(&h).await {
+        Ok(Some(e)) => e,
+        Ok(None) => return not_found_opaque(),
+        Err(e) => {
+            tracing::warn!(hash = %h, error = %e, "http_live: a held entity could not be read");
+            return text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error".to_string(),
+            );
+        }
     };
 
     // **Body shape — arch ruling 1b5c125 §1.** The
@@ -1308,16 +1316,33 @@ async fn handle_manifest_get(shared: Arc<PeerShared>, routes: &Routes) -> Respon
         Some(h) => h,
         None => match shared
             .location_index
-            .get(&crate::published_root::published_root_head_path(
+            .lookup(&crate::published_root::published_root_head_path(
                 shared.peer_id.as_str(),
-            )) {
-            Some(h) => h,
-            None => return not_found_opaque(),
+            ))
+            .await
+        {
+            Ok(Some(h)) => h,
+            Ok(None) => return not_found_opaque(),
+            Err(e) => {
+                tracing::warn!(error = %e, "http_live: the published-root head could not be read");
+                return text_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "storage_error".to_string(),
+                );
+            }
         },
     };
-    let entity = match shared.content_store.get(&h) {
-        Some(e) => e,
-        None => return not_found_opaque(),
+    // ⛔ Held and unreadable is `500`, never the not-held `404` (K-41).
+    let entity = match shared.content_store.load(&h).await {
+        Ok(Some(e)) => e,
+        Ok(None) => return not_found_opaque(),
+        Err(e) => {
+            tracing::warn!(hash = %h, error = %e, "http_live: the manifest could not be read");
+            return text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error".to_string(),
+            );
+        }
     };
 
     let body = entity_wire::encode_entity(&entity);

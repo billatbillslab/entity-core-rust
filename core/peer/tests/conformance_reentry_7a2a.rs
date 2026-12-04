@@ -14,6 +14,8 @@
 //! one path where the caller hands it the chain on the wire.
 //! `2026-08-14-e-full-surface-three-way-and-rust-dispatch-outbound-502.md`.
 
+// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+#![allow(clippy::disallowed_methods)]
 #![cfg(all(feature = "conformance", feature = "capability-handler"))]
 
 use entity_capability::{CapabilityToken, GrantEntry, Granter, IdScope, PathScope};

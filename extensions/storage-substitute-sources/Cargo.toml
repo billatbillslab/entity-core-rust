@@ -22,4 +22,5 @@ tracing.workspace = true
 web-time = "1.1"
 
 [dev-dependencies]
+entity-store = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt"] }

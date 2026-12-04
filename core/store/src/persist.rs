@@ -275,6 +275,23 @@ impl LocationIndex for JournaledLocationIndex {
         let _ = journal.flush();
         Ok(())
     }
+
+    fn lookup<'a>(&'a self, path: &'a str) -> crate::IndexFuture<'a, Option<Hash>> {
+        self.memory.lookup(path)
+    }
+
+    fn probe<'a>(&'a self, path: &'a str) -> crate::IndexFuture<'a, bool> {
+        self.memory.probe(path)
+    }
+
+    fn scan<'a>(
+        &'a self,
+        prefix: &'a str,
+        after: Option<&'a str>,
+        limit: usize,
+    ) -> crate::IndexFuture<'a, crate::ScanPage> {
+        self.memory.scan(prefix, after, limit)
+    }
 }
 
 // ---------------------------------------------------------------------------

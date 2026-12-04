@@ -100,26 +100,73 @@ pub fn write_revocation_marker(
 ///
 /// A link that does not resolve contributes nothing and the result is `None` —
 /// a **permanent** marker, which is the safe direction.
+// step 5 deletes: kept for `extensions/identity` (`link_cascade`) and
+// `extensions/role`, whose callers are theirs; [`load_earliest_chain_expiry`]
+// is the waiting form.
+#[allow(clippy::disallowed_methods)]
 pub fn earliest_chain_expiry(token: &Hash, content_store: &dyn ContentStore) -> Option<u64> {
     let mut earliest: Option<u64> = None;
     let mut current = *token;
     for _ in 0..64 {
         let entity = content_store.get(&current)?;
-        let decoded = entity_capability::CapabilityToken::from_entity(&entity).ok()?;
-        if let Some(exp) = decoded.expires_at {
-            earliest = Some(earliest.map_or(exp, |e: u64| e.min(exp)));
-        }
-        match decoded.parent {
-            None => return earliest,
-            Some(p) => current = p,
+        match chain_step(&entity, &mut earliest) {
+            ChainStep::Done(out) => return out,
+            ChainStep::Next(p) => current = p,
         }
     }
     // A cycle. Permanent marker.
     None
 }
 
+/// [`earliest_chain_expiry`] through reads that may wait and fail: the same
+/// answer, and ⛔ **`Err` when a link is held and cannot be READ**. Read as
+/// *does not resolve*, an unreadable link answers `None` — which for a marker
+/// is permanent (the safe direction) but for a caller BOUNDING a lifetime by
+/// it (CONTINUATION §3.6a's dispatch window) is *no bound at all*, the
+/// opposite of safe. The caller refuses.
+pub async fn load_earliest_chain_expiry(
+    token: &Hash,
+    content_store: &dyn ContentStore,
+) -> Result<Option<u64>, entity_store::StoreError> {
+    let mut earliest: Option<u64> = None;
+    let mut current = *token;
+    for _ in 0..64 {
+        let Some(entity) = content_store.load(&current).await? else {
+            return Ok(None);
+        };
+        match chain_step(&entity, &mut earliest) {
+            ChainStep::Done(out) => return Ok(out),
+            ChainStep::Next(p) => current = p,
+        }
+    }
+    // A cycle. Permanent marker.
+    Ok(None)
+}
+
+enum ChainStep {
+    Done(Option<u64>),
+    Next(Hash),
+}
+
+/// One link of the expiry walk: fold its `expires_at`, then the next link or
+/// the answer. An undecodable link ends the walk at `None` (permanent).
+fn chain_step(entity: &Entity, earliest: &mut Option<u64>) -> ChainStep {
+    let Ok(decoded) = entity_capability::CapabilityToken::from_entity(entity) else {
+        return ChainStep::Done(None);
+    };
+    if let Some(exp) = decoded.expires_at {
+        *earliest = Some(earliest.map_or(exp, |e: u64| e.min(exp)));
+    }
+    match decoded.parent {
+        None => ChainStep::Done(*earliest),
+        Some(p) => ChainStep::Next(p),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_store::{MemoryContentStore, MemoryLocationIndex};
 

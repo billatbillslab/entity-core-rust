@@ -145,8 +145,8 @@ impl IdentityHandler {
         {
             return Ok(e);
         }
-        if let Err(e) = self.persist_kept(ctx, &path, rev_att.clone()) {
-            return Ok(error(STATUS_BAD_REQUEST, "invalid_request", &e.to_string()));
+        if let Err(refused) = self.persist_kept(ctx, &path, rev_att.clone()).await {
+            return Ok(*refused);
         }
         // §6.3 phase 1 on a local create (companion DRAFT 15 item 52). A
         // revocation that does not verify revokes nothing, so no cascade.

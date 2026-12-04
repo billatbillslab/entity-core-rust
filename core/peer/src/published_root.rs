@@ -28,8 +28,7 @@ use entity_crypto::{verify_for_key_type, IdentityKeypair, KeyType};
 use entity_entity::Entity;
 use entity_hash::{default_hash_format, Hash};
 use entity_store::{
-    CascadeHalt, ContentStore, ExecutionContext, LocationIndex, StoreError, SyncTreeHook,
-    TreeChangeEvent,
+    CascadeHalt, ContentStore, ExecutionContext, StoreError, SyncTreeHook, TreeChangeEvent,
 };
 use entity_tree::root_tracker::PUBLISHED_ROOT_HANDLER_PATTERN;
 use entity_tree::trie::trie_get;
@@ -85,7 +84,7 @@ impl From<StoreError> for PublishedRootError {
 /// the head pointer (read by `MANIFEST_GET`).
 pub struct PublishRootEngine {
     content_store: Arc<dyn ContentStore>,
-    location_index: Arc<dyn LocationIndex>,
+    location_index: Arc<dyn entity_store::WritePipeline>,
     keypair: IdentityKeypair,
     peer_id: String,
     identity_hash: Hash,
@@ -100,7 +99,7 @@ pub struct PublishRootEngine {
 impl PublishRootEngine {
     pub fn new(
         content_store: Arc<dyn ContentStore>,
-        location_index: Arc<dyn LocationIndex>,
+        location_index: Arc<dyn entity_store::WritePipeline>,
         keypair: IdentityKeypair,
         peer_id: String,
         identity_hash: Hash,
@@ -150,9 +149,29 @@ impl PublishRootEngine {
 
     /// The current head published-root, decoded.
     pub fn current_head(&self) -> Option<(Hash, PublishedRootData)> {
-        let h = self.current_head_hash()?;
-        let e = self.content_store.get(&h)?;
-        PublishedRootData::from_entity(&e).ok().map(|d| (h, d))
+        self.read_head().ok().flatten()
+    }
+
+    /// [`Self::current_head`], and ⛔ **`Err` for a head that is bound and held
+    /// and cannot be READ** — not "no head": read as none, the next root was
+    /// `seq 0` with no `predecessor`, a fork of the signed chain.
+    // step 4: read by `publish_at`, which runs inside `PublishedRootHook`'s
+    // synchronous write; it waits when the write path can.
+    #[allow(clippy::disallowed_methods)]
+    fn read_head(&self) -> Result<Option<(Hash, PublishedRootData)>, PublishedRootError> {
+        let Some(h) = self.current_head_hash() else {
+            return Ok(None);
+        };
+        let Some(e) = self.content_store.get(&h) else {
+            if self.content_store.has(&h) {
+                return Err(PublishedRootError::Store(format!(
+                    "the published-root head {h} is held and could not be read; \
+                     publishing would fork the chain at seq 0"
+                )));
+            }
+            return Ok(None);
+        };
+        Ok(PublishedRootData::from_entity(&e).ok().map(|d| (h, d)))
     }
 
     /// Author + sign a new published-root committing to `root_hash`. `seq`
@@ -179,7 +198,7 @@ impl PublishRootEngine {
         root_hash: Hash,
         published_at: u64,
     ) -> Result<Hash, PublishedRootError> {
-        let prev = self.current_head();
+        let prev = self.read_head()?;
         if let Some((prev_hash, prev_data)) = &prev {
             if prev_data.root_hash == root_hash {
                 return Ok(*prev_hash);
@@ -547,6 +566,9 @@ impl ContentStore for VerifyingFetchStore<'_> {
             }
         }
     }
+    // step 5 deletes: this adapter's `has` over its own `get`; the trie walks
+    // that read through it are synchronous (step 4).
+    #[allow(clippy::disallowed_methods)]
     fn has(&self, hash: &Hash) -> bool {
         self.get(hash).is_some()
     }
@@ -747,8 +769,11 @@ impl ContentFetcher for HttpPollFetcher {
 
 #[cfg(test)]
 mod tests {
+    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_hash::invariant_signature_path;
+    use entity_store::LocationIndex;
     use std::collections::{BTreeMap, HashMap};
 
     use entity_crypto::Keypair;
@@ -840,7 +865,9 @@ mod tests {
         Hash,
     ) {
         let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
-        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
+            Arc::new(MemoryLocationIndex::new()),
+        ));
         let root_hash = build_trie(store.as_ref(), &bindings).unwrap();
         let keypair = kp();
         let peer_id = keypair.peer_id().as_str().to_string();
@@ -903,7 +930,7 @@ mod tests {
     fn publish_binds_the_signature_before_the_head() {
         /// Reads the head's signature at the instant the head path is set.
         struct WatchHeadWrite {
-            inner: Arc<MemoryLocationIndex>,
+            inner: Arc<entity_store::Unhooked>,
             store: Arc<dyn ContentStore>,
             head_path: String,
             peer_id: String,
@@ -933,16 +960,6 @@ mod tests {
             fn set(&self, path: &str, hash: Hash) {
                 self.sample(path, hash);
                 self.inner.set(path, hash)
-            }
-            fn set_with_context(
-                &self,
-                path: &str,
-                hash: Hash,
-                ctx: entity_store::EmitContext,
-            ) -> entity_store::CascadeResult {
-                // `publish` writes through this one, not through `set`.
-                self.sample(path, hash);
-                self.inner.set_with_context(path, hash, ctx)
             }
             fn get(&self, path: &str) -> Option<Hash> {
                 self.inner.get(path)
@@ -988,20 +1005,93 @@ mod tests {
                 self.inner.compare_and_create(path, new_hash)
             }
         }
+        impl entity_store::WritePipeline for WatchHeadWrite {
+            fn set_with_context(
+                &self,
+                path: &str,
+                hash: Hash,
+                ctx: entity_store::EmitContext,
+            ) -> entity_store::CascadeResult {
+                // `publish` writes through this one, not through `set`.
+                self.sample(path, hash);
+                self.inner.set_with_context(path, hash, ctx)
+            }
+            fn set_with_context_carrying(
+                &self,
+                path: &str,
+                hash: Hash,
+                ctx: entity_store::EmitContext,
+                carried: &std::collections::HashMap<Hash, entity_entity::Entity>,
+                binds: &std::collections::HashSet<Hash>,
+            ) -> entity_store::CascadeResult {
+                self.sample(path, hash);
+                self.inner
+                    .set_with_context_carrying(path, hash, ctx, carried, binds)
+            }
+            fn keep_before_bind(
+                &self,
+                path: &str,
+                hash: Hash,
+                carried: &std::collections::HashMap<Hash, entity_entity::Entity>,
+                binds: &std::collections::HashSet<Hash>,
+            ) -> Vec<entity_store::PreBindRelease> {
+                self.inner.keep_before_bind(path, hash, carried, binds)
+            }
+            fn merge_committed(&self, applied: &[(String, Hash)]) {
+                self.inner.merge_committed(applied)
+            }
+            fn remove_with_context(
+                &self,
+                path: &str,
+                ctx: entity_store::EmitContext,
+            ) -> (Option<Hash>, entity_store::CascadeResult) {
+                self.inner.remove_with_context(path, ctx)
+            }
+            fn compare_and_swap_with_context(
+                &self,
+                path: &str,
+                expected: Hash,
+                new_hash: Hash,
+                ctx: entity_store::EmitContext,
+            ) -> Result<entity_store::CascadeResult, entity_store::CasError> {
+                self.inner
+                    .compare_and_swap_with_context(path, expected, new_hash, ctx)
+            }
+            fn compare_and_remove_with_context(
+                &self,
+                path: &str,
+                expected: Hash,
+                ctx: entity_store::EmitContext,
+            ) -> Result<(Hash, entity_store::CascadeResult), entity_store::CasError> {
+                self.inner
+                    .compare_and_remove_with_context(path, expected, ctx)
+            }
+            fn compare_and_create_with_context(
+                &self,
+                path: &str,
+                new_hash: Hash,
+                ctx: entity_store::EmitContext,
+            ) -> Result<entity_store::CascadeResult, entity_store::CasError> {
+                self.inner
+                    .compare_and_create_with_context(path, new_hash, ctx)
+            }
+        }
 
         let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
         let keypair = kp();
         let peer_id = keypair.peer_id().as_str().to_string();
         let signer = entity_types::PeerData::from_entity(&keypair.peer_entity().unwrap()).unwrap();
         let watcher = Arc::new(WatchHeadWrite {
-            inner: Arc::new(MemoryLocationIndex::new()),
+            inner: Arc::new(entity_store::Unhooked::new(Arc::new(
+                MemoryLocationIndex::new(),
+            ))),
             store: store.clone(),
             head_path: published_root_head_path(&peer_id),
             peer_id: peer_id.clone(),
             signer,
             observed: Mutex::new(Vec::new()),
         });
-        let li: Arc<dyn LocationIndex> = watcher.clone();
+        let li: Arc<dyn entity_store::WritePipeline> = watcher.clone();
 
         let mut bindings = BTreeMap::new();
         bindings.insert("a".to_string(), store.put(leaf_entity("a")).unwrap());
@@ -1114,7 +1204,9 @@ mod tests {
     #[test]
     fn publisher_increments_seq_and_chains() {
         let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
-        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
+            Arc::new(MemoryLocationIndex::new()),
+        ));
         let keypair = kp();
         let peer_id = keypair.peer_id().as_str().to_string();
         let engine = PublishRootEngine::new(
@@ -1216,7 +1308,9 @@ mod tests {
     fn consumer_rejects_seq_rollback() {
         // Publish seq 0 then seq 1 in the same store.
         let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
-        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
+            Arc::new(MemoryLocationIndex::new()),
+        ));
         let keypair = kp();
         let peer_id = keypair.peer_id().as_str().to_string();
         let engine = PublishRootEngine::new(
@@ -1424,7 +1518,9 @@ mod tests {
     #[test]
     fn the_declared_prefix_reconstructs_every_key_to_a_held_path() {
         let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
-        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
+            Arc::new(MemoryLocationIndex::new()),
+        ));
         let keypair = kp();
         let peer_id = keypair.peer_id().as_str().to_string();
 

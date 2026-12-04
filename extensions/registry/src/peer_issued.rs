@@ -24,7 +24,7 @@ use std::sync::Arc;
 use entity_ecf::Value;
 use entity_entity::Entity;
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::{ContentStore, LocationIndex, StoreError};
 use entity_types::SignatureData;
 
 use crate::data::{
@@ -46,16 +46,20 @@ use crate::{
 /// - `Some(not_found)` when the by-name pointer is absent (proposal §2.1 step 1;
 ///   spec-problems **P2** — backend-level not_found, distinct from chain-exhausted);
 /// - `None` on any verify / revocation / expiry failure → the chain advances,
-///   **never** silently downgrading to a pin (fail-closed, proposal §5).
-pub fn resolve_one(
+///   **never** silently downgrading to a pin (fail-closed, proposal §5);
+/// - ⛔ **`Err` when a read failed** — the pointer, the body, a signature or a
+///   revocation. Never answered as `None`: the chain would advance and a
+///   different backend answer for the name, or (the revocation) a revoked
+///   binding would resolve. The meta-resolver answers `500 storage_error`.
+pub async fn resolve_one(
     content_store: &Arc<dyn ContentStore>,
     location_index: &Arc<dyn LocationIndex>,
     entry: &ResolverChainEntry,
     name: &str,
-) -> Option<ResolutionResult> {
+) -> Result<Option<ResolutionResult>, StoreError> {
     let registry = entry.backend_id.as_str();
     if registry.is_empty() {
-        return None;
+        return Ok(None);
     }
     // NFC-only normalization (proposal §2.1 `nfc_normalize`); case-folding is a
     // local-name-config knob on the *local* store, not a peer-issued concern.
@@ -63,23 +67,30 @@ pub fn resolve_one(
 
     // 1. by-name index → binding hash (transport-agnostic read; local store for
     //    the precede path).
-    let binding_hash = match location_index.get(&by_name_pointer_path(registry, &norm)) {
+    let binding_hash = match location_index
+        .lookup(&by_name_pointer_path(registry, &norm))
+        .await?
+    {
         Some(h) => h,
         None => {
-            return Some(ResolutionResult::not_found(neg_ttl_from_hints(
+            return Ok(Some(ResolutionResult::not_found(neg_ttl_from_hints(
                 &entry.hints,
-            )))
+            ))))
         }
     };
 
     // 2. binding hash → binding body (content is self-verifying by hash).
-    let body = content_store.get(&binding_hash)?;
-    let binding = BindingData::from_entity(&body).ok()?;
+    let Some(body) = content_store.load(&binding_hash).await? else {
+        return Ok(None);
+    };
+    let Ok(binding) = BindingData::from_entity(&body) else {
+        return Ok(None);
+    };
 
     // 3. VERIFY — the only registry-specific logic. Signature at the
     //    invariant-pointer, signed by the *pinned* registry key.
-    if !verify_signed_by_registry(content_store, location_index, registry, &binding_hash) {
-        return None;
+    if !verify_signed_by_registry(content_store, location_index, registry, &binding_hash).await? {
+        return Ok(None);
     }
 
     // D1 (§6a.4 VERIFY block, new step) — `require binding.name == norm`.
@@ -94,13 +105,13 @@ pub fn resolve_one(
     // Fail-closed and advance, per §6a.4's existing rule — NOT a downgrade to
     // `out_of_band`. Zero fetches: the body is already decoded.
     if binding.name != norm {
-        return None;
+        return Ok(None);
     }
 
     // Revocation (proposal §2.3): a registry-signed revocation targeting the
     // binding excludes it and advances the chain.
-    if is_revoked(content_store, location_index, registry, &binding_hash) {
-        return None;
+    if is_revoked(content_store, location_index, registry, &binding_hash).await? {
+        return Ok(None);
     }
 
     // D3 (§6a.3/§6a.4) — a `peer-issued` binding MUST carry a non-null `ttl`;
@@ -117,13 +128,15 @@ pub fn resolve_one(
     // signed body: the one check here a hostile host cannot influence at all.
     // It converts permanent bypass into a bypass bounded by the registry's
     // re-issue interval, which is the operator's security knob.
-    let ttl = binding.ttl?;
+    let Some(ttl) = binding.ttl else {
+        return Ok(None);
+    };
     if binding.issued_at.saturating_add(ttl) <= now_ms() {
-        return None;
+        return Ok(None);
     }
 
     // 4. surface.
-    Some(ResolutionResult {
+    Ok(Some(ResolutionResult {
         status: STATUS_RESOLVED.into(),
         binding: Some(binding_hash),
         peer_id: Some(binding.target_peer_id),
@@ -133,7 +146,7 @@ pub fn resolve_one(
         ttl: binding.ttl,
         neg_ttl: None,
         backend_id: Some(registry.to_string()),
-    })
+    }))
 }
 
 /// Does the entity at the registry's invariant pointer
@@ -145,18 +158,20 @@ pub fn resolve_one(
 /// own signature and admits nothing the math would not. The pin is that the
 /// key is the registry's — derived from its peer_id, or the kept identity that
 /// derives it — and Ed25519-only (P5) is gone with `entity_handler`'s dispatch.
-fn verify_signed_by_registry(
+/// `Err` when a read failed, never *unsigned*.
+async fn verify_signed_by_registry(
     content_store: &Arc<dyn ContentStore>,
     location_index: &Arc<dyn LocationIndex>,
     registry: &str,
     target: &Hash,
-) -> bool {
-    entity_handler::pointer_signed_by_peer_id(
+) -> Result<bool, StoreError> {
+    entity_handler::load_pointer_signed_by_peer_id(
         location_index.as_ref(),
         content_store.as_ref(),
         registry,
         target,
     )
+    .await
 }
 
 /// True if a registry-signed `system/registry/revocation` in the registry's
@@ -170,26 +185,33 @@ fn verify_signed_by_registry(
 /// `revocation_prefix(registry)` and filtered by `rev.revokes`, which returns
 /// the same answers over a small revocation set and so stayed invisible to
 /// every conformance vector while scaling O(N) in revocations-ever-issued.
-fn is_revoked(
+///
+/// ⛔ **`Err` when a read failed, never *not revoked*** — answered as absent,
+/// an unreadable revocation let the binding it revokes resolve.
+async fn is_revoked(
     content_store: &Arc<dyn ContentStore>,
     location_index: &Arc<dyn LocationIndex>,
     registry: &str,
     binding_hash: &Hash,
-) -> bool {
-    let rev_hash = match location_index.get(&revocation_by_target_path(registry, binding_hash)) {
+) -> Result<bool, StoreError> {
+    let rev_hash = match location_index
+        .lookup(&revocation_by_target_path(registry, binding_hash))
+        .await?
+    {
         Some(h) => h,
-        None => return false,
+        None => return Ok(false),
     };
     // The index is a host-served pointer, so its KEY proves nothing: a hostile
     // tree could file a genuine, registry-signed revocation for binding B under
     // `by-target/{A}`. Re-check the signed body's own `revokes` field — that is
     // the part the registry actually committed to — before honoring it.
     let targets = content_store
-        .get(&rev_hash)
+        .load(&rev_hash)
+        .await?
         .and_then(|e| RevocationData::from_entity(&e).ok())
-        .map(|rev| &rev.revokes == binding_hash)
-        .unwrap_or(false);
-    targets && verify_signed_by_registry(content_store, location_index, registry, &rev_hash)
+        .is_some_and(|rev| &rev.revokes == binding_hash);
+    Ok(targets
+        && verify_signed_by_registry(content_store, location_index, registry, &rev_hash).await?)
 }
 
 /// Read `neg_ttl` (uint ms) from the chain entry's free-form `hints` map
@@ -318,8 +340,10 @@ pub async fn warm_cache(
     let norm = normalize_name(name, "none");
     let by_name = by_name_pointer_path(registry, &norm);
 
-    // The precede path: already cached ⇒ do not touch the wire (§2.2).
-    if location_index.get(&by_name).is_some() {
+    // The precede path: already cached ⇒ do not touch the wire (§2.2). An
+    // index that cannot say is not *cached*: fall to the wire, and the
+    // resolve that follows reads the index again and refuses its own failure.
+    if location_index.probe(&by_name).await.unwrap_or(false) {
         return false;
     }
 
@@ -443,7 +467,13 @@ async fn cache_signature_for(
     }
     // The signer's identity entity — `keep` needs it, and stores it, so a
     // later reader can derive the key the pin is checked against.
-    let Some(sig_entity) = content_store.get(&sig_hash) else {
+    // Decided (K-41): warming is best-effort by design (`warm_cache`: every
+    // reason a fetch fails lands in the same place). A body just cached that
+    // will not read back is that same failure — logged; the resolve that
+    // follows reads with `load` and fails closed on its own terms.
+    let Some(sig_entity) =
+        entity_store::error_as_absent(content_store.load(&sig_hash).await, &sig_hash)
+    else {
         return;
     };
     let Some(signer) = SignatureData::from_entity(&sig_entity)
@@ -455,7 +485,9 @@ async fn cache_signature_for(
     if !cache_entity(reader, content_store, endpoint, &signer).await {
         return;
     }
-    let Some(identity) = content_store.get(&signer) else {
+    // Decided (K-41): as the signature above — a best-effort warm-up.
+    let Some(identity) = entity_store::error_as_absent(content_store.load(&signer).await, &signer)
+    else {
         return;
     };
     // ⛔ **The holder keeps the signature with the statement, through `keep`**

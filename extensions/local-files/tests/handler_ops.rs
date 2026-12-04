@@ -10,6 +10,9 @@
 //!
 //! Plus: path-traversal rejection, list, delete, and basic round-trip.
 
+// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+#![allow(clippy::disallowed_methods)]
+
 use std::sync::Arc;
 
 use ciborium::Value;
@@ -874,5 +877,41 @@ async fn containment_holds_at_the_handler_for_list_read_and_escaping_parents() {
         leaks.is_empty(),
         "containment failures:\n  {}",
         leaks.join("\n  ")
+    );
+}
+
+/// ⛔ **A blob that is held and cannot be read is `500 storage_error`, not
+/// `400 internal_error` "blob missing"** (PLAN-2026-11-18-a step 3, core
+/// §3.3). The first read is the control; the file's blob is then made
+/// unreadable and the same read answers the store's failure.
+#[tokio::test]
+async fn read_over_an_unreadable_blob_is_a_storage_error_not_a_missing_blob() {
+    let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    let cs: Arc<dyn ContentStore> = cold.clone();
+    let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+    let tmp = tempfile::tempdir().unwrap();
+    let h = Arc::new(LocalFilesHandler::new(
+        TEST_PEER.to_string(),
+        cs.clone(),
+        li.clone(),
+    ));
+    let cfg = RootConfigData {
+        prefix: "local/files/shared/".into(),
+        filesystem_root: tmp.path().to_string_lossy().to_string(),
+        ..Default::default()
+    };
+    h.add_root("shared", cfg).expect("add_root");
+    std::fs::write(tmp.path().join("readme.md"), b"# hello\n").unwrap();
+    let ctx = make_ctx("read", "local/files/shared/readme.md", empty_params());
+    let res = h.handle(&ctx).await.unwrap();
+    assert_eq!(res.status, 200, "control: the read answers");
+    let blob = file_content_hash(&res.result);
+    cold.make_unreadable(blob);
+    let res = h.handle(&ctx).await.unwrap();
+    let code = entity_handler::decode_error_entity(&res.result).and_then(|(c, _)| c);
+    assert_eq!(
+        (res.status, code.as_deref()),
+        (500, Some("storage_error")),
+        "an unreadable blob was answered as a missing one"
     );
 }

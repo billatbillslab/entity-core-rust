@@ -33,5 +33,5 @@ pub use handler::SystemContentHandler;
 pub use miss_hook::{MissOutcome, MissResolver};
 pub use verify::{
     blob_chunk_hashes, blob_chunk_hashes_async, blob_chunk_size, reassemble, reassemble_async,
-    reassemble_stream, verify_content, VerifyError,
+    reassemble_stream, reassemble_stream_async, verify_content, verify_content_async, VerifyError,
 };

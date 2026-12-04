@@ -14,7 +14,7 @@ use entity_handler::{
     Handler, HandlerContext, HandlerError, HandlerResult, STATUS_NOT_SUPPORTED, STATUS_OK,
 };
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::{ContentStore, LocationIndex, StoreError};
 
 /// The clock handler: system/clock with now, compare, tick operations.
 pub struct ClockHandler {
@@ -133,19 +133,41 @@ fn default_config() -> ClockConfig {
     }
 }
 
+// step 4: the engine's read-through config cache (`ClockEngine::cached_config`)
+// runs inside its `SyncTreeHook`, synchronously. A config that fails to read
+// is the default config there. The handler reads through [`load_config`].
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn read_config(
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
     local_peer_id: &str,
 ) -> ClockConfig {
     let config_path = format!("/{}/system/clock/config", local_peer_id);
-    let hash = match location_index.get(&config_path) {
-        Some(h) => h,
-        None => return default_config(),
-    };
-    let entity = match content_store.get(&hash) {
-        Some(e) => e,
-        None => return default_config(),
+    match location_index.get(&config_path) {
+        Some(h) => config_from(content_store.get(&h).as_ref()),
+        None => default_config(),
+    }
+}
+
+/// [`read_config`] as a read that may wait and fail: **`Err` when the stored
+/// config could not be read**, never the default (a different mode, so a
+/// different clock answered).
+async fn load_config(
+    content_store: &dyn ContentStore,
+    location_index: &dyn LocationIndex,
+    local_peer_id: &str,
+) -> Result<ClockConfig, StoreError> {
+    let config_path = format!("/{}/system/clock/config", local_peer_id);
+    Ok(match location_index.lookup(&config_path).await? {
+        Some(h) => config_from(content_store.load(&h).await?.as_ref()),
+        None => default_config(),
+    })
+}
+
+/// The config a stored entity says, or the default for none or a malformed one.
+fn config_from(entity: Option<&Entity>) -> ClockConfig {
+    let Some(entity) = entity else {
+        return default_config();
     };
     let val: ciborium::Value = match ciborium::from_reader(entity.data.as_slice()) {
         Ok(v) => v,
@@ -185,17 +207,36 @@ pub(crate) fn read_config(
 impl ClockHandler {
     async fn handle_now(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         tracing::debug!(request_id = %ctx.request_id, "clock: now");
-        let config = read_config(
+        // ⛔ A config or clock state this peer could not READ is `500
+        // storage_error` / `507` — never the default mode, a zero counter or a
+        // fresh HLC, each a clock answered backwards.
+        let refused = |e: StoreError| {
+            Ok(entity_handler::store_refusal_result(
+                &e,
+                "clock:now: the clock state",
+            ))
+        };
+        let config = match load_config(
             self.content_store.as_ref(),
             self.location_index.as_ref(),
             &self.local_peer_id,
-        );
-        let state = read_clock_state(
+        )
+        .await
+        {
+            Ok(c) => c,
+            Err(e) => return refused(e),
+        };
+        let state = match read_clock_state(
             self.content_store.as_ref(),
             self.location_index.as_ref(),
             &config,
             &self.local_peer_id,
-        );
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(e) => return refused(e),
+        };
 
         let mut fields = vec![(entity_ecf::text("mode"), entity_ecf::text(&config.mode))];
 
@@ -281,12 +322,12 @@ pub(crate) struct HlcState {
     pub(crate) peer: Hash,
 }
 
-fn read_clock_state(
+async fn read_clock_state(
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
     config: &ClockConfig,
     local_peer_id: &str,
-) -> ClockState {
+) -> Result<ClockState, StoreError> {
     let mut state = ClockState {
         timestamp: None,
         logical: None,
@@ -300,93 +341,70 @@ fn read_clock_state(
     }
 
     if config.mode == "logical" || config.mode == "vector" || config.mode == "hlc" {
-        state.logical = Some(read_logical_counter(
-            content_store,
-            location_index,
-            local_peer_id,
-        ));
+        state.logical =
+            Some(read_logical_counter(content_store, location_index, local_peer_id).await?);
     }
 
     if config.mode == "vector" {
-        state.vector = Some(read_vector_entries(
-            content_store,
-            location_index,
-            local_peer_id,
-        ));
+        state.vector =
+            Some(read_vector_entries(content_store, location_index, local_peer_id).await?);
     }
 
     if config.mode == "hlc" {
-        state.hlc = Some(read_hlc_state(content_store, location_index, local_peer_id));
+        state.hlc = Some(read_hlc_state(content_store, location_index, local_peer_id).await?);
     }
 
-    state
+    Ok(state)
 }
 
-fn read_logical_counter(
+async fn read_logical_counter(
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
     local_peer_id: &str,
-) -> u64 {
+) -> Result<u64, StoreError> {
     let path = format!("/{}/system/clock/logical", local_peer_id);
-    let hash = match location_index.get(&path) {
-        Some(h) => h,
-        None => return 0,
+    let Some(hash) = location_index.lookup(&path).await? else {
+        return Ok(0);
     };
-    let entity = match content_store.get(&hash) {
-        Some(e) => e,
-        None => return 0,
+    let Some(entity) = content_store.load(&hash).await? else {
+        return Ok(0);
     };
-    decode_counter(&entity.data).unwrap_or(0)
+    Ok(decode_counter(&entity.data).unwrap_or(0))
 }
 
-fn read_vector_entries(
+async fn read_vector_entries(
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
     local_peer_id: &str,
-) -> HashMap<String, u64> {
+) -> Result<HashMap<String, u64>, StoreError> {
     let path = format!("/{}/system/clock/vector", local_peer_id);
-    let hash = match location_index.get(&path) {
-        Some(h) => h,
-        None => return HashMap::new(),
+    let Some(hash) = location_index.lookup(&path).await? else {
+        return Ok(HashMap::new());
     };
-    let entity = match content_store.get(&hash) {
-        Some(e) => e,
-        None => return HashMap::new(),
+    let Some(entity) = content_store.load(&hash).await? else {
+        return Ok(HashMap::new());
     };
-    decode_vector_entries(&entity.data).unwrap_or_default()
+    Ok(decode_vector_entries(&entity.data).unwrap_or_default())
 }
 
-fn read_hlc_state(
+async fn read_hlc_state(
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
     local_peer_id: &str,
-) -> HlcState {
-    let path = format!("/{}/system/clock/hlc", local_peer_id);
-    let hash = match location_index.get(&path) {
-        Some(h) => h,
-        None => {
-            return HlcState {
-                physical: system_clock_ms(),
-                logical: 0,
-                peer: Hash::zero(),
-            };
-        }
-    };
-    let entity = match content_store.get(&hash) {
-        Some(e) => e,
-        None => {
-            return HlcState {
-                physical: system_clock_ms(),
-                logical: 0,
-                peer: Hash::zero(),
-            };
-        }
-    };
-    decode_hlc(&entity.data).unwrap_or(HlcState {
+) -> Result<HlcState, StoreError> {
+    let fresh = || HlcState {
         physical: system_clock_ms(),
         logical: 0,
         peer: Hash::zero(),
-    })
+    };
+    let path = format!("/{}/system/clock/hlc", local_peer_id);
+    let Some(hash) = location_index.lookup(&path).await? else {
+        return Ok(fresh());
+    };
+    let Some(entity) = content_store.load(&hash).await? else {
+        return Ok(fresh());
+    };
+    Ok(decode_hlc(&entity.data).unwrap_or_else(fresh))
 }
 
 // ---------------------------------------------------------------------------
@@ -1352,5 +1370,33 @@ mod tests {
             }
         }
         panic!("no order field found");
+    }
+
+    /// ⛔ **A logical counter that is held and cannot be read is `500`, not a
+    /// counter of zero** (PLAN-2026-11-18-a step 3): `now` answered the clock
+    /// backwards. Logical mode, counter 7 (the control reads 7), then the
+    /// counter unreadable.
+    #[tokio::test]
+    async fn now_over_an_unreadable_logical_counter_is_a_storage_error_not_zero() {
+        let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let store: Arc<dyn ContentStore> = cold.clone();
+        let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let handler = ClockHandler::new(store.clone(), index.clone(), test_peer_id());
+        store_config(&store, &index, "logical", false);
+        store_logical(&store, &index, 7);
+        let ctx = make_ctx("now", entity_ecf::Value::Map(vec![]));
+        let r = handler.handle(&ctx).await.unwrap();
+        assert_eq!(r.status, STATUS_OK, "control: the counter reads");
+        let counter = index
+            .get(&format!("/{}/system/clock/logical", test_peer_id()))
+            .unwrap();
+        cold.make_unreadable(counter);
+        let r = handler.handle(&ctx).await.unwrap();
+        let code = entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c);
+        assert_eq!(
+            (r.status, code.as_deref()),
+            (500, Some("storage_error")),
+            "an unreadable counter was answered as zero"
+        );
     }
 }

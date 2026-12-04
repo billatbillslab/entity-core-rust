@@ -19,7 +19,7 @@ use entity_handler::{
     STATUS_NOT_FOUND, STATUS_NOT_SUPPORTED,
 };
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::{ContentStore, LocationIndex, StoreError};
 
 use crate::data::{
     decode_map, get_field, normalize_name, validate_name_safety, BindingData, LocalNameConfigData,
@@ -32,33 +32,55 @@ use crate::{
 };
 
 /// Load the peer's local-name-config, falling back to defaults when absent.
-pub fn load_local_name_config(
+///
+/// ⛔ **`Err` when the stored config could not be read** — never the
+/// defaults: a different `case_normalization` is a different key, so a name
+/// would bind or resolve somewhere the operator's config does not put it.
+pub async fn load_local_name_config(
     content_store: &Arc<dyn ContentStore>,
     location_index: &Arc<dyn LocationIndex>,
     peer_id: &str,
-) -> LocalNameConfigData {
-    location_index
-        .get(&local_name_config_path(peer_id))
-        .and_then(|h| content_store.get(&h))
+) -> Result<LocalNameConfigData, StoreError> {
+    let Some(h) = location_index
+        .lookup(&local_name_config_path(peer_id))
+        .await?
+    else {
+        return Ok(LocalNameConfigData::default());
+    };
+    Ok(content_store
+        .load(&h)
+        .await?
         .and_then(|e| LocalNameConfigData::from_entity(&e).ok())
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
 /// Backend resolve (§6.5) — invoked by the meta-resolver for `local-name` chain
 /// entries. Applies the same NFC + case normalization as `:bind` before lookup
 /// (normalization symmetry, absorption §5.4). Empty transports still resolve.
-pub fn resolve_one(
+///
+/// ⛔ **`Err` when a read failed**, never `None`: the meta-resolver would
+/// advance and a different backend answer for the name.
+pub async fn resolve_one(
     content_store: &Arc<dyn ContentStore>,
     location_index: &Arc<dyn LocationIndex>,
     peer_id: &str,
     config: &LocalNameConfigData,
     name: &str,
-) -> Option<ResolutionResult> {
+) -> Result<Option<ResolutionResult>, StoreError> {
     let key = normalize_name(name, &config.case_normalization);
-    let pointer = location_index.get(&local_name_pointer_path(peer_id, &key))?;
-    let body = content_store.get(&pointer)?;
-    let binding = BindingData::from_entity(&body).ok()?;
-    Some(ResolutionResult {
+    let Some(pointer) = location_index
+        .lookup(&local_name_pointer_path(peer_id, &key))
+        .await?
+    else {
+        return Ok(None);
+    };
+    let Some(body) = content_store.load(&pointer).await? else {
+        return Ok(None);
+    };
+    let Ok(binding) = BindingData::from_entity(&body) else {
+        return Ok(None);
+    };
+    Ok(Some(ResolutionResult {
         status: STATUS_RESOLVED.into(),
         binding: Some(pointer),
         peer_id: Some(binding.target_peer_id),
@@ -68,7 +90,7 @@ pub fn resolve_one(
         ttl: None,
         neg_ttl: None,
         backend_id: Some(peer_id.to_string()),
-    })
+    }))
 }
 
 /// `system/registry/local-name` handler.
@@ -119,8 +141,11 @@ impl LocalNameHandler {
         }
     }
 
-    fn config(&self) -> LocalNameConfigData {
+    /// The local-name-config, or the refusal a failed read answers.
+    async fn config(&self, op: &str) -> Result<LocalNameConfigData, HandlerResult> {
         load_local_name_config(&self.content_store, &self.location_index, &self.peer_id)
+            .await
+            .map_err(|e| refused(&e, op, "the local-name-config"))
     }
 }
 
@@ -129,10 +154,10 @@ impl LocalNameHandler {
 impl Handler for LocalNameHandler {
     async fn handle(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         match ctx.operation.as_str() {
-            "bind" => Ok(self.handle_bind(ctx)),
-            "unbind" => Ok(self.handle_unbind(ctx)),
-            "list" => Ok(self.handle_list(ctx)),
-            "update-transports" => Ok(self.handle_update_transports(ctx)),
+            "bind" => Ok(self.handle_bind(ctx).await),
+            "unbind" => Ok(self.handle_unbind(ctx).await),
+            "list" => Ok(self.handle_list(ctx).await),
+            "update-transports" => Ok(self.handle_update_transports(ctx).await),
             other => Ok(error(
                 STATUS_NOT_SUPPORTED,
                 "unsupported_operation",
@@ -158,7 +183,7 @@ impl LocalNameHandler {
     // -------------------------------------------------------------------
     // §6.5 :bind
     // -------------------------------------------------------------------
-    fn handle_bind(&self, ctx: &HandlerContext) -> HandlerResult {
+    async fn handle_bind(&self, ctx: &HandlerContext) -> HandlerResult {
         let map = match decode_map(&ctx.params.data) {
             Ok(m) => m,
             Err(e) => return error(STATUS_BAD_REQUEST, "invalid_params", &e.to_string()),
@@ -181,7 +206,10 @@ impl LocalNameHandler {
         if let Err(reason) = validate_name_safety(&name) {
             return error(STATUS_BAD_REQUEST, "bind_invalid_name", &reason);
         }
-        let config = self.config();
+        let config = match self.config("bind").await {
+            Ok(c) => c,
+            Err(r) => return r,
+        };
         let key = normalize_name(&name, &config.case_normalization);
 
         let transports = match decode_transport_refs(&map) {
@@ -193,7 +221,10 @@ impl LocalNameHandler {
             .map(|s| s.to_string());
 
         let pointer_path = local_name_pointer_path(&self.peer_id, &key);
-        let existing = self.location_index.get(&pointer_path);
+        let existing = match self.location_index.lookup(&pointer_path).await {
+            Ok(existing) => existing,
+            Err(e) => return refused(&e, "bind", "the name's pointer"),
+        };
         if existing.is_some() && !config.allow_supersede {
             return error(
                 STATUS_CONFLICT,
@@ -220,7 +251,7 @@ impl LocalNameHandler {
     // -------------------------------------------------------------------
     // §6.5 :unbind
     // -------------------------------------------------------------------
-    fn handle_unbind(&self, ctx: &HandlerContext) -> HandlerResult {
+    async fn handle_unbind(&self, ctx: &HandlerContext) -> HandlerResult {
         let map = match decode_map(&ctx.params.data) {
             Ok(m) => m,
             Err(e) => return error(STATUS_BAD_REQUEST, "invalid_params", &e.to_string()),
@@ -229,7 +260,11 @@ impl LocalNameHandler {
             Some(n) => n.to_string(),
             None => return error(STATUS_BAD_REQUEST, "invalid_params", "name required"),
         };
-        let key = normalize_name(&name, &self.config().case_normalization);
+        let config = match self.config("unbind").await {
+            Ok(c) => c,
+            Err(r) => return r,
+        };
+        let key = normalize_name(&name, &config.case_normalization);
         let pointer_path = local_name_pointer_path(&self.peer_id, &key);
         // Remove the tree pointer; the binding body remains in the content tree
         // (supersedes-chain preserved per the ATTESTATION audit discipline).
@@ -242,13 +277,20 @@ impl LocalNameHandler {
     // -------------------------------------------------------------------
     // §6.5 :list — reads the tree-pointer prefix (the live index)
     // -------------------------------------------------------------------
-    fn handle_list(&self, _ctx: &HandlerContext) -> HandlerResult {
+    async fn handle_list(&self, _ctx: &HandlerContext) -> HandlerResult {
         let prefix = local_name_pointer_prefix(&self.peer_id);
         let mut entries: Vec<Value> = Vec::new();
-        for entry in self.location_index.list(&prefix) {
-            let body = match self.content_store.get(&entry.hash) {
-                Some(b) => b,
-                None => continue,
+        // ⛔ A binding this peer could not READ is `500`, never left out of the
+        // list as though it were not bound.
+        let listed = match entity_store::scan_all(self.location_index.as_ref(), &prefix).await {
+            Ok(l) => l,
+            Err(e) => return refused(&e, "list", "the local-name pointers"),
+        };
+        for entry in listed {
+            let body = match self.content_store.load(&entry.hash).await {
+                Ok(Some(b)) => b,
+                Ok(None) => continue,
+                Err(e) => return refused(&e, "list", "a bound local-name"),
             };
             let binding = match BindingData::from_entity(&body) {
                 Ok(b) => b,
@@ -272,7 +314,7 @@ impl LocalNameHandler {
     // -------------------------------------------------------------------
     // §6.5 :update-transports — successor binding, same target
     // -------------------------------------------------------------------
-    fn handle_update_transports(&self, ctx: &HandlerContext) -> HandlerResult {
+    async fn handle_update_transports(&self, ctx: &HandlerContext) -> HandlerResult {
         let map = match decode_map(&ctx.params.data) {
             Ok(m) => m,
             Err(e) => return error(STATUS_BAD_REQUEST, "invalid_params", &e.to_string()),
@@ -285,19 +327,25 @@ impl LocalNameHandler {
             Ok(t) => t,
             Err(e) => return error(STATUS_BAD_REQUEST, "invalid_params", &e),
         };
-        let key = normalize_name(&name, &self.config().case_normalization);
-        let pointer_path = local_name_pointer_path(&self.peer_id, &key);
-        let existing = match self.location_index.get(&pointer_path) {
-            Some(h) => h,
-            None => return error(STATUS_NOT_FOUND, "not_found", "no such local-name"),
+        let config = match self.config("update-transports").await {
+            Ok(c) => c,
+            Err(r) => return r,
         };
-        let prev = match self
-            .content_store
-            .get(&existing)
-            .and_then(|e| BindingData::from_entity(&e).ok())
-        {
-            Some(p) => p,
-            None => return error(STATUS_NOT_FOUND, "not_found", "head binding body missing"),
+        let key = normalize_name(&name, &config.case_normalization);
+        let pointer_path = local_name_pointer_path(&self.peer_id, &key);
+        let existing = match self.location_index.lookup(&pointer_path).await {
+            Ok(Some(h)) => h,
+            Ok(None) => return error(STATUS_NOT_FOUND, "not_found", "no such local-name"),
+            Err(e) => return refused(&e, "update-transports", "the name's pointer"),
+        };
+        // ⛔ A head this peer could not READ is `500`, not `404 head binding
+        // body missing`.
+        let prev = match self.content_store.load(&existing).await {
+            Ok(found) => match found.and_then(|e| BindingData::from_entity(&e).ok()) {
+                Some(p) => p,
+                None => return error(STATUS_NOT_FOUND, "not_found", "head binding body missing"),
+            },
+            Err(e) => return refused(&e, "update-transports", "the head binding"),
         };
         let (notes_ref, pinned) = binding_metadata(&prev);
         let notes = notes_ref.map(|s| s.to_string());
@@ -349,6 +397,11 @@ impl LocalNameHandler {
             .set(&local_name_pointer_path(&self.peer_id, key), hash);
         hash_result("binding_hash", hash)
     }
+}
+
+/// A failed read's refusal (`500 storage_error` / `507`), naming the op.
+fn refused(e: &StoreError, op: &str, what: &str) -> HandlerResult {
+    entity_handler::store_refusal_result(e, &format!("registry/local-name:{op}: {what}"))
 }
 
 /// Extract `(notes, pinned)` from a local-name binding's `metadata` map.

@@ -611,14 +611,20 @@ pub async fn start(
     // the trie-closure GET resolve regardless of content). Everything written
     // since, including the transport profile above, has already been folded in.
     if publish_root {
-        match peer
-            .published_root_head()
-            .and_then(|h| peer.content_store().get(&h).map(|e| (h, e)))
-            .and_then(|(h, e)| {
-                entity_core::types::PublishedRootData::from_entity(&e)
-                    .ok()
-                    .map(|d| (h, d.seq))
-            }) {
+        // ⛔ A head that is bound and cannot be READ fails the start, never
+        // "no head bound": the peer would serve a manifest it cannot produce.
+        let head = match peer.published_root_head() {
+            Some(h) => match peer.content_store().load(&h).await {
+                Ok(found) => found.map(|e| (h, e)),
+                Err(e) => anyhow::bail!("publish-root: the head {} could not be read: {e}", h),
+            },
+            None => None,
+        };
+        match head.and_then(|(h, e)| {
+            entity_core::types::PublishedRootData::from_entity(&e)
+                .ok()
+                .map(|d| (h, d.seq))
+        }) {
             Some((head, seq)) => println!(
                 "  published-root: seq={} head={} (serving {}, republishing on tree-root change)",
                 seq,

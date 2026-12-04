@@ -20,4 +20,5 @@ regex = "1"
 bs58.workspace = true
 
 [dev-dependencies]
+entity-store = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt"] }

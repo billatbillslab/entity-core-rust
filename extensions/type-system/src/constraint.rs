@@ -19,7 +19,7 @@ use entity_handler::{
     STATUS_NOT_SUPPORTED, STATUS_OK,
 };
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::{ContentStore, LocationIndex, StoreError};
 use entity_types::{
     TYPE_CONSTRAINT_FORMAT, TYPE_CONSTRAINT_MAX, TYPE_CONSTRAINT_MAX_COUNT,
     TYPE_CONSTRAINT_MAX_LENGTH, TYPE_CONSTRAINT_MIN, TYPE_CONSTRAINT_MIN_COUNT,
@@ -72,8 +72,12 @@ impl StandardConstraintHandler {
         self
     }
 
-    fn evaluate(&self, req: &ValidateRequest) -> ValidateResult {
-        match req.constraint_type.as_str() {
+    /// ⛔ `Err` only when a `type_pattern` reference is held and could not be
+    /// READ: that is not §4.6's *resolution failure* (pass with warning), and a
+    /// pass over an entity this peer holds and cannot read is a verdict nobody
+    /// reached (K-41). The caller answers `500 storage_error`.
+    async fn evaluate(&self, req: &ValidateRequest) -> Result<ValidateResult, StoreError> {
+        Ok(match req.constraint_type.as_str() {
             TYPE_CONSTRAINT_MIN => eval_min(&req.value, &req.constraint_data),
             TYPE_CONSTRAINT_MAX => eval_max(&req.value, &req.constraint_data),
             TYPE_CONSTRAINT_MIN_LENGTH => eval_min_length(&req.value, &req.constraint_data),
@@ -85,16 +89,26 @@ impl StandardConstraintHandler {
             TYPE_CONSTRAINT_NOT_ONE_OF => eval_one_of(&req.value, &req.constraint_data, true),
             TYPE_CONSTRAINT_FORMAT => eval_format(&req.value, &req.constraint_data),
             TYPE_CONSTRAINT_TYPE_PATTERN => {
-                self.eval_type_pattern(&req.value, &req.constraint_data)
+                return self
+                    .eval_type_pattern(&req.value, &req.constraint_data)
+                    .await
             }
             other => ValidateResult::invalid(format!("unknown constraint type: {}", other)),
-        }
+        })
     }
 
-    fn eval_type_pattern(&self, value: &Value, data: &Value) -> ValidateResult {
+    async fn eval_type_pattern(
+        &self,
+        value: &Value,
+        data: &Value,
+    ) -> Result<ValidateResult, StoreError> {
         let pattern = match data.get("pattern").and_then(|v| v.as_text()) {
             Some(p) => p,
-            None => return ValidateResult::invalid("type_pattern: missing pattern field"),
+            None => {
+                return Ok(ValidateResult::invalid(
+                    "type_pattern: missing pattern field",
+                ))
+            }
         };
         // The referenced entity may be addressed by hash (bstr) or by path
         // (text). Resolution may fail — spec §4.6 says: pass with warning
@@ -102,15 +116,17 @@ impl StandardConstraintHandler {
         // omit for v1.1 baseline).
         let resolved_type = if let Some(b) = value.as_bytes() {
             // Treat as hash.
-            self.resolve_hash(b)
+            self.resolve_hash(b).await?
         } else if let Some(s) = value.as_text() {
             // Treat as tree path.
-            self.resolve_path(s)
+            self.resolve_path(s).await?
         } else {
-            return ValidateResult::invalid("type_pattern: value not hash or path");
+            return Ok(ValidateResult::invalid(
+                "type_pattern: value not hash or path",
+            ));
         };
 
-        match resolved_type {
+        Ok(match resolved_type {
             // Resolution succeeded; check the §4.6 pattern (§5.4 forms).
             Some(t) => {
                 if type_pattern_matches(pattern, &t) {
@@ -124,27 +140,39 @@ impl StandardConstraintHandler {
             }
             // Resolution failed — §4.6 pass-with-warning.
             None => ValidateResult::valid(),
-        }
+        })
     }
 
-    fn resolve_hash(&self, bytes: &[u8]) -> Option<String> {
-        let store = self.content_store.as_ref()?;
-        let hash = Hash::from_bytes(bytes).ok()?;
-        let entity = store.get(&hash)?;
-        Some(entity.entity_type)
+    /// The referenced entity's type: `Ok(None)` is §4.6's resolution failure
+    /// (no store, not a hash, not held); `Err` is a held entity that could not
+    /// be read, which is not one.
+    async fn resolve_hash(&self, bytes: &[u8]) -> Result<Option<String>, StoreError> {
+        let Some(store) = self.content_store.as_ref() else {
+            return Ok(None);
+        };
+        let Ok(hash) = Hash::from_bytes(bytes) else {
+            return Ok(None);
+        };
+        Ok(store.load(&hash).await?.map(|e| e.entity_type))
     }
 
-    fn resolve_path(&self, path: &str) -> Option<String> {
-        let store = self.content_store.as_ref()?;
-        let index = self.location_index.as_ref()?;
+    /// As [`Self::resolve_hash`], through the tree: an unbound path is a
+    /// resolution failure, a failed index or body read is `Err`.
+    async fn resolve_path(&self, path: &str) -> Result<Option<String>, StoreError> {
+        let (Some(store), Some(index)) =
+            (self.content_store.as_ref(), self.location_index.as_ref())
+        else {
+            return Ok(None);
+        };
         let qualified = if path.starts_with('/') {
             path.to_string()
         } else {
             format!("/{}/{}", self.local_peer_id, path)
         };
-        let hash = index.get(&qualified)?;
-        let entity = store.get(&hash)?;
-        Some(entity.entity_type)
+        let Some(hash) = index.lookup(&qualified).await? else {
+            return Ok(None);
+        };
+        Ok(store.load(&hash).await?.map(|e| e.entity_type))
     }
 }
 
@@ -173,7 +201,15 @@ impl Handler for StandardConstraintHandler {
                 ));
             }
         };
-        let res = self.evaluate(&req);
+        let res = match self.evaluate(&req).await {
+            Ok(r) => r,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "system/type/constraint:validate: the type_pattern reference",
+                ))
+            }
+        };
         let res_entity = match res.to_entity() {
             Ok(e) => e,
             Err(e) => {
@@ -512,7 +548,11 @@ mod tests {
 
     fn eval(handler: &StandardConstraintHandler, req: Entity) -> ValidateResult {
         let r = ValidateRequest::from_entity(&req).unwrap();
-        handler.evaluate(&r)
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(handler.evaluate(&r))
+            .expect("no store read fails here")
     }
 
     fn handler() -> StandardConstraintHandler {

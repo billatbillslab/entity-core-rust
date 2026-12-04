@@ -132,6 +132,10 @@ impl<'a> PeerRevocationView<'a> {
 }
 
 impl RevocationView for PeerRevocationView<'_> {
+    // step 4: `RevocationView::resolve` is a synchronous trait method on the
+    // revocation walk, which the write path reaches too. A link it cannot
+    // resolve is reported revoked (`is_revoked`'s fail-closed arm).
+    #[allow(clippy::disallowed_methods)]
     fn resolve(&self, h: &Hash) -> Option<Entity> {
         if let Some(e) = self.extra.iter().find(|e| &e.content_hash == h) {
             return Some(e.clone());
@@ -174,6 +178,8 @@ pub struct OwnedRevocationView {
 }
 
 impl RevocationView for OwnedRevocationView {
+    // step 4: as `PeerRevocationView::resolve`.
+    #[allow(clippy::disallowed_methods)]
     fn resolve(&self, h: &Hash) -> Option<Entity> {
         self.content_store.get(h)
     }

@@ -4,6 +4,9 @@
 //! - TV-Q6 through TV-Q9 — `is_quorum_id` (§4.3)
 //! - TV-QF12 through TV-QF15 — `current_signer_set` cache invalidation (§4.2.1)
 
+// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+#![allow(clippy::disallowed_methods)]
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -2132,4 +2135,112 @@ fn e9_a_valid_non_update_statement_naming_the_head_is_not_a_link() {
         "fixture: the junk is a valid statement of Q (case 5)"
     );
     assert_eq!(set_names(&h, &q), ["c"], "and it is not a successor of U₂");
+}
+
+/// ⛔ **An entitled signer's identity that is held and cannot be read is not
+/// an absent one** (PLAN-2026-11-18-a step 3). `:update` carrying F's
+/// signature, F's identity NOT carried and unreadable in the store: read with
+/// `get`, the identity was `None`, F's signature was silently not kept, and
+/// the update bound with `200` and never took effect. Now `(500,
+/// storage_error)`, and the update is not bound.
+#[tokio::test]
+async fn an_unreadable_entitled_signer_identity_is_a_storage_error_not_an_update_that_keeps_nothing(
+) {
+    use entity_handler::{Handler, HandlerContext};
+    let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    let mut h = Harness {
+        content_store: cold.clone(),
+        ..Harness::new()
+    };
+    h.add_peer("f");
+    h.add_peer("n");
+    let q = h.add_quorum(&["f"], 1, None);
+    cold.make_unreadable(h.peer("f"));
+    let handler = crate::QuorumHandler::new(
+        h.content_store.clone(),
+        h.location_index.clone(),
+        h.attestation_index.clone(),
+        h.resolver_registry.clone(),
+        h.signer_set_cache.clone(),
+        "test".to_string(),
+    );
+    let n = h.peer("n");
+    let mut props = vec![
+        (text("kind"), text(KIND_QUORUM_UPDATE)),
+        (
+            text("new_signers"),
+            Value::Array(vec![Value::Bytes(n.to_bytes().to_vec())]),
+        ),
+        (text("new_threshold"), entity_ecf::integer(1)),
+    ];
+    props.sort_by(|a, b| a.0.as_text().unwrap_or("").cmp(b.0.as_text().unwrap_or("")));
+    let update = AttestationData {
+        attesting: q,
+        attested: q,
+        properties: props,
+        supersedes: None,
+        not_before: None,
+        expires_at: None,
+    };
+    let u_hash = update.to_entity().unwrap().content_hash;
+    let kp = h.keypairs.get("f").unwrap();
+    let sig = SignatureData {
+        target: u_hash,
+        signer: h.peer("f"),
+        signature: kp.sign(&u_hash.to_bytes()).to_vec(),
+    }
+    .to_entity()
+    .unwrap();
+    // F's signature is carried; F's identity is not.
+    let included = HashMap::from([(sig.content_hash, sig)]);
+    let params = entity_entity::Entity::new(
+        "test/params",
+        entity_ecf::to_ecf(&Value::Map(vec![
+            (
+                text("new_signers"),
+                Value::Array(vec![Value::Bytes(n.to_bytes().to_vec())]),
+            ),
+            (text("new_threshold"), entity_ecf::integer(1)),
+            (text("quorum_id"), Value::Bytes(q.to_bytes().to_vec())),
+        ])),
+    )
+    .unwrap();
+    let ctx = HandlerContext {
+        handler_grant: None,
+        caller_capability: None,
+        principal_capability: None,
+        serve_bound: None,
+        peer_root: true,
+        execute: entity_entity::Entity::new("test/execute", vec![0xa0]).unwrap(),
+        params,
+        pattern: String::new(),
+        suffix: String::new(),
+        resource_target: Some(entity_capability::ResourceTarget {
+            targets: vec![format!("/test/{}", path_quorum(&q))],
+            exclude: vec![],
+        }),
+        author: None,
+        request_id: String::new(),
+        operation: "update".to_string(),
+        execute_fn: None,
+        included,
+        matching_grant: None,
+        capability_hash: None,
+        handler_grant_hash: None,
+        bounds: None,
+        is_external: false,
+        reactive_trigger: false,
+        session_peer_id: None,
+    };
+    let result = handler.handle(&ctx).await.unwrap();
+    let code = entity_handler::decode_error_entity(&result.result).and_then(|(c, _)| c);
+    assert_eq!(
+        (result.status, code.as_deref()),
+        (500, Some("storage_error")),
+        "a failed read of F's identity was answered as no identity"
+    );
+    assert!(
+        h.attestation_index.get(&u_hash).is_none(),
+        "nothing is bound on a failed read"
+    );
 }

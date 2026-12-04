@@ -34,6 +34,10 @@ impl IndexingLocationIndex {
 }
 
 impl LocationIndex for IndexingLocationIndex {
+    // step 4: a synchronous `LocationIndex` write; the index maintenance reads
+    // the body it just bound. A body that fails to read is left unindexed
+    // here until the write path can wait.
+    #[allow(clippy::disallowed_methods)]
     fn set(&self, path: &str, hash: Hash) {
         let previous = self.inner.get(path);
 
@@ -101,6 +105,10 @@ impl LocationIndex for IndexingLocationIndex {
     //
     // Index maintenance mirrors `set`/`remove` above: it happens only once the
     // inner CAS has actually committed, so a losing CAS leaves the indexes alone.
+    // step 4: a synchronous `LocationIndex` write; the index maintenance reads
+    // the body it just bound. A body that fails to read is left unindexed
+    // here until the write path can wait.
+    #[allow(clippy::disallowed_methods)]
     fn compare_and_swap(
         &self,
         path: &str,
@@ -127,12 +135,33 @@ impl LocationIndex for IndexingLocationIndex {
         Ok(removed)
     }
 
+    // step 4: a synchronous `LocationIndex` write; the index maintenance reads
+    // the body it just bound. A body that fails to read is left unindexed
+    // here until the write path can wait.
+    #[allow(clippy::disallowed_methods)]
     fn compare_and_create(&self, path: &str, new_hash: Hash) -> Result<(), entity_store::CasError> {
         self.inner.compare_and_create(path, new_hash)?;
         if let Some(entity) = self.content_store.get(&new_hash) {
             self.indexes.add_entries_for_entity(path, &entity);
         }
         Ok(())
+    }
+
+    fn lookup<'a>(&'a self, path: &'a str) -> entity_store::IndexFuture<'a, Option<Hash>> {
+        self.inner.lookup(path)
+    }
+
+    fn probe<'a>(&'a self, path: &'a str) -> entity_store::IndexFuture<'a, bool> {
+        self.inner.probe(path)
+    }
+
+    fn scan<'a>(
+        &'a self,
+        prefix: &'a str,
+        after: Option<&'a str>,
+        limit: usize,
+    ) -> entity_store::IndexFuture<'a, entity_store::ScanPage> {
+        self.inner.scan(prefix, after, limit)
     }
 }
 

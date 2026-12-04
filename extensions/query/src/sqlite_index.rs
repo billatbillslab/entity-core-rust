@@ -147,14 +147,20 @@ impl QueryIndexStore for SqliteQueryIndexes {
         }
 
         if let Some(prefix) = type_filter.strip_suffix("/*") {
-            let like_pattern = format!("{}/%%", prefix);
+            // ⛔ A literal, case-sensitive prefix, as `QueryIndexes` answers it —
+            // never `LIKE`, which reads `_`/`%` in the prefix as wildcards and
+            // ignores ASCII case. `substr`/`length` count characters on both
+            // sides, so the comparison is exact. Row:
+            // `a_type_glob_is_a_literal_case_sensitive_prefix_as_in_memory`.
+            let prefix_with_slash = format!("{prefix}/");
             let mut stmt = conn
                 .prepare(
-                    "SELECT path, hash FROM query_type_index WHERE entity_type LIKE ?1 ORDER BY path",
+                    "SELECT path, hash FROM query_type_index \
+                     WHERE substr(entity_type, 1, length(?1)) = ?1 ORDER BY path",
                 )
                 .expect("sqlite query type index select glob failed");
             return stmt
-                .query_map(params![like_pattern], |row| {
+                .query_map(params![prefix_with_slash], |row| {
                     let path: String = row.get(0)?;
                     let hash_bytes: Vec<u8> = row.get(1)?;
                     Ok((path, hash_bytes))
@@ -225,6 +231,9 @@ impl QueryIndexStore for SqliteQueryIndexes {
         .collect()
     }
 
+    // step 4: `QueryIndexes::rebuild` is a synchronous trait method, run
+    // at index construction. A body that fails to read is left unindexed.
+    #[allow(clippy::disallowed_methods)]
     fn rebuild(&self, location_index: &dyn LocationIndex, content_store: &dyn ContentStore) {
         self.clear();
         for entry in location_index.list("") {
@@ -258,6 +267,46 @@ mod tests {
     fn test_indexes() -> SqliteQueryIndexes {
         let store = SqliteStore::open_in_memory().unwrap();
         SqliteQueryIndexes::new(store.connection()).unwrap()
+    }
+
+    /// ⛔ A type glob is a case-sensitive PREFIX, as `QueryIndexes` answers
+    /// it. `LIKE` made `_` and `%` in the prefix wildcards and ignored ASCII
+    /// case, so `my_app/*` matched `myXapp/…` and `MY_APP/…` here and nowhere
+    /// else.
+    #[test]
+    fn a_type_glob_is_a_literal_case_sensitive_prefix_as_in_memory() {
+        let sqlite = test_indexes();
+        let memory = crate::QueryIndexes::new();
+        let types = [
+            "my_app/t",
+            "myXapp/t",
+            "MY_APP/t",
+            "my%app/t",
+            "my_app/u/v",
+            "my_ap/t",
+        ];
+        for (i, t) in types.iter().enumerate() {
+            let e = make_entity(
+                t,
+                entity_ecf::cbor_map! { "i" => entity_ecf::text(i.to_string()) },
+            );
+            sqlite.add_entries_for_entity(&format!("p/{i}"), &e);
+            memory.add_entries_for_entity(&format!("p/{i}"), &e);
+        }
+        for filter in [
+            "my_app/*", "my%app/*", "MY_APP/*", "my_a/*", "*", "my_app/t",
+        ] {
+            let paths = |v: Vec<TypeIndexEntry>| {
+                let mut p: Vec<String> = v.into_iter().map(|e| e.path).collect();
+                p.sort();
+                p
+            };
+            assert_eq!(
+                paths(sqlite.query_type_index(filter)),
+                paths(memory.query_type_index(filter)),
+                "type filter {filter:?}"
+            );
+        }
     }
 
     #[test]

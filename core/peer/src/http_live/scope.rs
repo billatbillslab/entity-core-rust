@@ -17,7 +17,7 @@
 //! anything you don't want to serve, never return an error that the
 //! caller might leak as 4xx vs 5xx.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -620,25 +620,59 @@ impl ClosureScope {
     /// memory for a serving window. core-go's `recentSigs` carries the same
     /// residual; it is the anchors that are the measured failure, and this is
     /// the same shape both other seats ship.
-    fn refresh(&self, shared: &Arc<PeerShared>) {
+    ///
+    /// ⛔ **A read that fails is `ScopeError::Storage`, and nothing is cached**
+    /// (`500` at the route): read as absent, an unreadable head body cached a
+    /// snapshot of the head alone as *current*, and its whole closure was then
+    /// refused until the head next moved. The trie walk under it is
+    /// synchronous (`entity_tree::trie`, step 4).
+    async fn refresh(&self, shared: &Arc<PeerShared>) -> Result<(), ScopeError> {
+        let storage = |e: entity_store::StoreError| ScopeError::Storage(e.to_string());
         let peer_id = shared.peer_id.as_str();
         let head = shared
             .location_index
-            .get(&crate::published_root::published_root_head_path(peer_id));
-        let mut cache = self.cache.lock().unwrap();
-        let head = match head {
-            Some(h) => h,
-            None => {
-                // The retired ring is deliberately KEPT. Nothing published is a
-                // reason to serve no *current* root; it is not a reason to
-                // strand a consumer who is mid-cycle on the head that was there
-                // a moment ago.
-                cache.current = None;
-                return;
+            .lookup(&crate::published_root::published_root_head_path(peer_id))
+            .await
+            .map_err(storage)?;
+        let head = {
+            let mut cache = self.cache.lock().unwrap();
+            let head = match head {
+                Some(h) => h,
+                None => {
+                    // The retired ring is deliberately KEPT. Nothing published is a
+                    // reason to serve no *current* root; it is not a reason to
+                    // strand a consumer who is mid-cycle on the head that was there
+                    // a moment ago.
+                    cache.current = None;
+                    return Ok(());
+                }
+            };
+            if cache.current.as_ref().map(|s| s.head) == Some(head) {
+                return Ok(());
             }
+            head
         };
+
+        // The reads, with no lock held across them.
+        let head_entity = shared.content_store.load(&head).await.map_err(storage)?;
+        let mut members = HashSet::new();
+        members.insert(head); // the published-root entity itself
+        if let Some(entity) = head_entity {
+            if let Ok(data) = entity_types::PublishedRootData::from_entity(&entity) {
+                members.extend(entity_tree::trie::collect_node_closure(
+                    shared.content_store.as_ref(),
+                    data.root_hash,
+                ));
+            }
+        }
+        let all = entity_store::scan_all(shared.location_index.as_ref(), "/")
+            .await
+            .map_err(storage)?;
+
+        let mut cache = self.cache.lock().unwrap();
         if cache.current.as_ref().map(|s| s.head) == Some(head) {
-            return;
+            // A concurrent refresh installed this head while we read.
+            return Ok(());
         }
         if let Some(previous) = cache.current.as_ref().map(|s| s.head) {
             if !cache.retired_heads.contains(&previous) {
@@ -648,33 +682,23 @@ impl ClosureScope {
                 }
             }
         }
-        let mut members = HashSet::new();
-        members.insert(head); // the published-root entity itself
-        if let Some(entity) = shared.content_store.get(&head) {
-            if let Ok(data) = entity_types::PublishedRootData::from_entity(&entity) {
-                members.extend(entity_tree::trie::collect_node_closure(
-                    shared.content_store.as_ref(),
-                    data.root_hash,
-                ));
-            }
-        }
         // The authenticating signature, carried at the §5.2 invariant pointer.
         // The current head and every retired one: the two fetches of one verify
         // cycle are what the ring exists to keep together.
+        let pointers: HashMap<&str, Hash> = all.iter().map(|e| (e.path.as_str(), e.hash)).collect();
         for anchor in std::iter::once(&head).chain(cache.retired_heads.iter()) {
             members.insert(*anchor);
-            if let Some(sig_hash) = shared
-                .location_index
-                .get(&entity_hash::invariant_signature_path(peer_id, anchor))
+            if let Some(sig_hash) =
+                pointers.get(entity_hash::invariant_signature_path(peer_id, anchor).as_str())
             {
-                members.insert(sig_hash);
+                members.insert(*sig_hash);
             }
         }
 
         // Project the content-face onto the path space: every binding that
         // resolves to a closure member, and every ancestor of one.
         let mut paths: HashSet<String> = HashSet::new();
-        for entry in shared.location_index.list("/") {
+        for entry in &all {
             if !members.contains(&entry.hash) {
                 continue;
             }
@@ -698,6 +722,7 @@ impl ClosureScope {
             members,
             paths,
         });
+        Ok(())
     }
 }
 
@@ -710,7 +735,7 @@ impl Default for ClosureScope {
 #[async_trait]
 impl ScopePredicate for ClosureScope {
     async fn in_scope(&self, hash: &Hash, shared: &Arc<PeerShared>) -> Result<bool, ScopeError> {
-        self.refresh(shared);
+        self.refresh(shared).await?;
         let cache = self.cache.lock().unwrap();
         Ok(cache
             .current
@@ -724,7 +749,7 @@ impl ScopePredicate for ClosureScope {
         absolute_path: &str,
         shared: &Arc<PeerShared>,
     ) -> Result<bool, ScopeError> {
-        self.refresh(shared);
+        self.refresh(shared).await?;
         let cache = self.cache.lock().unwrap();
         let snapshot = match cache.current.as_ref() {
             Some(s) => s,

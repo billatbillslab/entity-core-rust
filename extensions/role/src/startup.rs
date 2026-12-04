@@ -115,7 +115,12 @@ pub fn startup_role_definition(
 ///
 /// The path-segment for the assignee is hex of `assignee_identity_hash`
 /// (SI-1).
-#[allow(clippy::too_many_arguments)] // R4 startup assignment: each input is a distinct SI seam
+#[allow(clippy::too_many_arguments)]
+// R4 startup assignment: each input is a distinct SI seam
+// step 4: a synchronous `pub` startup path (it writes through the sync tree).
+// A definition that fails to read is `RoleNotFound`: no cap is issued, which
+// fails closed.
+#[allow(clippy::disallowed_methods)]
 pub fn startup_role_assignment(
     content_store: &Arc<dyn ContentStore>,
     location_index: &Arc<dyn LocationIndex>,
@@ -281,6 +286,8 @@ pub fn startup_role_assignment(
 
 #[cfg(test)]
 mod tests {
+    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_capability::{IdScope, PathScope};
     use entity_store::{MemoryContentStore, MemoryLocationIndex};

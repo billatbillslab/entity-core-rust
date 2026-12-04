@@ -76,14 +76,22 @@ impl TypeHandler {
     /// (`system/type/{name}` path lookup). Returns the decoded data
     /// (ciborium Value of the `system/type` entity's data map) and the
     /// canonical name.
-    fn resolve_type(&self, name: &str) -> Option<Value> {
+    ///
+    /// ⛔ **`Err` when a read failed** (K-41): a definition this peer holds and
+    /// cannot read is not *type not resolved*, and a verdict over it is no
+    /// verdict. The caller answers `500 storage_error`.
+    async fn resolve_type(&self, name: &str) -> Result<Option<Value>, entity_store::StoreError> {
         let path = format!("/{}/system/type/{}", self.local_peer_id, name);
-        let hash = self.location_index.get(&path)?;
-        let entity = self.content_store.get(&hash)?;
+        let Some(hash) = self.location_index.lookup(&path).await? else {
+            return Ok(None);
+        };
+        let Some(entity) = self.content_store.load(&hash).await? else {
+            return Ok(None);
+        };
         if entity.entity_type != "system/type" {
-            return None;
+            return Ok(None);
         }
-        ciborium::from_reader(entity.data.as_slice()).ok()
+        Ok(ciborium::from_reader(entity.data.as_slice()).ok())
     }
 
     async fn handle_validate(&self, ctx: &HandlerContext) -> HandlerResult {
@@ -124,9 +132,15 @@ impl TypeHandler {
 
         // Resolve type definition by Strategy 1.
         let type_name = type_path_override.unwrap_or(entity_type.clone());
-        let type_def_data = match self.resolve_type(&type_name) {
-            Some(v) => v,
-            None => {
+        let type_def_data = match self.resolve_type(&type_name).await {
+            Ok(Some(v)) => v,
+            Err(e) => {
+                return entity_handler::store_refusal_result(
+                    &e,
+                    "system/type:validate: the type definition",
+                )
+            }
+            Ok(None) => {
                 // Type not found → report as structural violation.
                 let violations = vec![Violation {
                     field: String::new(),
@@ -232,12 +246,22 @@ impl TypeHandler {
         // IS a `system/type` definition with `extends`, walk the parent
         // chain and verify per-field per-constraint narrowing.
         if entity_type == "system/type" {
-            let narrowing_violations = narrowing::verify_narrowing(
+            let narrowing_violations = match narrowing::verify_narrowing(
                 &entity_data,
                 &self.local_peer_id,
                 &self.content_store,
                 &self.location_index,
-            );
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    return entity_handler::store_refusal_result(
+                        &e,
+                        "system/type:validate: a parent type definition",
+                    )
+                }
+            };
             for nv in narrowing_violations {
                 violations.push(Violation {
                     field: nv.field,
@@ -336,7 +360,7 @@ impl TypeHandler {
         }
     }
 
-    fn handle_compare(&self, ctx: &HandlerContext) -> HandlerResult {
+    async fn handle_compare(&self, ctx: &HandlerContext) -> HandlerResult {
         let value: Value = match ciborium::from_reader(ctx.params.data.as_slice()) {
             Ok(v) => v,
             Err(e) => {
@@ -360,13 +384,15 @@ impl TypeHandler {
             &self.local_peer_id,
             &self.content_store,
             &self.location_index,
-        ) {
+        )
+        .await
+        {
             Ok(e) => HandlerResult::ok(e),
             Err(e) => compare_error_result(e),
         }
     }
 
-    fn handle_compatible(&self, ctx: &HandlerContext) -> HandlerResult {
+    async fn handle_compatible(&self, ctx: &HandlerContext) -> HandlerResult {
         let value: Value = match ciborium::from_reader(ctx.params.data.as_slice()) {
             Ok(v) => v,
             Err(e) => {
@@ -395,7 +421,9 @@ impl TypeHandler {
             &self.local_peer_id,
             &self.content_store,
             &self.location_index,
-        ) {
+        )
+        .await
+        {
             Ok(e) => HandlerResult::ok(e),
             Err(e) => compare_error_result(e),
         }
@@ -428,6 +456,9 @@ fn compare_error_result(e: compare::CompareError) -> HandlerResult {
             entity_handler::STATUS_INTERNAL_ERROR,
             error_entity("internal_error", msg),
         ),
+        compare::CompareError::Storage(ref e) => {
+            entity_handler::store_refusal_result(e, "system/type: a type definition")
+        }
     }
 }
 
@@ -437,8 +468,8 @@ impl Handler for TypeHandler {
     async fn handle(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         match ctx.operation.as_str() {
             "validate" => Ok(self.handle_validate(ctx).await),
-            "compare" => Ok(self.handle_compare(ctx)),
-            "compatible" => Ok(self.handle_compatible(ctx)),
+            "compare" => Ok(self.handle_compare(ctx).await),
+            "compatible" => Ok(self.handle_compatible(ctx).await),
             other => Ok(HandlerResult::error(
                 STATUS_NOT_SUPPORTED,
                 error_entity(

@@ -399,7 +399,18 @@ impl QuorumHandler {
         // entitled signatures are kept BEFORE the event binds, held until
         // then by `window`, which ends when this function returns.
         let window = entity_store::Retentions::new();
-        self.keep_entitled_signatures(&att_hash, &att, ctx, &window);
+        // ⛔ An entitled signer's identity this peer could not READ is not an
+        // absent one: the event would bind with its signature silently not
+        // kept, and so not counted. `500`/`507`, nothing bound.
+        if let Err(e) = self
+            .keep_entitled_signatures(&att_hash, &att, ctx, &window)
+            .await
+        {
+            return Ok(entity_handler::store_refusal_result(
+                &e,
+                "quorum: an entitled signer's identity",
+            ));
+        }
         if let Err(e) = self.content_store.put(att_entity) {
             return Ok(error(
                 STATUS_BAD_REQUEST,
@@ -539,7 +550,18 @@ impl QuorumHandler {
         // entitled signatures are kept BEFORE the event binds, held until
         // then by `window`, which ends when this function returns.
         let window = entity_store::Retentions::new();
-        self.keep_entitled_signatures(&att_hash, &att, ctx, &window);
+        // ⛔ An entitled signer's identity this peer could not READ is not an
+        // absent one: the event would bind with its signature silently not
+        // kept, and so not counted. `500`/`507`, nothing bound.
+        if let Err(e) = self
+            .keep_entitled_signatures(&att_hash, &att, ctx, &window)
+            .await
+        {
+            return Ok(entity_handler::store_refusal_result(
+                &e,
+                "quorum: an entitled signer's identity",
+            ));
+        }
         if let Err(e) = self.content_store.put(att_entity) {
             return Ok(error(
                 STATUS_BAD_REQUEST,
@@ -564,40 +586,50 @@ impl QuorumHandler {
     /// it. The entitled set is item 29's: the predecessor's, else the entity's.
     /// Each through `keep_ahead`, which verifies; the event is not yet bound,
     /// so the caller's `window` holds it for the keep.
-    fn keep_entitled_signatures(
+    ///
+    /// `Err`: a signer with a signature carried whose identity is not carried
+    /// and could not be read — never answered as *no identity*.
+    async fn keep_entitled_signatures(
         &self,
         att_hash: &Hash,
         att: &AttestationData,
         ctx: &HandlerContext,
         window: &entity_store::Retentions,
-    ) {
+    ) -> Result<(), entity_store::StoreError> {
         let signers = crate::helpers::entitled_signers(att, &self.ctx(&ctx.included));
-        self.keep_carried_signatures(att_hash, &signers, &ctx.included, window);
+        let mut identities = Vec::new();
+        for signer in signers_with_carried_signatures(att_hash, &signers, &ctx.included) {
+            let identity = match ctx.included.get(&signer).cloned() {
+                Some(i) => i,
+                None => match self.content_store.load(&signer).await? {
+                    Some(i) => i,
+                    None => continue,
+                },
+            };
+            identities.push((signer, identity));
+        }
+        self.keep_carried_signatures(att_hash, &identities, &ctx.included, window);
+        Ok(())
     }
 
-    /// Keep, from `carried`, each of `signers`' signatures over `att_hash`
-    /// with the identity it verifies under — the request path's keep and the
-    /// sync path's (item 34), one loop.
+    /// Keep, from `carried`, each signer's signatures over `att_hash` with the
+    /// identity it verifies under (`identities`: `(signer, identity)`) — the
+    /// request path's keep and the sync path's (item 34), one loop. Each path
+    /// resolves the identities its own way: the request path waits on the
+    /// store and refuses a failed read; the sync hook cannot wait (step 4).
     fn keep_carried_signatures(
         &self,
         att_hash: &Hash,
-        signers: &[Hash],
+        identities: &[(Hash, Entity)],
         carried: &HashMap<Hash, Entity>,
         window: &entity_store::Retentions,
     ) {
-        for signer in signers {
-            let Some(identity) = carried
-                .get(signer)
-                .cloned()
-                .or_else(|| self.content_store.get(signer))
-            else {
-                continue;
-            };
+        for (signer, identity) in identities {
             for candidate in entity_entity::signatures_by_signer(carried.values(), att_hash, signer)
             {
                 let (kept, _effect) = entity_handler::keep_ahead(
                     candidate,
-                    &identity,
+                    identity,
                     self.content_store.as_ref(),
                     self.location_index.as_ref(),
                     window,
@@ -665,6 +697,10 @@ impl entity_store::PreBindHook for QuorumHandler {
         "quorum/sync-keeper"
     }
 
+    // step 4: a `PreBindHook` runs inside the synchronous bind and cannot
+    // wait. A read that fails is `None` here: the event binds with its
+    // signatures not kept, and is not counted as a link (fail closed).
+    #[allow(clippy::disallowed_methods)]
     fn before_bind(
         &self,
         _path: &str,
@@ -686,10 +722,35 @@ impl entity_store::PreBindHook for QuorumHandler {
         if signers.is_empty() {
             return None;
         }
+        let identities: Vec<(Hash, Entity)> =
+            signers_with_carried_signatures(&hash, &signers, carried)
+                .into_iter()
+                .filter_map(|signer| {
+                    let identity = carried
+                        .get(&signer)
+                        .cloned()
+                        .or_else(|| self.content_store.get(&signer))?;
+                    Some((signer, identity))
+                })
+                .collect();
         let window = entity_store::Retentions::new();
-        self.keep_carried_signatures(&hash, &signers, carried, &window);
+        self.keep_carried_signatures(&hash, &identities, carried, &window);
         Some(Box::new(move || drop(window)))
     }
+}
+
+/// The `signers` with at least one signature over `att_hash` in `carried`:
+/// the only ones whose identity a keep needs.
+fn signers_with_carried_signatures(
+    att_hash: &Hash,
+    signers: &[Hash],
+    carried: &HashMap<Hash, Entity>,
+) -> Vec<Hash> {
+    signers
+        .iter()
+        .filter(|s| !entity_entity::signatures_by_signer(carried.values(), att_hash, s).is_empty())
+        .copied()
+        .collect()
 }
 
 // ---------------------------------------------------------------------------

@@ -65,7 +65,7 @@ use entity_handler::{
     STATUS_BAD_REQUEST, STATUS_CONFLICT, STATUS_FORBIDDEN, STATUS_NOT_FOUND, STATUS_NOT_SUPPORTED,
 };
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::{ContentStore, LocationIndex, StoreError};
 use entity_types::{SignatureData, TYPE_REGISTRY_BINDING};
 
 use crate::data::{
@@ -152,16 +152,30 @@ impl RegisterRequestHandler {
     /// the sweep is bounded by the traffic that creates the entries it
     /// collects, and a registry with no traffic has no queue to leak. No task,
     /// no background clock.
-    fn gc_decided_pending(&self) {
+    async fn gc_decided_pending(&self) {
         if self.pending_retention_ms == 0 {
             return;
         }
         let now = now_ms();
-        for entry in self
-            .location_index
-            .list(&pending_by_request_prefix(&self.peer_id))
-        {
-            let Some(entity) = self.content_store.get(&entry.hash) else {
+        // An index that cannot list collects nothing this pass; the next one
+        // retries (opportunistic GC, never a refusal of the request it rides).
+        let Ok(listed) = entity_store::scan_all(
+            self.location_index.as_ref(),
+            &pending_by_request_prefix(&self.peer_id),
+        )
+        .await
+        else {
+            return;
+        };
+        for entry in listed {
+            // Decided (K-41): opportunistic GC (above) — an entry that will not
+            // read is not known to be decided, so it is KEPT, which is what
+            // absence already does here (logged). Refusing would fail the
+            // register-request this sweep rides on for a body it does not need.
+            let Some(entity) = entity_store::error_as_absent(
+                self.content_store.load(&entry.hash).await,
+                &entry.hash,
+            ) else {
                 continue;
             };
             let Ok(pending) = PendingBindingData::from_entity(&entity) else {
@@ -190,11 +204,24 @@ impl RegisterRequestHandler {
     /// a conformant curated-only registry (§6a.8), not an implicitly-`open`
     /// or implicitly-`manual` one. A decode failure is also `None` — a
     /// policy we cannot read is not a policy we may guess at.
-    fn load_policy(&self) -> Option<IssuerPolicyData> {
-        self.location_index
-            .get(&issuer_policy_path(&self.peer_id))
-            .and_then(|h| self.content_store.get(&h))
-            .and_then(|e| IssuerPolicyData::from_entity(&e).ok())
+    ///
+    /// ⛔ **A policy this peer could not READ is `Err`**, which callers answer
+    /// `500 storage_error` / `507` — never *unarmed* (`404`), and never the
+    /// renew/approve cascades' *no policy* (no `default_ttl`, no `max_ttl`
+    /// ceiling: a binding signed above the operator's ceiling).
+    async fn load_policy(&self) -> Result<Option<IssuerPolicyData>, StoreError> {
+        let Some(h) = self
+            .location_index
+            .lookup(&issuer_policy_path(&self.peer_id))
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .content_store
+            .load(&h)
+            .await?
+            .and_then(|e| IssuerPolicyData::from_entity(&e).ok()))
     }
 }
 
@@ -224,13 +251,13 @@ fn curated_only(op: &str) -> HandlerResult {
 impl Handler for RegisterRequestHandler {
     async fn handle(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         match ctx.operation.as_str() {
-            "register-request" => Ok(self.handle_register(ctx)),
-            "revoke-request" => Ok(self.handle_revoke(ctx)),
-            "renew-request" => Ok(self.handle_renew(ctx)),
-            "approve-request" => Ok(self.handle_approve(ctx)),
-            "deny-request" => Ok(self.handle_deny(ctx)),
+            "register-request" => Ok(self.handle_register(ctx).await),
+            "revoke-request" => Ok(self.handle_revoke(ctx).await),
+            "renew-request" => Ok(self.handle_renew(ctx).await),
+            "approve-request" => Ok(self.handle_approve(ctx).await),
+            "deny-request" => Ok(self.handle_deny(ctx).await),
             "set-issuer-policy" => Ok(self.handle_set_issuer_policy(ctx)),
-            "get-issuer-policy" => Ok(self.handle_get_issuer_policy()),
+            "get-issuer-policy" => Ok(self.handle_get_issuer_policy().await),
             other => Ok(error(
                 STATUS_NOT_SUPPORTED,
                 "unsupported_operation",
@@ -274,7 +301,7 @@ impl RegisterRequestHandler {
     // -------------------------------------------------------------------
     // §6a.9 :register-request
     // -------------------------------------------------------------------
-    fn handle_register(&self, ctx: &HandlerContext) -> HandlerResult {
+    async fn handle_register(&self, ctx: &HandlerContext) -> HandlerResult {
         // `ctx.params` IS the register-request entity; its content_hash is what
         // the requester signed (layer-1).
         let req = match RegisterRequestData::from_entity(&ctx.params) {
@@ -307,9 +334,10 @@ impl RegisterRequestHandler {
 
         // Layer 2 — issuer-policy admission (§6a.9.1). Store-only, and an
         // unarmed registry does not run this surface at all (§6a.9.2).
-        let policy = match self.load_policy() {
-            Some(p) => p,
-            None => return curated_only("register-request"),
+        let policy = match self.load_policy().await {
+            Ok(Some(p)) => p,
+            Ok(None) => return curated_only("register-request"),
+            Err(e) => return refused(&e, "register-request", "the issuer-policy"),
         };
         // name_constraints bounds which names the registry will issue, in any mode.
         if let Some(glob) = &policy.name_constraints {
@@ -416,7 +444,7 @@ impl RegisterRequestHandler {
                     &pending_by_request_path(&self.peer_id, &req.target_peer_id, &norm),
                     pending_hash,
                 );
-                self.gc_decided_pending();
+                self.gc_decided_pending().await;
                 // 202 in `system/registry/register-result` — §6a.9 `[RULED
                 // 2026-08-12]`. The status is a result FIELD on a success shape,
                 // not a code on an error entity, and the type is
@@ -499,7 +527,7 @@ impl RegisterRequestHandler {
     // -------------------------------------------------------------------
     // §6a.9 :revoke-request — registry-signed §3.1 revocation
     // -------------------------------------------------------------------
-    fn handle_revoke(&self, ctx: &HandlerContext) -> HandlerResult {
+    async fn handle_revoke(&self, ctx: &HandlerContext) -> HandlerResult {
         let map = match decode_map(&ctx.params.data) {
             Ok(m) => m,
             Err(e) => return error(STATUS_BAD_REQUEST, "invalid_params", &e.to_string()),
@@ -531,7 +559,7 @@ impl RegisterRequestHandler {
         // operator key and no request field one could populate, so the wire
         // surface accepts `target_peer_id` proof exclusively. An operator
         // revokes by acting on its own registry directly.
-        let binding = match self.load_binding(&binding_hash) {
+        let binding = match self.load_binding(&binding_hash).await {
             Ok(b) => b,
             Err(result) => return result,
         };
@@ -583,7 +611,7 @@ impl RegisterRequestHandler {
     // -------------------------------------------------------------------
     // §6a.9 :renew-request — successor binding (supersedes-chain), new TTL
     // -------------------------------------------------------------------
-    fn handle_renew(&self, ctx: &HandlerContext) -> HandlerResult {
+    async fn handle_renew(&self, ctx: &HandlerContext) -> HandlerResult {
         let map = match decode_map(&ctx.params.data) {
             Ok(m) => m,
             Err(e) => return error(STATUS_BAD_REQUEST, "invalid_params", &e.to_string()),
@@ -625,7 +653,7 @@ impl RegisterRequestHandler {
         // unsigned* one from any peer accepted. The nonce is keyed off the
         // binding's `target_peer_id`, so an unauthorized renew also burned the
         // real target's nonce space.
-        let prev = match self.load_binding(&binding_hash) {
+        let prev = match self.load_binding(&binding_hash).await {
             Ok(p) => p,
             Err(result) => return result,
         };
@@ -671,7 +699,10 @@ impl RegisterRequestHandler {
         // mode"* closes the **register** surface on an unarmed registry; a
         // curated registry (§6a.8) that issued a binding out-of-band can still
         // be asked to renew it, and step 3 answers that without a policy.
-        let policy = self.load_policy();
+        let policy = match self.load_policy().await {
+            Ok(p) => p,
+            Err(e) => return refused(&e, "renew-request", "the issuer-policy"),
+        };
         let cascaded = new_ttl
             .or_else(|| policy.as_ref().and_then(|p| p.default_ttl))
             .or(prev.ttl);
@@ -739,8 +770,8 @@ impl RegisterRequestHandler {
     /// Gated by the **existing** `system/capability/registry-issue-binding`:
     /// approving a queued request *is* issuing a binding, so §6a.9.3 defines no
     /// new capability for it.
-    fn handle_approve(&self, ctx: &HandlerContext) -> HandlerResult {
-        let pending = match self.load_pending_for_decision(ctx) {
+    async fn handle_approve(&self, ctx: &HandlerContext) -> HandlerResult {
+        let pending = match self.load_pending_for_decision(ctx).await {
             Ok(v) => v,
             Err(result) => return result,
         };
@@ -750,11 +781,23 @@ impl RegisterRequestHandler {
         // overwrite a live binding, so the decision refuses instead. Checked
         // against the *target*, because a head already pointing at this same
         // requester is this request's own intent, not a collision.
-        if let Some(existing) = self
+        //
+        // ⛔ A head this peer could not READ is not an absent one: issuing
+        // anyway overwrites a binding that may be another peer's. `500`.
+        let existing = match self
             .location_index
-            .get(&by_name_pointer_path(&self.peer_id, &pending.name))
+            .lookup(&by_name_pointer_path(&self.peer_id, &pending.name))
+            .await
         {
-            if let Ok(bound) = self.load_binding(&existing) {
+            Ok(existing) => existing,
+            Err(e) => return refused(&e, "approve-request", "the name's head binding"),
+        };
+        if let Some(existing) = existing {
+            let head = match self.content_store.load(&existing).await {
+                Ok(head) => head,
+                Err(e) => return refused(&e, "approve-request", "the name's head binding"),
+            };
+            if let Some(Ok(bound)) = head.as_ref().map(binding_from_entity) {
                 if bound.target_peer_id != pending.target_peer_id {
                     return error(
                         STATUS_CONFLICT,
@@ -779,7 +822,10 @@ impl RegisterRequestHandler {
         // *queue* one, so reaching here means the policy changed underneath —
         // which is exactly the stored-state-is-already-bad case, at the
         // operator's own operation.
-        let policy = self.load_policy();
+        let policy = match self.load_policy().await {
+            Ok(p) => p,
+            Err(e) => return refused(&e, "approve-request", "the issuer-policy"),
+        };
         let approve_ttl = clamp_to_ceiling(
             pending
                 .requested_ttl
@@ -833,8 +879,8 @@ impl RegisterRequestHandler {
     /// through the by-request pointer, because a requester polling a *vanished*
     /// pointer cannot distinguish `denied` from `never received` — and a silent
     /// drop is what the substrate's deliver-or-signal floor forbids.
-    fn handle_deny(&self, ctx: &HandlerContext) -> HandlerResult {
-        let pending = match self.load_pending_for_decision(ctx) {
+    async fn handle_deny(&self, ctx: &HandlerContext) -> HandlerResult {
+        let pending = match self.load_pending_for_decision(ctx).await {
             Ok(v) => v,
             Err(result) => return result,
         };
@@ -857,7 +903,7 @@ impl RegisterRequestHandler {
     /// Shared prologue for both decisions: read `pending_hash`, resolve the
     /// body, and refuse a second decision.
     #[allow(clippy::result_large_err)]
-    fn load_pending_for_decision(
+    async fn load_pending_for_decision(
         &self,
         ctx: &HandlerContext,
     ) -> Result<PendingBindingData, HandlerResult> {
@@ -877,13 +923,19 @@ impl RegisterRequestHandler {
                 )
             })?;
 
-        let entity = self.content_store.get(&pending_hash).ok_or_else(|| {
-            error(
-                STATUS_NOT_FOUND,
-                "not_found",
-                "pending_hash names no stored pending-binding",
-            )
-        })?;
+        // ⛔ A pending body this peer could not READ is `500`, not `404`.
+        let entity = self
+            .content_store
+            .load(&pending_hash)
+            .await
+            .map_err(|e| refused(&e, ctx.operation.as_str(), "the pending-binding"))?
+            .ok_or_else(|| {
+                error(
+                    STATUS_NOT_FOUND,
+                    "not_found",
+                    "pending_hash names no stored pending-binding",
+                )
+            })?;
         let pending = PendingBindingData::from_entity(&entity)
             .map_err(|e| error(STATUS_BAD_REQUEST, "invalid_params", &e.to_string()))?;
 
@@ -901,11 +953,15 @@ impl RegisterRequestHandler {
         // names supersession beats inventing a cohort-divergent code; core-go
         // reached the same reading independently and routed the gap
         // (`spec-issues/2026-08-13-d`). Converged on the argument, not the count.
-        let head = self.location_index.get(&pending_by_request_path(
-            &self.peer_id,
-            &pending.target_peer_id,
-            &pending.name,
-        ));
+        let head = self
+            .location_index
+            .lookup(&pending_by_request_path(
+                &self.peer_id,
+                &pending.target_peer_id,
+                &pending.name,
+            ))
+            .await
+            .map_err(|e| refused(&e, ctx.operation.as_str(), "the request's queue head"))?;
         if head != Some(pending_hash) {
             return Err(error(
                 STATUS_NOT_FOUND,
@@ -1134,12 +1190,17 @@ impl RegisterRequestHandler {
     /// `primitive/map` params entity, because a zero-value params entity is
     /// refused `400 invalid_params` by the envelope layer before it ever
     /// reaches a handler.
-    fn handle_get_issuer_policy(&self) -> HandlerResult {
+    async fn handle_get_issuer_policy(&self) -> HandlerResult {
         let path = issuer_policy_path(&self.peer_id);
-        let stored = self
-            .location_index
-            .get(&path)
-            .and_then(|h| self.content_store.get(&h));
+        let stored = match self.location_index.lookup(&path).await {
+            Ok(Some(h)) => self.content_store.load(&h).await,
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
+        let stored = match stored {
+            Ok(s) => s,
+            Err(e) => return refused(&e, "get-issuer-policy", "the issuer-policy"),
+        };
         match stored {
             Some(e) => entity_result(e),
             None => error(
@@ -1281,29 +1342,23 @@ impl RegisterRequestHandler {
     /// layer-1 `target_peer_id` from **the binding**, not from the request —
     /// a request-supplied one would let the requester name the peer it claims
     /// to be, which proves nothing.
+    ///
+    /// ⛔ A binding this peer could not READ is `500`/`507`, not `404`.
     #[allow(clippy::result_large_err)]
-    fn load_binding(&self, binding_hash: &Hash) -> Result<BindingData, HandlerResult> {
-        let entity = self.content_store.get(binding_hash).ok_or_else(|| {
-            error(
-                STATUS_NOT_FOUND,
-                "not_found",
-                "no such binding in this registry",
-            )
-        })?;
-        if entity.entity_type != TYPE_REGISTRY_BINDING {
-            return Err(error(
-                STATUS_BAD_REQUEST,
-                "invalid_params",
-                "binding_hash addresses a non-binding entity",
-            ));
-        }
-        BindingData::from_entity(&entity).map_err(|e| {
-            error(
-                STATUS_BAD_REQUEST,
-                "invalid_params",
-                &format!("decode existing binding: {}", e),
-            )
-        })
+    async fn load_binding(&self, binding_hash: &Hash) -> Result<BindingData, HandlerResult> {
+        let entity = self
+            .content_store
+            .load(binding_hash)
+            .await
+            .map_err(|e| refused(&e, "binding", "the binding"))?
+            .ok_or_else(|| {
+                error(
+                    STATUS_NOT_FOUND,
+                    "not_found",
+                    "no such binding in this registry",
+                )
+            })?;
+        binding_from_entity(&entity)
     }
 
     /// `registry-issue-binding` (§6a.8): build the binding body, sign its hash
@@ -1399,6 +1454,31 @@ impl RegisterRequestHandler {
 /// key_type)`. An identity-form peer_id embeds its key, so the floor identity
 /// derives from it; a SHA-256-form one does not, and its identity is the
 /// carried `system/peer` that derives it.
+/// A binding body decoded, or `load_binding`'s refusal for one that is not a
+/// binding.
+#[allow(clippy::result_large_err)]
+fn binding_from_entity(entity: &entity_entity::Entity) -> Result<BindingData, HandlerResult> {
+    if entity.entity_type != TYPE_REGISTRY_BINDING {
+        return Err(error(
+            STATUS_BAD_REQUEST,
+            "invalid_params",
+            "binding_hash addresses a non-binding entity",
+        ));
+    }
+    BindingData::from_entity(entity).map_err(|e| {
+        error(
+            STATUS_BAD_REQUEST,
+            "invalid_params",
+            &format!("decode existing binding: {}", e),
+        )
+    })
+}
+
+/// A failed read's refusal (`500 storage_error` / `507`), naming the op.
+fn refused(e: &StoreError, op: &str, what: &str) -> HandlerResult {
+    entity_handler::store_refusal_result(e, &format!("registry/peer-issued:{op}: {what}"))
+}
+
 fn target_identity(
     target_peer_id: &str,
     included: &HashMap<Hash, entity_entity::Entity>,

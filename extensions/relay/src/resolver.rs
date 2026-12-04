@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use entity_crypto::{KeyType, PeerId};
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::{ContentStore, LocationIndex, StoreError};
 
 use crate::data::InboxRelayData;
 use crate::inbox_relay_path;
@@ -28,9 +28,13 @@ use crate::inbox_relay_path;
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 pub trait InboxRelayResolver: Send + Sync {
-    /// Return `destination`'s verified inbox-relay declaration, or `None` if it
-    /// declared none (or could not be resolved/verified).
-    async fn resolve(&self, destination: &str) -> Option<InboxRelayData>;
+    /// Return `destination`'s verified inbox-relay declaration, `Ok(None)` if
+    /// it declared none or the declaration does not verify (fail-closed), and
+    /// ⛔ **`Err` when this peer could not READ it** — which the caller answers
+    /// `500 storage_error`, never by falling back to the default convention:
+    /// a fallback on a failed read is mail placed where the destination did
+    /// not say (PLAN-2026-11-17-c stage 1).
+    async fn resolve(&self, destination: &str) -> Result<Option<InboxRelayData>, StoreError>;
 }
 
 /// Default resolver: resolves nothing. With it, the handler relies on the
@@ -41,8 +45,8 @@ pub struct NopInboxRelayResolver;
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 impl InboxRelayResolver for NopInboxRelayResolver {
-    async fn resolve(&self, _destination: &str) -> Option<InboxRelayData> {
-        None
+    async fn resolve(&self, _destination: &str) -> Result<Option<InboxRelayData>, StoreError> {
+        Ok(None)
     }
 }
 
@@ -85,26 +89,38 @@ impl TreeInboxRelayResolver {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 impl InboxRelayResolver for TreeInboxRelayResolver {
-    async fn resolve(&self, destination: &str) -> Option<InboxRelayData> {
+    async fn resolve(&self, destination: &str) -> Result<Option<InboxRelayData>, StoreError> {
         if destination.is_empty() {
-            return None;
+            return Ok(None);
         }
 
         // 1) Resolve the declaration at the peer-local form
         //    /{local_peer_id}/system/peer/inbox-relay/{destination}.
         let decl_path = format!("/{}/{}", self.local_peer_id, inbox_relay_path(destination));
-        let decl_hash = self.location_index.get(&decl_path)?;
-        let decl_entity = self.content_store.get(&decl_hash)?;
+        // A failed read is `Err`; an unbound path or a body not held is none.
+        let Some(decl_hash) = self.location_index.lookup(&decl_path).await? else {
+            return Ok(None);
+        };
+        let Some(decl_entity) = self.content_store.load(&decl_hash).await? else {
+            return Ok(None);
+        };
 
         // 2) Decode + type-check (from_entity enforces TYPE_PEER_INBOX_RELAY).
-        let decl = InboxRelayData::from_entity(&decl_entity).ok()?;
+        let Ok(decl) = InboxRelayData::from_entity(&decl_entity) else {
+            return Ok(None);
+        };
 
         // 3) The destination's (public_key, key_type), from its peer-id
         //    (v7.64 identity-multihash form is self-describing). SHA-256-form
         //    peer-ids carry no embedded key → fall closed (the common cohort
         //    case is identity-form).
-        let (public_key, key_type_byte) = PeerId::from(destination).derive_public_key()?;
-        let key_type = KeyType::from_byte(key_type_byte).ok()?;
+        let Some((public_key, key_type_byte)) = PeerId::from(destination).derive_public_key()
+        else {
+            return Ok(None);
+        };
+        let Ok(key_type) = KeyType::from_byte(key_type_byte) else {
+            return Ok(None);
+        };
         let signer = entity_types::PeerData {
             public_key,
             key_type: key_type.label().to_string(),
@@ -119,16 +135,20 @@ impl InboxRelayResolver for TreeInboxRelayResolver {
         //    entity is compared, and the bytes verify over the declaration's
         //    hash under the destination's key, or the declaration is unsigned
         //    here.
-        let sig_entity = entity_handler::entity_at_pointer(
+        let Some(sig_entity) = entity_handler::load_at_pointer(
             self.location_index.as_ref(),
             self.content_store.as_ref(),
             destination,
             &decl_hash,
-        )?;
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
         if !entity_handler::pointer_signature_verifies(&sig_entity, &decl_hash, &signer) {
-            return None;
+            return Ok(None);
         }
 
-        Some(decl)
+        Ok(Some(decl))
     }
 }

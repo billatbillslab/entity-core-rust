@@ -920,6 +920,8 @@ pub(crate) fn replay_locations<S: JournalSource + ?Sized>(
 
 #[cfg(test)]
 mod tests {
+    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    #![allow(clippy::disallowed_methods)]
     use super::*;
 
     fn entity(label: &str) -> Entity {

@@ -27,7 +27,7 @@ use entity_handler::{
     STATUS_NOT_FOUND, STATUS_NOT_SUPPORTED,
 };
 use entity_hash::Hash;
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::{ContentStore, LocationIndex, StoreError};
 
 use crate::data::{
     decode_map, get_field, BindingData, ResolutionResult, ResolverConfigData, RevocationData,
@@ -127,7 +127,12 @@ impl RegistryHandler {
         let Some(name) = get_field(&map, "name").and_then(|v| v.as_text()) else {
             return;
         };
-        for entry in self.load_config().resolver_chain.iter() {
+        // A config that does not read warms nothing: the resolve that follows
+        // reads it again and answers its own failure (`500`).
+        let Ok(config) = self.load_config().await else {
+            return;
+        };
+        for entry in config.resolver_chain.iter() {
             if entry.backend_kind != BACKEND_KIND_PEER_ISSUED {
                 continue;
             }
@@ -162,22 +167,28 @@ impl RegistryHandler {
     /// not rewrite the entity (§4.1 `[MUST, v1.17]` — reading is not writing,
     /// at any configuration surface; a rewrite moves the content hash and
     /// republishes the operator's intent as the peer's).
-    fn load_config(&self) -> ResolverConfigData {
+    ///
+    /// ⛔ **`Err` when the stored config could not be READ** — never the
+    /// default: the default drops the operator's pins and dispatch filter, so
+    /// a name would be sent to a backend the config keeps it from.
+    async fn load_config(&self) -> Result<ResolverConfigData, StoreError> {
         let Some(hash) = self
             .location_index
-            .get(&resolver_config_path(&self.peer_id))
+            .lookup(&resolver_config_path(&self.peer_id))
+            .await?
         else {
-            return self.default_local_name_only();
+            return Ok(self.default_local_name_only());
         };
         let Some(config) = self
             .content_store
-            .get(&hash)
+            .load(&hash)
+            .await?
             .and_then(|e| ResolverConfigData::from_entity(&e).ok())
         else {
-            return self.default_local_name_only();
+            return Ok(self.default_local_name_only());
         };
         self.surface_config_disclosure(hash, &config);
-        config
+        Ok(config)
     }
 
     /// Emit the §4.3 load-side diagnostic, once per distinct config hash.
@@ -235,10 +246,18 @@ impl RegistryHandler {
     }
 
     /// §4.1 meta_resolve.
-    fn meta_resolve(&self, name: &str, config: &ResolverConfigData) -> ResolutionResult {
+    ///
+    /// ⛔ **`Err` when a backend or the revocation check could not READ** —
+    /// never a skipped entry: skipping one advances the chain, so a different
+    /// backend answers for the name, or a revoked binding resolves.
+    async fn meta_resolve(
+        &self,
+        name: &str,
+        config: &ResolverConfigData,
+    ) -> Result<ResolutionResult, StoreError> {
         // Step 1: pinned bindings override everything.
         if let Some(pin) = config.pinned_bindings.iter().find(|p| p.name == name) {
-            return self.synthesize_pin(pin);
+            return Ok(self.synthesize_pin(pin));
         }
 
         // Step 2: name_format_dispatch filter (the primary privacy mechanism).
@@ -314,7 +333,8 @@ impl RegistryHandler {
                         &self.content_store,
                         &self.location_index,
                         &self.peer_id,
-                    );
+                    )
+                    .await?;
                     resolve_one(
                         &self.content_store,
                         &self.location_index,
@@ -322,13 +342,17 @@ impl RegistryHandler {
                         &pcfg,
                         name,
                     )
+                    .await?
                 }
-                BACKEND_KIND_PEER_ISSUED => crate::peer_issued::resolve_one(
-                    &self.content_store,
-                    &self.location_index,
-                    entry,
-                    name,
-                ),
+                BACKEND_KIND_PEER_ISSUED => {
+                    crate::peer_issued::resolve_one(
+                        &self.content_store,
+                        &self.location_index,
+                        entry,
+                        name,
+                    )
+                    .await?
+                }
                 other => {
                     // Unknown / unsupported backend kind in v1 — skip-with-warning
                     // (§4.2 forward-compat). Backends ship in their own proposals.
@@ -356,13 +380,13 @@ impl RegistryHandler {
             }
             // Revocation honor (§3.1 / §6.6): exclude + advance if revoked.
             if let Some(binding_hash) = result.binding {
-                if self.is_revoked(binding_hash) {
+                if self.is_revoked(binding_hash).await? {
                     continue;
                 }
             }
-            return apply_resolver_ceiling(result, entry);
+            return Ok(apply_resolver_ceiling(result, entry));
         }
-        ResolutionResult::chain_exhausted()
+        Ok(ResolutionResult::chain_exhausted())
     }
 
     /// §4.1.2 — deterministic synthesized result for a pinned binding. The
@@ -453,17 +477,27 @@ impl RegistryHandler {
     /// index KEY is host-served and proves nothing, so the signed body's
     /// `revokes` is re-checked. A scan cannot be misfiled: it matches on
     /// `revokes` by construction.
-    fn is_revoked(&self, binding_hash: Hash) -> bool {
-        self.location_index
-            .list(&crate::revocation_prefix(&self.peer_id))
-            .into_iter()
-            .any(|entry| {
-                self.content_store
-                    .get(&entry.hash)
-                    .and_then(|e| RevocationData::from_entity(&e).ok())
-                    .map(|rev| rev.revokes == binding_hash)
-                    .unwrap_or(false)
-            })
+    ///
+    /// ⛔ **`Err` when a revocation could not be READ, never *not revoked*** —
+    /// skipping it let the binding it revokes resolve.
+    async fn is_revoked(&self, binding_hash: Hash) -> Result<bool, StoreError> {
+        let listed = entity_store::scan_all(
+            self.location_index.as_ref(),
+            &crate::revocation_prefix(&self.peer_id),
+        )
+        .await?;
+        for entry in listed {
+            let revokes = self
+                .content_store
+                .load(&entry.hash)
+                .await?
+                .and_then(|e| RevocationData::from_entity(&e).ok())
+                .is_some_and(|rev| rev.revokes == binding_hash);
+            if revokes {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -474,18 +508,18 @@ impl Handler for RegistryHandler {
         match ctx.operation.as_str() {
             "resolve" => {
                 // The live remote-read seam runs HERE, not inside the backend:
-                // `meta_resolve` and every backend under it are sync, and the
-                // fetch is not. Warming the store first lets the whole resolve
+                // `meta_resolve` and every backend under it read only the local
+                // store, and the fetch is remote. Warming the store first lets the whole resolve
                 // algorithm stay unchanged and transport-blind — which is the
                 // architecture `peer_issued`'s module doc has described since
                 // v1 ("a core/peer/SDK concern that POPULATES this store").
                 // No reader configured ⇒ the precede/offline path, unchanged.
                 self.warm_peer_issued(ctx).await;
-                Ok(self.handle_resolve(ctx))
+                Ok(self.handle_resolve(ctx).await)
             }
             "invalidate-cache" => Ok(self.handle_invalidate_cache(ctx)),
-            "set-resolver-config" => Ok(self.handle_set_resolver_config(ctx)),
-            "get-resolver-config" => Ok(self.handle_get_resolver_config()),
+            "set-resolver-config" => Ok(self.handle_set_resolver_config(ctx).await),
+            "get-resolver-config" => Ok(self.handle_get_resolver_config().await),
             other => Ok(error(
                 STATUS_NOT_SUPPORTED,
                 "unsupported_operation",
@@ -513,7 +547,7 @@ impl Handler for RegistryHandler {
 }
 
 impl RegistryHandler {
-    fn handle_resolve(&self, ctx: &HandlerContext) -> HandlerResult {
+    async fn handle_resolve(&self, ctx: &HandlerContext) -> HandlerResult {
         let map = match decode_map(&ctx.params.data) {
             Ok(m) => m,
             Err(e) => return error(STATUS_BAD_REQUEST, "invalid_params", &e.to_string()),
@@ -529,8 +563,14 @@ impl RegistryHandler {
             })
             .unwrap_or(false);
 
-        let config = self.load_config();
-        let result = self.meta_resolve(&name, &config);
+        let config = match self.load_config().await {
+            Ok(c) => c,
+            Err(e) => return refused(&e, "resolve", "the resolver-config"),
+        };
+        let result = match self.meta_resolve(&name, &config).await {
+            Ok(r) => r,
+            Err(e) => return refused(&e, "resolve", "a backend's binding or a revocation"),
+        };
 
         // §11.2: one log entry per top-level meta_resolve; transport-fallback
         // re-resolves are NOT written (avoid hot-path write amplification).
@@ -587,7 +627,7 @@ impl RegistryHandler {
     ///   the same fields and a different identity — the fields we do not model
     ///   (a forward-compat key, `hints` we do not read) would silently vanish
     ///   with it.
-    fn handle_set_resolver_config(&self, ctx: &HandlerContext) -> HandlerResult {
+    async fn handle_set_resolver_config(&self, ctx: &HandlerContext) -> HandlerResult {
         if ctx.params.entity_type != entity_types::TYPE_REGISTRY_SET_RESOLVER_CONFIG_REQUEST {
             return error(
                 STATUS_BAD_REQUEST,
@@ -694,7 +734,13 @@ impl RegistryHandler {
         // that re-classification found: this one, `extensions/content`'s
         // `ingest` namespace gate, and `core/peer/src/http_live/scope.rs`.
         if let Some(cap) = &ctx.caller_capability {
-            let stored = self.stored_config_entity();
+            // ⛔ A stored config this peer could not READ is not an absent one:
+            // absent reads as *no pins*, so dropping every pin would pass as no
+            // change under a configure-only grant.
+            let stored = match self.stored_config_entity().await {
+                Ok(s) => s,
+                Err(e) => return refused(&e, "set-resolver-config", "the stored resolver-config"),
+            };
             if pinned_bindings_differ(stored.as_ref(), &config_entity) {
                 let path = resolver_config_path(&self.peer_id);
                 let authorized = entity_capability::check_permission(
@@ -769,10 +815,11 @@ impl RegistryHandler {
     /// *wrote*, and returning it here would report a configuration that does
     /// not exist — the same reason `get-issuer-policy` refuses to synthesize
     /// an `open` mode (§6a.9.2: unset is not a mode).
-    fn handle_get_resolver_config(&self) -> HandlerResult {
-        match self.stored_config_entity() {
-            Some(e) => entity_result(e),
-            None => error(
+    async fn handle_get_resolver_config(&self) -> HandlerResult {
+        match self.stored_config_entity().await {
+            Err(e) => refused(&e, "get-resolver-config", "the stored resolver-config"),
+            Ok(Some(e)) => entity_result(e),
+            Ok(None) => error(
                 STATUS_NOT_FOUND,
                 "not_found",
                 "no resolver-config is stored (§4.3) — the meta-resolver runs its \
@@ -784,11 +831,22 @@ impl RegistryHandler {
     /// The stored `system/registry/resolver-config` entity as written, or
     /// `None` when unset. The *entity*, not the decoded data: both readers of
     /// this — `get-resolver-config` and the pin-delta — are byte-level.
-    fn stored_config_entity(&self) -> Option<Entity> {
-        self.location_index
-            .get(&resolver_config_path(&self.peer_id))
-            .and_then(|h| self.content_store.get(&h))
+    /// `Err` when it could not be read.
+    async fn stored_config_entity(&self) -> Result<Option<Entity>, StoreError> {
+        match self
+            .location_index
+            .lookup(&resolver_config_path(&self.peer_id))
+            .await?
+        {
+            Some(h) => self.content_store.load(&h).await,
+            None => Ok(None),
+        }
     }
+}
+
+/// A failed read's refusal (`500 storage_error` / `507`), naming the op.
+fn refused(e: &StoreError, op: &str, what: &str) -> HandlerResult {
+    entity_handler::store_refusal_result(e, &format!("registry:{op}: {what}"))
 }
 
 // ---------------------------------------------------------------------------

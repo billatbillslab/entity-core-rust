@@ -1397,3 +1397,74 @@ fn x10_the_min_depth_diamond_is_accepted() {
     // Control: the bound still binds — the short arm needs four.
     assert!(walk(3).is_none());
 }
+
+/// ⛔ **An attesting identity that is held and cannot be read is not an absent
+/// one** (PLAN-2026-11-18-a step 3). `attestation:create` carrying the
+/// attester's signature, the attester's identity not carried and unreadable
+/// in the store: read with `get`, the identity was `None`, the signature was
+/// silently not kept and the create answered `200`. Now `(500,
+/// storage_error)`, and the attestation is not bound.
+#[tokio::test]
+async fn an_unreadable_attesting_identity_is_a_storage_error_not_a_create_without_its_signature() {
+    use entity_handler::Handler;
+    let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    let mut h = Harness {
+        content_store: cold.clone(),
+        ..Harness::new()
+    };
+    let (alice, bob) = (h.add_peer("alice"), h.add_peer("bob"));
+    cold.make_unreadable(alice);
+    let local = Keypair::from_seed([0x61; 32]).peer_id().to_string();
+    let handler = crate::AttestationHandler::new(
+        h.content_store.clone(),
+        h.location_index.clone(),
+        h.index.clone(),
+        local.clone(),
+    );
+    let a = att(alice, bob, "app-x", None);
+    let a_hash = a.to_entity().unwrap().content_hash;
+    let params = Entity::new(
+        "system/attestation/create-request",
+        entity_ecf::to_ecf(&ciborium::Value::Map(vec![
+            (text("attested"), ciborium::Value::Bytes(bob.to_bytes())),
+            (text("attesting"), ciborium::Value::Bytes(alice.to_bytes())),
+            (
+                text("properties"),
+                ciborium::Value::Map(a.properties.clone()),
+            ),
+        ])),
+    )
+    .unwrap();
+    let execute = Entity::new(
+        "system/protocol/execute",
+        entity_ecf::to_ecf(&ciborium::Value::Map(vec![(
+            text("operation"),
+            text("create"),
+        )])),
+    )
+    .unwrap();
+    let attester_sig = h.signature_by("alice", a_hash);
+    let included = HashMap::from([(attester_sig.content_hash, attester_sig.clone())]);
+    let resource = format!("/{local}/app/attestations/one");
+    let ctx = entity_handler::HandlerContext::builder(execute, params)
+        .pattern("system/attestation")
+        .operation("create")
+        .resource_target(entity_capability::ResourceTarget {
+            targets: vec![resource.clone()],
+            exclude: vec![],
+        })
+        .included(included)
+        .build();
+    let r = handler.handle(&ctx).await.unwrap();
+    let code = entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c);
+    assert_eq!(
+        (r.status, code.as_deref()),
+        (500, Some("storage_error")),
+        "a failed read of the attesting identity was answered as no identity"
+    );
+    assert_eq!(
+        h.location_index.get(&resource),
+        None,
+        "nothing is bound on a failed read"
+    );
+}

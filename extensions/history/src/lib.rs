@@ -51,8 +51,8 @@ impl HistoryHandler {
 impl Handler for HistoryHandler {
     async fn handle(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         match ctx.operation.as_str() {
-            "query" => self.handle_query(ctx),
-            "rollback" => self.handle_rollback(ctx),
+            "query" => self.handle_query(ctx).await,
+            "rollback" => self.handle_rollback(ctx).await,
             other => Ok(HandlerResult::error(
                 STATUS_NOT_SUPPORTED,
                 error_entity(
@@ -126,7 +126,7 @@ impl HistoryHandler {
         }
     }
 
-    fn handle_query(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_query(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         let params = decode_params(ctx)?;
 
         let raw_path = params.path;
@@ -164,15 +164,22 @@ impl HistoryHandler {
         }
 
         let head_pointer_path = format!("/{}/system/history/head{}", self.local_peer_id, path);
-        let head_hash = self.location_index.get(&head_pointer_path);
+        let head_hash = match self.location_index.lookup(&head_pointer_path).await {
+            Ok(h) => h,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "system/history:query: the history head",
+                ))
+            }
+        };
 
-        if head_hash.is_none() {
+        let Some(head_hash) = head_hash else {
             // No history for this path
             let result = build_query_result(&path, None, vec![], false);
             let envelope = build_envelope_result(result, HashMap::new());
             return Ok(HandlerResult::ok(envelope));
-        }
-        let head_hash = head_hash.unwrap();
+        };
 
         let limit = params.limit.unwrap_or(50) as usize;
         let mut transitions = Vec::new();
@@ -180,9 +187,18 @@ impl HistoryHandler {
         let mut has_more = false;
 
         while let Some(hash) = current_hash {
-            let entity = match self.content_store.get(&hash) {
-                Some(e) => e,
-                None => break,
+            // ⛔ A transition this peer holds and cannot READ is `500`, never
+            // the end of the chain: ending there answered a shorter history
+            // than the one held (K-41).
+            let entity = match self.content_store.load(&hash).await {
+                Ok(Some(e)) => e,
+                Ok(None) => break,
+                Err(e) => {
+                    return Ok(entity_handler::store_refusal_result(
+                        &e,
+                        "system/history:query: a transition",
+                    ))
+                }
             };
 
             let transition_data = match decode_transition(&entity) {
@@ -242,7 +258,7 @@ impl HistoryHandler {
         Ok(HandlerResult::ok(envelope))
     }
 
-    fn handle_rollback(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_rollback(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         let params = decode_rollback_params(ctx)?;
 
         let raw_path = params.path;
@@ -261,7 +277,16 @@ impl HistoryHandler {
         }
 
         // Validate target_hash is in the path's history
-        if !self.is_in_history(&path, &target_hash) {
+        let in_history = match self.is_in_history(&path, &target_hash).await {
+            Ok(found) => found,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "system/history:rollback: the history chain",
+                ))
+            }
+        };
+        if !in_history {
             return Ok(HandlerResult::error(
                 STATUS_NOT_FOUND,
                 error_entity(
@@ -300,14 +325,20 @@ impl HistoryHandler {
     }
 
     /// Check if a target_hash appears in the history chain for a path.
-    fn is_in_history(&self, path: &str, target_hash: &Hash) -> bool {
+    ///
+    /// ⛔ **`Err` when a link cannot be READ**: stopping there answered
+    /// `not_in_history` for a target further down a chain this peer holds.
+    async fn is_in_history(
+        &self,
+        path: &str,
+        target_hash: &Hash,
+    ) -> Result<bool, entity_store::StoreError> {
         let head_pointer_path = format!("/{}/system/history/head{}", self.local_peer_id, path);
-        let mut current = self.location_index.get(&head_pointer_path);
+        let mut current = self.location_index.lookup(&head_pointer_path).await?;
 
         while let Some(hash) = current {
-            let entity = match self.content_store.get(&hash) {
-                Some(e) => e,
-                None => break,
+            let Some(entity) = self.content_store.load(&hash).await? else {
+                break;
             };
             let transition = match decode_transition(&entity) {
                 Some(t) => t,
@@ -317,12 +348,12 @@ impl HistoryHandler {
             if transition.hash.as_ref() == Some(target_hash)
                 || transition.previous_hash.as_ref() == Some(target_hash)
             {
-                return true;
+                return Ok(true);
             }
 
             current = transition.previous;
         }
-        false
+        Ok(false)
     }
 }
 
@@ -559,6 +590,8 @@ fn error_entity(code: &str, message: &str) -> Entity {
 
 #[cfg(test)]
 mod tests {
+    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_store::{MemoryContentStore, MemoryLocationIndex};
 
@@ -1033,5 +1066,71 @@ mod tests {
         let ctx = make_ctx(&handler, "rollback", params);
         let result = handler.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_NOT_FOUND);
+    }
+
+    /// ⛔ **A transition this peer holds and cannot read is not the end of the
+    /// chain** (PLAN-2026-11-18-a step 3, K-41). Read with `get`, the walk
+    /// stopped at it: `rollback` to a target below it answered `404
+    /// not_in_history`, and `query` answered a shorter history as `200`. Now
+    /// both are `(500, storage_error)`, and the rollback rebinds nothing.
+    #[tokio::test]
+    async fn an_unreadable_transition_is_a_storage_error_not_the_end_of_history() {
+        let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let li = Arc::new(MemoryLocationIndex::new());
+        let handler = HistoryHandler::new(store.clone(), li, test_peer_id());
+        let pid = test_peer_id();
+        let path = format!("/{}/docs/readme", pid);
+        let original = Entity::new("test/doc", entity_ecf::to_ecf(&entity_ecf::text("a"))).unwrap();
+        let original_hash = handler.content_store.put(original).unwrap();
+        let newer = Entity::new("test/doc", entity_ecf::to_ecf(&entity_ecf::text("b"))).unwrap();
+        let new_hash = handler.content_store.put(newer).unwrap();
+        handler.location_index.set(&path, new_hash);
+        let t1 = store_transition(&handler, &path, "created", Some(original_hash), None);
+        let t2 = store_transition(&handler, &path, "updated", Some(new_hash), Some(t1));
+        let t3 = store_transition(&handler, &path, "updated", Some(new_hash), Some(t2));
+        handler
+            .location_index
+            .set(&format!("/{}/system/history/head{}", pid, path), t3);
+        store.make_unreadable(t2);
+
+        let params_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+            (entity_ecf::text("path"), entity_ecf::text(&path)),
+            (
+                entity_ecf::text("target_hash"),
+                entity_ecf::Value::Bytes(original_hash.to_bytes().to_vec()),
+            ),
+        ]));
+        let params = Entity::new(entity_types::TYPE_HISTORY_ROLLBACK_PARAMS, params_data).unwrap();
+        let res = handler
+            .handle(&make_ctx(&handler, "rollback", params))
+            .await
+            .unwrap();
+        let code = entity_handler::decode_error_entity(&res.result).and_then(|(c, _)| c);
+        assert_eq!(
+            (res.status, code.as_deref()),
+            (500, Some("storage_error")),
+            "an unreadable transition ended the walk: the target read as not in history"
+        );
+        assert_eq!(
+            handler.location_index.get(&path),
+            Some(new_hash),
+            "nothing is rebound on a failed read"
+        );
+
+        let query_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
+            entity_ecf::text("path"),
+            entity_ecf::text(&path),
+        )]));
+        let query = Entity::new(entity_types::TYPE_HISTORY_QUERY_PARAMS, query_data).unwrap();
+        let res = handler
+            .handle(&make_ctx(&handler, "query", query))
+            .await
+            .unwrap();
+        let code = entity_handler::decode_error_entity(&res.result).and_then(|(c, _)| c);
+        assert_eq!(
+            (res.status, code.as_deref()),
+            (500, Some("storage_error")),
+            "an unreadable transition ended the walk: a shorter history was served"
+        );
     }
 }

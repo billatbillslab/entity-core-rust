@@ -130,6 +130,11 @@ pub fn signature_by_signer_found(target: &Hash, signer: &Hash, ctx: &Attestation
 /// peer_entity`. Store first, then `included` — an inbound EXECUTE's
 /// `included` is request-scoped, so a signer's identity routinely exists only
 /// there, and a store-only read fails closed as *"does not verify"*.
+// step 4: under the synchronous verification stack
+// (`verify_attestation_signature*`), which the sync hooks and the connect
+// grant resolver reach. A failed read falls to `included`, then to *does not
+// verify*: fail closed.
+#[allow(clippy::disallowed_methods)]
 fn resolve_identity(
     peer_hash: &Hash,
     included: &HashMap<Hash, Entity>,

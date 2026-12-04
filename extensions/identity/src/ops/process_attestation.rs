@@ -41,20 +41,41 @@ impl IdentityHandler {
                 Ok(p) => p,
                 Err(e) => return Ok(e),
             };
-        let Some(attestation_hash) = self.location_index.get(&path) else {
-            return Ok(error(
-                STATUS_NOT_FOUND,
-                CODE_ATTESTATION_NOT_FOUND,
-                "nothing is bound at the path",
-            ));
+        // ⛔ A binding or a body this peer could not READ is `500
+        // storage_error` / `507`, never *nothing bound* (`404`) or *not an
+        // attestation* (`400`).
+        let attestation_hash = match self.location_index.lookup(&path).await {
+            Ok(Some(h)) => h,
+            Ok(None) => {
+                return Ok(error(
+                    STATUS_NOT_FOUND,
+                    CODE_ATTESTATION_NOT_FOUND,
+                    "nothing is bound at the path",
+                ))
+            }
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "identity:process_attestation: the binding",
+                ))
+            }
         };
         let actx = self.ctx(&ctx.included);
-        let Some(att) = lifecycle::find_attestation(&attestation_hash, &actx) else {
-            return Ok(error(
-                STATUS_BAD_REQUEST,
-                CODE_INVALID_REQUEST,
-                "the entity bound at the path is not an attestation",
-            ));
+        let att = match lifecycle::load_attestation(&attestation_hash, &actx).await {
+            Ok(Some(att)) => att,
+            Ok(None) => {
+                return Ok(error(
+                    STATUS_BAD_REQUEST,
+                    CODE_INVALID_REQUEST,
+                    "the entity bound at the path is not an attestation",
+                ))
+            }
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "identity:process_attestation: the attestation",
+                ))
+            }
         };
         Ok(self.process_bound(&attestation_hash, &att, &actx, ctx.author))
     }
@@ -404,6 +425,9 @@ impl IdentityHandler {
         true
     }
 
+    // step 4: read by the §6.3 phase-2 cap effects, which the arrival pass (a
+    // `PostMergeHook`) runs synchronously. A failed read is no `peer-config`.
+    #[allow(clippy::disallowed_methods)]
     fn read_peer_config(&self) -> Option<PeerConfigData> {
         let path = self.qualify(PATH_PEER_CONFIG);
         let pc_hash = self.location_index.get(&path)?;

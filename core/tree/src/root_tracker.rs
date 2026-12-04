@@ -21,7 +21,7 @@ use std::sync::{Arc, RwLock};
 
 use entity_entity::Entity;
 use entity_hash::Hash;
-use entity_store::{ContentStore, ExecutionContext, LocationIndex, SyncTreeHook, TreeChangeEvent};
+use entity_store::{ContentStore, ExecutionContext, SyncTreeHook, TreeChangeEvent, WritePipeline};
 
 use crate::trie;
 
@@ -135,7 +135,7 @@ pub fn tracking_config_entity(prefix: &str, enabled: bool) -> Option<Entity> {
 
 pub struct RootTrackerEngine {
     content_store: Arc<dyn ContentStore>,
-    location_index: Arc<dyn LocationIndex>,
+    location_index: Arc<dyn WritePipeline>,
     local_peer_id: String,
     /// Pre-computed prefix `/{peer_id}/system/tree/root/` for the self-guard
     /// check and for writing root entries.
@@ -156,7 +156,7 @@ pub struct RootTrackerEngine {
 impl RootTrackerEngine {
     pub fn new(
         content_store: Arc<dyn ContentStore>,
-        location_index: Arc<dyn LocationIndex>,
+        location_index: Arc<dyn WritePipeline>,
         local_peer_id: String,
     ) -> Self {
         let root_path_exact = format!("/{}/system/tree/root", &local_peer_id);
@@ -190,6 +190,10 @@ impl RootTrackerEngine {
         *self.cached_configs.write().unwrap() = configs;
     }
 
+    // step 4: called from the synchronous `pub fn bootstrap` and from
+    // `refresh_cache` on the `SyncTreeHook` path; its reads wait when the
+    // write path can (PLAN-2026-11-18-a step 4).
+    #[allow(clippy::disallowed_methods)]
     fn load_all_configs(&self) -> Vec<TrackingConfig> {
         let entries = self.location_index.list(&self.config_path_prefix);
         entries
@@ -406,6 +410,9 @@ impl RootTrackerEngine {
         ))
     }
 
+    // step 4: runs inside `RootTrackerEngine`'s `SyncTreeHook`; its reads wait
+    // when the write path can (PLAN-2026-11-18-a step 4).
+    #[allow(clippy::disallowed_methods)]
     fn handle_config_change(&self, event: &TreeChangeEvent, ctx: Option<&ExecutionContext>) {
         // Decode the new config if present.
         let new_cfg = event
@@ -574,6 +581,7 @@ fn decode_tracking_config(entity: &Entity) -> Option<TrackingConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use entity_store::LocationIndex;
     use entity_store::{MemoryContentStore, MemoryLocationIndex};
     use std::collections::BTreeMap;
 
@@ -601,7 +609,11 @@ mod tests {
     ) {
         let cs: Arc<MemoryContentStore> = Arc::new(MemoryContentStore::new());
         let li: Arc<MemoryLocationIndex> = Arc::new(MemoryLocationIndex::new());
-        let engine = Arc::new(RootTrackerEngine::new(cs.clone(), li.clone(), peer_id()));
+        let engine = Arc::new(RootTrackerEngine::new(
+            cs.clone(),
+            Arc::new(entity_store::Unhooked::new(li.clone())),
+            peer_id(),
+        ));
         (cs, li, engine)
     }
 
@@ -1076,7 +1088,7 @@ mod tests {
         let li = InterleaveOnRead::new(raw.clone(), &root_path);
         let engine = Arc::new(RootTrackerEngine::new(
             cs.clone(),
-            li.clone() as Arc<dyn LocationIndex>,
+            Arc::new(entity_store::Unhooked::new(li.clone())),
             peer_id(),
         ));
 

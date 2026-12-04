@@ -7,6 +7,10 @@
 //! kind+function topology dispatch, chain walking, §9.4 fail-closed
 //! recovery validation, peer-config + cap issuance.
 
+// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+#![allow(clippy::disallowed_methods)]
+
+use entity_store::WritePipeline as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -7615,4 +7619,104 @@ fn r715_a_cert_verifies_whichever_road_is_tried_first() {
             "control: both roads revoked"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// PLAN-2026-11-18-a step 3: a read that fails is never answered as absent
+// ---------------------------------------------------------------------------
+
+/// A [`Harness`] over a store whose bodies a row can make unreadable.
+fn cold_harness() -> (Harness, Arc<entity_store::testing::ColdBodiesStore>) {
+    let mut h = Harness::new();
+    let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    cold.put(h.local_keypair.peer_entity().unwrap()).unwrap();
+    h.content_store = cold.clone();
+    (h, cold)
+}
+
+/// ⛔ **An attestation that is bound and cannot be read is `500`, not `400
+/// invalid_request`** ("the entity bound at the path is not an
+/// attestation"). The cert is bound and held but not in the in-memory index
+/// (a restart whose index rebuild could not read it), and unreadable.
+#[tokio::test]
+async fn process_attestation_over_an_unreadable_attestation_is_a_storage_error_not_invalid_request()
+{
+    let (mut h, cold) = cold_harness();
+    h.add_peer("k1", 10);
+    h.add_peer("k2", 11);
+    h.add_peer("ctrl", 20);
+    let q_hash = h.add_quorum(&["k1", "k2"], 2);
+    h.identity_hashes.insert("quorum".into(), q_hash);
+    h.keypairs
+        .insert("quorum".into(), Keypair::from_seed([99u8; 32]));
+    let cert_hash = h.add_identity_cert(
+        "quorum",
+        "ctrl",
+        "controller",
+        "public",
+        &["k1", "k2"],
+        None,
+    );
+    // Not indexed: only the store can answer, and it cannot.
+    h.attestation_index = Arc::new(AttestationIndex::new());
+    cold.make_unreadable(cert_hash);
+    let handler = h.handler();
+    let result = h
+        .process(&handler, &h.qualify(&path_public_cert(&cert_hash)))
+        .await;
+    assert_eq!(
+        status_code(&result),
+        (500, "storage_error".into()),
+        "an unreadable attestation was answered as not an attestation"
+    );
+}
+
+/// ⛔ **An entitled signer's identity that is held and cannot be read is not
+/// an absent one** on a local create (item 22's keep). An agent cert by
+/// `ctrl`, carrying `ctrl`'s signature, `ctrl`'s identity unreadable and not
+/// carried: read with `get`, the identity was `None`, the signature was not
+/// kept, and the create bound the cert and answered `400
+/// attestation_not_verified` — telling the caller its signature was missing.
+/// Now `(500, storage_error)`, and nothing is bound.
+#[tokio::test]
+async fn create_attestation_over_an_unreadable_signer_identity_is_a_storage_error_not_unverified() {
+    let (mut h, cold) = cold_harness();
+    let ctrl = h.add_peer("ctrl", 20);
+    let agent = h.add_peer("agent", 30);
+    cold.make_unreadable(ctrl);
+    let handler = h.handler();
+    let props = vec![
+        (text("function"), text("agent")),
+        (text("kind"), text(KIND_IDENTITY_CERT)),
+        (text("mode"), text("internal")),
+    ];
+    let hash = AttestationData {
+        attesting: ctrl,
+        attested: agent,
+        properties: props.clone(),
+        supersedes: None,
+        not_before: None,
+        expires_at: None,
+    }
+    .to_entity()
+    .unwrap()
+    .content_hash;
+    let params = to_ecf(&Value::Map(vec![
+        (text("attested"), Value::Bytes(agent.to_bytes().to_vec())),
+        (text("attesting"), Value::Bytes(ctrl.to_bytes().to_vec())),
+        (text("properties"), Value::Map(props)),
+    ]));
+    let mut ctx = build_ctx_as_caller(&h, &handler, "create_attestation", None, params);
+    ctx.included.extend(h.carried(&hash, &["ctrl"]));
+    let result = handler.handle(&ctx).await.expect("handle ok");
+    assert_eq!(
+        status_code(&result),
+        (500, "storage_error".into()),
+        "an unreadable signer identity was answered as no identity"
+    );
+    assert_eq!(
+        h.location_index.get(&h.qualify(&path_internal_cert(&hash))),
+        None,
+        "nothing is bound on a failed read"
+    );
 }

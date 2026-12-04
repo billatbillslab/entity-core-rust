@@ -209,7 +209,7 @@ fn next_chain_depth(parent_bounds: Option<&Bounds>) -> u64 {
 /// The continuation handler: system/continuation with advance, resume, abandon.
 pub struct ContinuationHandler {
     content_store: Arc<dyn ContentStore>,
-    location_index: Arc<dyn LocationIndex>,
+    location_index: Arc<dyn entity_store::WritePipeline>,
     /// Per-join-path mutex for serializing concurrent slot arrivals.
     join_locks: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     qualified_pattern: String,
@@ -372,10 +372,53 @@ fn capture_failure_timestamp_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Run a walk whose resolver is synchronous (`check_creator_authority`'s) over
+/// `included` and what the store holds, with the store read through `load`.
+///
+/// The walk is run, every hash it asked for and did not get is loaded, and it
+/// is run again until it asks for nothing new — the same entities it would
+/// have read with `get`, each read once. ⛔ **A read that fails is `Err`**,
+/// never a link the walk could not reach (K-41). Not held is `None`, as before.
+async fn load_for_sync_walk<R>(
+    store: &dyn ContentStore,
+    included: &HashMap<Hash, Entity>,
+    walk: impl Fn(&dyn Fn(&Hash) -> Option<Entity>) -> R,
+) -> Result<R, entity_store::StoreError> {
+    let mut loaded: HashMap<Hash, Entity> = HashMap::new();
+    let mut tried: HashSet<Hash> = HashSet::new();
+    loop {
+        let missed = std::sync::Mutex::new(Vec::<Hash>::new());
+        let result = {
+            let resolve = |h: &Hash| -> Option<Entity> {
+                if let Some(e) = included.get(h).or_else(|| loaded.get(h)) {
+                    return Some(e.clone());
+                }
+                if !tried.contains(h) {
+                    missed.lock().unwrap_or_else(|e| e.into_inner()).push(*h);
+                }
+                None
+            };
+            walk(&resolve)
+        };
+        let missed = missed.into_inner().unwrap_or_else(|e| e.into_inner());
+        if missed.is_empty() {
+            return Ok(result);
+        }
+        for h in missed {
+            if !tried.insert(h) {
+                continue;
+            }
+            if let Some(e) = store.load(&h).await? {
+                loaded.insert(h, e);
+            }
+        }
+    }
+}
+
 impl ContinuationHandler {
     pub fn new(
         content_store: Arc<dyn ContentStore>,
-        location_index: Arc<dyn LocationIndex>,
+        location_index: Arc<dyn entity_store::WritePipeline>,
         local_peer_id: String,
     ) -> Self {
         let qualified_pattern = format!("/{}/system/continuation", local_peer_id);
@@ -479,9 +522,11 @@ impl ContinuationHandler {
     /// resolved. Split from the throttle so a test can drive it at a fixed
     /// clock (mirrors Go's `maybeCollectMarkersAt`).
     fn collect_markers_at(&self, now_ms: u64) {
+        // The same index, read as one: the collector binds through the pipeline.
+        let location_index: Arc<dyn LocationIndex> = self.location_index.clone();
         let retention = marker_collect::retention_from_config(
             &self.content_store,
-            &self.location_index,
+            &location_index,
             &self.local_peer_id,
         )
         .unwrap_or(self.marker_retention_ms);
@@ -490,7 +535,7 @@ impl ContinuationHandler {
         }
         let collected = marker_collect::collect_expired_markers(
             &self.content_store,
-            &self.location_index,
+            &location_index,
             &self.local_peer_id,
             retention,
             now_ms,
@@ -543,17 +588,28 @@ impl ContinuationHandler {
         let lock = self.get_join_lock(path).await;
         let _guard = lock.lock().await;
 
-        let join_hash = match self.location_index.get(path) {
-            Some(h) => h,
-            None => {
+        // ⛔ A join this peer cannot READ is not a gone one: forgetting it
+        // stops its deadline being enforced. Keep it tracked, reap nothing on
+        // a guess, and try again on the next sweep (K-41).
+        let join_hash = match self.location_index.lookup(path).await {
+            Ok(Some(h)) => h,
+            Ok(None) => {
                 self.forget_join_path(path).await;
                 return;
             }
+            Err(e) => {
+                tracing::warn!(path = %path, error = %e, "STANDING-MODEL §4 O5: join unreadable, sweep skipped");
+                return;
+            }
         };
-        let join_entity = match self.content_store.get(&join_hash) {
-            Some(e) => e,
-            None => {
+        let join_entity = match self.content_store.load(&join_hash).await {
+            Ok(Some(e)) => e,
+            Ok(None) => {
                 self.forget_join_path(path).await;
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(path = %path, error = %e, "STANDING-MODEL §4 O5: join unreadable, sweep skipped");
                 return;
             }
         };
@@ -764,9 +820,30 @@ impl ContinuationHandler {
         included: &HashMap<Hash, Entity>,
         reactive_trigger: bool,
     ) -> Result<HandlerResult, HandlerError> {
-        // Read entity at path
-        if let Some(hash) = self.location_index.get(path) {
-            if let Some(entity) = self.content_store.get(&hash) {
+        // Read entity at path.
+        //
+        // ⛔ A continuation (or join) this peer cannot READ is `500`, never
+        // `advancement_not_found` or a different reading of the path (K-41).
+        let at_path = match self.location_index.lookup(path).await {
+            Ok(Some(hash)) => match self.content_store.load(&hash).await {
+                Ok(found) => found,
+                Err(e) => {
+                    return Ok(entity_handler::store_refusal_result(
+                        &e,
+                        "system/continuation:advance: the continuation",
+                    ))
+                }
+            },
+            Ok(None) => None,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "system/continuation:advance: the continuation",
+                ))
+            }
+        };
+        {
+            if let Some(entity) = at_path {
                 match entity.entity_type.as_str() {
                     "system/continuation" => {
                         return self
@@ -798,8 +875,26 @@ impl ContinuationHandler {
         if let Some(slash_idx) = path.rfind('/') {
             let parent = &path[..slash_idx];
             let slot = &path[slash_idx + 1..];
-            if let Some(parent_hash) = self.location_index.get(parent) {
-                if let Some(parent_entity) = self.content_store.get(&parent_hash) {
+            let parent_entity = match self.location_index.lookup(parent).await {
+                Ok(Some(parent_hash)) => match self.content_store.load(&parent_hash).await {
+                    Ok(found) => found,
+                    Err(e) => {
+                        return Ok(entity_handler::store_refusal_result(
+                            &e,
+                            "system/continuation:advance: the join",
+                        ))
+                    }
+                },
+                Ok(None) => None,
+                Err(e) => {
+                    return Ok(entity_handler::store_refusal_result(
+                        &e,
+                        "system/continuation:advance: the join",
+                    ))
+                }
+            };
+            {
+                if let Some(parent_entity) = parent_entity {
                     if parent_entity.entity_type == "system/continuation/join" {
                         return self
                             .advance_join_slot(
@@ -1185,7 +1280,18 @@ impl ContinuationHandler {
             if let Some(on_error) = &cont.on_error {
                 let params_entity = Entity::new("primitive/any", result_bytes.to_vec())
                     .map_err(|e| HandlerError::Internal(e.to_string()))?;
-                let dispatch_cap = self.resolve_dispatch_capability(&cont.dispatch_capability);
+                let dispatch_cap = match self
+                    .resolve_dispatch_capability(&cont.dispatch_capability)
+                    .await
+                {
+                    Ok(cap) => cap,
+                    Err(e) => {
+                        return Ok(entity_handler::store_refusal_result(
+                            &e,
+                            "system/continuation:advance: the dispatch capability",
+                        ))
+                    }
+                };
                 let sink_resource = entity_capability::ResourceTarget {
                     targets: vec![on_error.uri.clone()],
                     exclude: Vec::new(),
@@ -1223,7 +1329,9 @@ impl ContinuationHandler {
                         None,
                     );
                 }
-                self.handle_remaining_executions(path)?;
+                if let Some(refusal) = self.handle_remaining_executions(path).await? {
+                    return Ok(refusal);
+                }
                 return Ok(advancement_result(true));
             }
         }
@@ -1286,9 +1394,18 @@ impl ContinuationHandler {
         // W9: dispatch_capability is required for dispatching continuations.
         // The continuation handler's own grant is only for managing continuation
         // entities — it MUST NOT be used as fallback dispatch authority.
-        let dispatch_cap = match self.resolve_dispatch_capability(&cont.dispatch_capability) {
-            Some(cap) => Some(cap),
-            None => {
+        let dispatch_cap = match self
+            .resolve_dispatch_capability(&cont.dispatch_capability)
+            .await
+        {
+            Ok(Some(cap)) => Some(cap),
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "system/continuation:advance: the dispatch capability",
+                ))
+            }
+            Ok(None) => {
                 tracing::warn!(
                     path = %path,
                     target = %cont.target,
@@ -1415,7 +1532,9 @@ impl ContinuationHandler {
                         mirror,
                     );
                 }
-                self.handle_remaining_executions(path)?;
+                if let Some(refusal) = self.handle_remaining_executions(path).await? {
+                    return Ok(refusal);
+                }
                 Ok(advancement_result(true))
             }
             Err(e) => {
@@ -1473,7 +1592,9 @@ impl ContinuationHandler {
                         None,
                     );
                 }
-                self.handle_remaining_executions(path)?;
+                if let Some(refusal) = self.handle_remaining_executions(path).await? {
+                    return Ok(refusal);
+                }
                 Ok(advancement_result(true))
             }
         }
@@ -1495,15 +1616,25 @@ impl ContinuationHandler {
         let lock = self.get_join_lock(parent_path).await;
         let _guard = lock.lock().await;
 
-        // Re-read join entity under lock
-        let join_hash = self
-            .location_index
-            .get(parent_path)
-            .ok_or_else(|| HandlerError::Internal("join entity disappeared".into()))?;
-        let join_entity = self
-            .content_store
-            .get(&join_hash)
-            .ok_or_else(|| HandlerError::Internal("join entity not in store".into()))?;
+        // Re-read join entity under lock. A failed read is `500 storage_error`.
+        let join_hash = match self.location_index.lookup(parent_path).await {
+            Ok(h) => h.ok_or_else(|| HandlerError::Internal("join entity disappeared".into()))?,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "system/continuation:advance: the join",
+                ))
+            }
+        };
+        let join_entity = match self.content_store.load(&join_hash).await {
+            Ok(e) => e.ok_or_else(|| HandlerError::Internal("join entity not in store".into()))?,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "system/continuation:advance: the join",
+                ))
+            }
+        };
         let mut join = decode_join(&join_entity)?;
         self.note_join_path(parent_path, &join).await;
 
@@ -1532,14 +1663,27 @@ impl ContinuationHandler {
             self.reap_join_round(execute_fn, parent_path, join.clone(), chain_err, now_ms)
                 .await;
             // Re-read: the reap rebound (or deleted) the join.
-            let join_hash2 = match self.location_index.get(parent_path) {
-                Some(h) => h,
-                None => return Ok(advancement_not_found()),
+            let join_hash2 = match self.location_index.lookup(parent_path).await {
+                Ok(Some(h)) => h,
+                Ok(None) => return Ok(advancement_not_found()),
+                Err(e) => {
+                    return Ok(entity_handler::store_refusal_result(
+                        &e,
+                        "system/continuation:advance: the join",
+                    ))
+                }
             };
-            let join_entity2 = self
-                .content_store
-                .get(&join_hash2)
-                .ok_or_else(|| HandlerError::Internal("join entity not in store".into()))?;
+            let join_entity2 = match self.content_store.load(&join_hash2).await {
+                Ok(e) => {
+                    e.ok_or_else(|| HandlerError::Internal("join entity not in store".into()))?
+                }
+                Err(e) => {
+                    return Ok(entity_handler::store_refusal_result(
+                        &e,
+                        "system/continuation:advance: the join",
+                    ))
+                }
+            };
             join = decode_join(&join_entity2)?;
         }
 
@@ -1639,9 +1783,18 @@ impl ContinuationHandler {
                 .map_err(|e| HandlerError::Internal(e.to_string()))?;
 
             // W9: dispatch_capability required for join dispatch
-            let dispatch_cap = match self.resolve_dispatch_capability(&cont.dispatch_capability) {
-                Some(cap) => Some(cap),
-                None => {
+            let dispatch_cap = match self
+                .resolve_dispatch_capability(&cont.dispatch_capability)
+                .await
+            {
+                Ok(Some(cap)) => Some(cap),
+                Err(e) => {
+                    return Ok(entity_handler::store_refusal_result(
+                        &e,
+                        "system/continuation:advance: the dispatch capability",
+                    ))
+                }
+                Ok(None) => {
                     tracing::warn!(
                         parent_path = %parent_path,
                         target = %cont.target,
@@ -1696,8 +1849,18 @@ impl ContinuationHandler {
                     if let Some(on_error) = &cont.on_error {
                         let error_params = Entity::new("primitive/any", aggregated.clone())
                             .map_err(|e| HandlerError::Internal(e.to_string()))?;
-                        let dispatch_cap =
-                            self.resolve_dispatch_capability(&cont.dispatch_capability);
+                        let dispatch_cap = match self
+                            .resolve_dispatch_capability(&cont.dispatch_capability)
+                            .await
+                        {
+                            Ok(cap) => cap,
+                            Err(e) => {
+                                return Ok(entity_handler::store_refusal_result(
+                                    &e,
+                                    "system/continuation:advance: the dispatch capability",
+                                ))
+                            }
+                        };
                         let sink_resource = entity_capability::ResourceTarget {
                             targets: vec![on_error.uri.clone()],
                             exclude: Vec::new(),
@@ -1870,8 +2033,20 @@ impl ContinuationHandler {
         };
         match assemble_params(&cont.params, &cont.result_field, &aggregated) {
             Ok(params) => match Entity::new("primitive/any", params) {
-                Ok(params_entity) => {
-                    let dispatch_cap = self.resolve_dispatch_capability(&cont.dispatch_capability);
+                Ok(params_entity) => 'fire: {
+                    // Best-effort, as every failure here is: a capability that
+                    // cannot be READ is logged and nothing is dispatched
+                    // without it; the join still ages (K-41).
+                    let dispatch_cap = match self
+                        .resolve_dispatch_capability(&cont.dispatch_capability)
+                        .await
+                    {
+                        Ok(cap) => cap,
+                        Err(e) => {
+                            tracing::warn!(parent_path = %parent_path, error = %e, "STANDING-MODEL §4: fire-partial dispatch capability unreadable, not dispatched");
+                            break 'fire;
+                        }
+                    };
                     let opts = ExecuteOptions {
                         resource: cont.resource.clone(),
                         capability: dispatch_cap,
@@ -1911,15 +2086,35 @@ impl ContinuationHandler {
     /// Decrement `remaining_executions` (or delete if last) via a CAS retry
     /// loop. EXTENSION-CONTINUATION §3.3 requires CAS on this decrement so
     /// concurrent advancers cannot double-decrement or double-delete.
-    fn handle_remaining_executions(&self, path: &str) -> Result<(), HandlerError> {
+    ///
+    /// ⛔ **`Ok(Some(refusal))` when the continuation cannot be READ**: the
+    /// decrement did not happen, and answering the advance as done let a
+    /// continuation fire past its `remaining_executions` (K-41). The caller
+    /// returns the refusal (`500 storage_error`).
+    async fn handle_remaining_executions(
+        &self,
+        path: &str,
+    ) -> Result<Option<HandlerResult>, HandlerError> {
         loop {
-            let current_hash = match self.location_index.get(path) {
-                Some(h) => h,
-                None => return Ok(()), // Already deleted concurrently.
+            let current_hash = match self.location_index.lookup(path).await {
+                Ok(Some(h)) => h,
+                Ok(None) => return Ok(None), // Already deleted concurrently.
+                Err(e) => {
+                    return Ok(Some(entity_handler::store_refusal_result(
+                        &e,
+                        "system/continuation:advance: remaining_executions",
+                    )))
+                }
             };
-            let entity = match self.content_store.get(&current_hash) {
-                Some(e) => e,
-                None => return Ok(()), // Stale pointer; nothing to update.
+            let entity = match self.content_store.load(&current_hash).await {
+                Ok(Some(e)) => e,
+                Ok(None) => return Ok(None), // Stale pointer; nothing to update.
+                Err(e) => {
+                    return Ok(Some(entity_handler::store_refusal_result(
+                        &e,
+                        "system/continuation:advance: remaining_executions",
+                    )))
+                }
             };
             let cont = decode_continuation(&entity)?;
 
@@ -1930,9 +2125,9 @@ impl ContinuationHandler {
                             self.content_store.remove(&current_hash);
                             // The authority ends here: release its retention (companion item 20).
                             self.retentions.release_bound_at(path);
-                            return Ok(());
+                            return Ok(None);
                         }
-                        Err(CasError::NotFound) => return Ok(()),
+                        Err(CasError::NotFound) => return Ok(None),
                         Err(CasError::Mismatch(_)) => continue,
                     }
                 }
@@ -1952,12 +2147,12 @@ impl ContinuationHandler {
                         .location_index
                         .compare_and_swap(path, current_hash, new_hash)
                     {
-                        Ok(()) => return Ok(()),
-                        Err(CasError::NotFound) => return Ok(()),
+                        Ok(()) => return Ok(None),
+                        Err(CasError::NotFound) => return Ok(None),
                         Err(CasError::Mismatch(_)) => continue,
                     }
                 }
-                None => return Ok(()),
+                None => return Ok(None),
             }
         }
     }
@@ -1974,9 +2169,17 @@ impl ContinuationHandler {
         Ok(())
     }
 
-    fn resolve_dispatch_capability(&self, cap_hash: &Option<Hash>) -> Option<Entity> {
-        let hash = (*cap_hash)?;
-        self.content_store.get(&hash)
+    /// The continuation's `dispatch_capability`: `Ok(None)` when it names none
+    /// or is not held, ⛔ `Err` when it is held and cannot be READ — never a
+    /// dispatch without it (K-41).
+    async fn resolve_dispatch_capability(
+        &self,
+        cap_hash: &Option<Hash>,
+    ) -> Result<Option<Entity>, entity_store::StoreError> {
+        let Some(hash) = *cap_hash else {
+            return Ok(None);
+        };
+        self.content_store.load(&hash).await
     }
 }
 
@@ -2171,18 +2374,23 @@ impl ContinuationHandler {
                 ));
             }
         };
-        let resolve = |h: &Hash| -> Option<Entity> {
-            ctx.included
-                .get(h)
-                .cloned()
-                .or_else(|| self.content_store.get(h))
+        // ⛔ A chain link this peer holds and cannot READ is `500`, never
+        // `404 chain_unreachable` (K-41). The walk's resolver is synchronous,
+        // so the links it asks for are loaded first (`load_for_sync_walk`).
+        let walked = load_for_sync_walk(self.content_store.as_ref(), &ctx.included, |resolve| {
+            entity_protocol::check_creator_authority(&dispatch_cap, &author, &ctx.included, resolve)
+        })
+        .await;
+        let walked = match walked {
+            Ok(w) => w,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "system/continuation:install: the dispatch_capability chain",
+                ))
+            }
         };
-        let auth_result = match entity_protocol::check_creator_authority(
-            &dispatch_cap,
-            &author,
-            &ctx.included,
-            resolve,
-        ) {
+        let auth_result = match walked {
             Ok(r) => r,
             Err(_) => {
                 // Both Unreachable and TooDeep map to 404 chain_unreachable
@@ -2255,12 +2463,23 @@ impl ContinuationHandler {
             // The presented capability's granter, from the request or the
             // store — the local `system/peer` is there, so a capability this
             // peer granted frames locally; anything unresolvable refuses.
-            let granter_entity = presented.granter.as_single().and_then(|h| {
-                ctx.included
-                    .get(h)
-                    .cloned()
-                    .or_else(|| self.content_store.get(h))
-            });
+            //
+            // ⛔ A granter this peer cannot READ is `500`, never
+            // `scope_exceeds_authority` about a capability it could not frame.
+            let granter_entity =
+                match presented.granter.as_single() {
+                    None => None,
+                    Some(h) => match ctx.included.get(h) {
+                        Some(e) => Some(e.clone()),
+                        None => match self.content_store.load(h).await {
+                            Ok(found) => found,
+                            Err(e) => return Ok(entity_handler::store_refusal_result(
+                                &e,
+                                "system/continuation:install: the presented capability's granter",
+                            )),
+                        },
+                    },
+                };
             if !entity_capability::mint_within_presented(
                 &probe,
                 presented,
@@ -2422,15 +2641,25 @@ impl ContinuationHandler {
             .as_ref()
             .ok_or_else(|| HandlerError::Internal("execute_fn not available".into()))?;
 
-        // Read suspended entity at path
-        let hash = self
-            .location_index
-            .get(&path)
-            .ok_or_else(|| HandlerError::Internal("not found".into()))?;
-        let entity = self
-            .content_store
-            .get(&hash)
-            .ok_or_else(|| HandlerError::Internal("entity not in store".into()))?;
+        // Read suspended entity at path. A failed read is `500 storage_error`.
+        let hash = match self.location_index.lookup(&path).await {
+            Ok(h) => h.ok_or_else(|| HandlerError::Internal("not found".into()))?,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "system/continuation:resume: the suspended continuation",
+                ))
+            }
+        };
+        let entity = match self.content_store.load(&hash).await {
+            Ok(e) => e.ok_or_else(|| HandlerError::Internal("entity not in store".into()))?,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "system/continuation:resume: the suspended continuation",
+                ))
+            }
+        };
 
         if entity.entity_type != "system/continuation/suspended" {
             return Ok(error_result(
@@ -2501,20 +2730,33 @@ impl ContinuationHandler {
             Err(e) => return Ok(e),
         };
 
-        // Read suspended entity at path
-        let hash = match self.location_index.get(&path) {
-            Some(h) => h,
-            None => {
+        // Read suspended entity at path. ⛔ A failed read is `500
+        // storage_error`, never `404 not_found` about something held (K-41).
+        let hash = match self.location_index.lookup(&path).await {
+            Ok(Some(h)) => h,
+            Ok(None) => {
                 return Ok(error_result(
                     STATUS_NOT_FOUND,
                     "not_found",
                     "nothing at path",
                 ));
             }
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "system/continuation:abandon: the suspended continuation",
+                ))
+            }
         };
-        let entity = match self.content_store.get(&hash) {
-            Some(e) => e,
-            None => {
+        let entity = match self.content_store.load(&hash).await {
+            Ok(Some(e)) => e,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "system/continuation:abandon: the suspended continuation",
+                ))
+            }
+            Ok(None) => {
                 return Ok(error_result(
                     STATUS_NOT_FOUND,
                     "not_found",
@@ -4211,6 +4453,8 @@ fn error_result(status: u32, code: &str, message: &str) -> HandlerResult {
 
 #[cfg(test)]
 mod tests {
+    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_store::{MemoryContentStore, MemoryLocationIndex};
 
@@ -4223,7 +4467,7 @@ mod tests {
     fn make_handler() -> ContinuationHandler {
         ContinuationHandler::new(
             Arc::new(MemoryContentStore::new()),
-            Arc::new(MemoryLocationIndex::new()),
+            entity_store::Unhooked::over(Arc::new(MemoryLocationIndex::new())),
             test_peer_id(),
         )
     }
@@ -5706,7 +5950,7 @@ mod tests {
             cs.clone(),
             &test_peer_id(),
         )));
-        let li: Arc<dyn LocationIndex> = notifying;
+        let li: Arc<dyn entity_store::WritePipeline> = notifying;
         let h = ContinuationHandler::new(cs.clone(), li.clone(), test_peer_id())
             .with_retentions(retentions.clone());
 
@@ -8495,5 +8739,181 @@ mod tests {
         // ...and the sweep is not lost, only deferred: driven directly, it goes.
         h.collect_markers_at(now);
         assert!(h.location_index.get(&old).is_none());
+    }
+
+    // -------------------------------------------------------------------
+    // PLAN-2026-11-18-a step 3 (K-41): a held entity that cannot be READ is
+    // `500 storage_error`, never the answer its absence would give.
+    // -------------------------------------------------------------------
+
+    fn cold_handler(store: Arc<entity_store::testing::ColdBodiesStore>) -> ContinuationHandler {
+        ContinuationHandler::new(
+            store,
+            entity_store::Unhooked::over(Arc::new(MemoryLocationIndex::new())),
+            test_peer_id(),
+        )
+    }
+
+    fn ok_result() -> HandlerResult {
+        HandlerResult {
+            status: 200,
+            result: Entity::new(
+                "primitive/null",
+                entity_ecf::to_ecf(&entity_ecf::Value::Null),
+            )
+            .unwrap(),
+            included: HashMap::new(),
+        }
+    }
+
+    fn pair(r: &HandlerResult) -> (u32, Option<String>) {
+        (
+            r.status,
+            entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c),
+        )
+    }
+
+    /// ⛔ An installed continuation that cannot be read is not an absent one.
+    /// Read with `get`, the advance fell through to `advancement_not_found`
+    /// (`200`, `advanced: false`), as if nothing were installed. Now
+    /// `(500, storage_error)`, and nothing is dispatched.
+    #[tokio::test]
+    async fn advancing_an_unreadable_continuation_is_a_storage_error_not_not_found() {
+        let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let h = cold_handler(store.clone());
+        let path = format!("/{}/system/continuation/unreadable", test_peer_id());
+        let author = install_standing_cont(&h, &path).await;
+        store.make_unreadable(h.location_index.get(&path).expect("installed"));
+        let dispatched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let d = dispatched.clone();
+        let mock: ExecuteFn = Arc::new(move |_uri, _op, _params, _opts| {
+            d.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Box::pin(async { Ok(ok_result()) })
+        });
+        let r = h
+            .handle(&advance_ctx_with_bounds(author, &path, mock, None))
+            .await
+            .unwrap();
+        assert_eq!(
+            pair(&r),
+            (500, Some("storage_error".into())),
+            "an unreadable continuation was advanced as not found"
+        );
+        assert_eq!(dispatched.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    /// ⛔ The `remaining_executions` decrement (§3.3 CAS) re-reads the
+    /// continuation after the dispatch. Read with `get`, an unreadable one
+    /// was "a stale pointer, nothing to update": the advance answered `200`
+    /// with the count NOT decremented, so a `remaining_executions: 1`
+    /// continuation stayed bound to fire again. Now `(500, storage_error)`.
+    /// The dispatch itself makes the body unreadable, so the first read
+    /// succeeds and only the decrement's read fails.
+    #[tokio::test]
+    async fn an_unreadable_continuation_at_the_decrement_is_a_storage_error_not_a_completed_advance(
+    ) {
+        let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let h = cold_handler(store.clone());
+        let path = format!("/{}/system/continuation/once", test_peer_id());
+        let author = Hash::compute("test", b"once-author");
+        let cap = make_cap_entity_for_install(author, author, None);
+        let cap_hash = cap.content_hash;
+        let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+            (entity_ecf::text("operation"), entity_ecf::text("process")),
+            (entity_ecf::text("target"), entity_ecf::text("app/sink")),
+            (
+                entity_ecf::text("dispatch_capability"),
+                entity_ecf::Value::Bytes(cap_hash.to_bytes().to_vec()),
+            ),
+            (
+                entity_ecf::text("remaining_executions"),
+                entity_ecf::integer(1),
+            ),
+        ]));
+        let params = Entity::new(entity_types::TYPE_CONTINUATION, data).unwrap();
+        let ctx = make_install_ctx(author, &path, params, [(cap_hash, cap)].into());
+        assert_eq!(h.handle(&ctx).await.unwrap().status, STATUS_OK);
+        let bound = h.location_index.get(&path).expect("installed");
+
+        let s = store.clone();
+        let mock: ExecuteFn = Arc::new(move |_uri, _op, _params, _opts| {
+            s.make_unreadable(bound);
+            Box::pin(async { Ok(ok_result()) })
+        });
+        let r = h
+            .handle(&advance_ctx_with_bounds(author, &path, mock, None))
+            .await
+            .unwrap();
+        assert_eq!(
+            pair(&r),
+            (500, Some("storage_error".into())),
+            "the decrement's failed read was answered as a completed advance"
+        );
+    }
+
+    /// ⛔ A chain link this peer holds and cannot read is not an unreachable
+    /// one. The installer's authority is at the ROOT, which is held in the
+    /// store and not carried: read with `get`, the walk stopped there and
+    /// answered `404 chain_unreachable`. Now `(500, storage_error)`. The
+    /// control installs the same chain with the root readable: `200`, so the
+    /// waiting walk (`load_for_sync_walk`) does reach a link it must load.
+    #[tokio::test]
+    async fn an_unreadable_chain_link_at_install_is_a_storage_error_not_chain_unreachable() {
+        let a = Hash::compute("test", b"identity-A");
+        let b = Hash::compute("test", b"identity-B");
+        let c = Hash::compute("test", b"identity-C");
+        let root = make_cap_entity_for_install(a, b, None);
+        let child = make_cap_entity_for_install(b, c, Some(root.content_hash));
+        let cap_hash = child.content_hash;
+        let path = format!("/{}/system/continuation/suspended/c1", test_peer_id());
+
+        for unreadable in [false, true] {
+            let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
+            let h = cold_handler(store.clone());
+            h.content_store.put(root.clone()).unwrap();
+            if unreadable {
+                store.make_unreadable(root.content_hash);
+            }
+            let params = make_install_params("app/handler", "process", cap_hash, None, None);
+            // Only the leaf is carried; the root (author A's grant) is held.
+            let ctx = make_install_ctx(a, &path, params, [(cap_hash, child.clone())].into());
+            let r = h.handle(&ctx).await.unwrap();
+            if unreadable {
+                assert_eq!(
+                    pair(&r),
+                    (500, Some("storage_error".into())),
+                    "an unreadable chain link was answered as unreachable"
+                );
+            } else {
+                assert_eq!(r.status, STATUS_OK, "control: the held root is reached");
+            }
+        }
+    }
+
+    /// ⛔ `abandon` of a suspended continuation that cannot be read: `404
+    /// not_found` with `get`, about something held. Now `(500, storage_error)`.
+    #[tokio::test]
+    async fn abandoning_an_unreadable_suspended_continuation_is_a_storage_error_not_not_found() {
+        let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let h = cold_handler(store.clone());
+        let path = format!("/{}/cont/suspended", test_peer_id());
+        let suspended = Entity::new(
+            "system/continuation/suspended",
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![])),
+        )
+        .unwrap();
+        let hash = h.content_store.put(suspended).unwrap();
+        h.location_index.set(&path, hash);
+        store.make_unreadable(hash);
+        let mut ctx = make_install_ctx(
+            Hash::zero(),
+            &path,
+            make_params(entity_ecf::Value::Null),
+            HashMap::new(),
+        );
+        ctx.operation = "abandon".to_string();
+        let r = h.handle(&ctx).await.unwrap();
+        assert_eq!(pair(&r), (500, Some("storage_error".into())));
+        assert_eq!(h.location_index.get(&path), Some(hash), "nothing removed");
     }
 }

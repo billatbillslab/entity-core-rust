@@ -57,6 +57,10 @@ pub trait ExpressionVisitor {
 // Graph walker
 // ---------------------------------------------------------------------------
 
+// step 4: the engine's dependency walk (`register_subgraph_dependencies`,
+// reached from `rebuild_index` and the `SyncTreeHook`) is synchronous. A caller
+// that can wait walks through `walk_expression_graph_with` over what it loaded.
+#[allow(clippy::disallowed_methods)]
 pub fn walk_expression_graph(
     entity: &Entity,
     visitor: &mut dyn ExpressionVisitor,
@@ -64,22 +68,27 @@ pub fn walk_expression_graph(
     included: &HashMap<Hash, Entity>,
     root_path: Option<&str>,
 ) {
+    let resolve =
+        |h: &Hash| -> Option<Entity> { included.get(h).cloned().or_else(|| content_store.get(h)) };
+    walk_expression_graph_with(entity, visitor, &resolve, root_path);
+}
+
+/// [`walk_expression_graph`] over a resolver: the walk reads every referenced
+/// entity through `resolve` and through nothing else.
+pub fn walk_expression_graph_with(
+    entity: &Entity,
+    visitor: &mut dyn ExpressionVisitor,
+    resolve: &dyn Fn(&Hash) -> Option<Entity>,
+    root_path: Option<&str>,
+) {
     let mut visited = HashSet::new();
-    walk_recursive(
-        entity,
-        visitor,
-        content_store,
-        included,
-        &mut visited,
-        root_path,
-    );
+    walk_recursive(entity, visitor, resolve, &mut visited, root_path);
 }
 
 fn walk_recursive(
     entity: &Entity,
     visitor: &mut dyn ExpressionVisitor,
-    content_store: &dyn ContentStore,
-    included: &HashMap<Hash, Entity>,
+    resolve: &dyn Fn(&Hash) -> Option<Entity>,
     visited: &mut HashSet<Hash>,
     root_path: Option<&str>,
 ) {
@@ -162,8 +171,7 @@ fn walk_recursive(
                 // is a hash, emit it for install-time R1 chain-root audit.
                 // Dynamic values fall through and are checked at runtime.
                 if let Some(cap_ref_hash) = &capability_hash {
-                    if let Some(cap_lit) =
-                        resolve_static_literal_hash_value(cap_ref_hash, content_store, included)
+                    if let Some(cap_lit) = resolve_static_literal_hash_value(cap_ref_hash, resolve)
                     {
                         visitor.visit_static_literal_capability(&cap_lit);
                     }
@@ -174,7 +182,7 @@ fn walk_recursive(
                 // handler-grant check at install covers handler+operation only.
                 let static_resource = resource_hash
                     .as_ref()
-                    .and_then(|h| resolve_static_resource_target(h, content_store, included));
+                    .and_then(|h| resolve_static_resource_target(h, resolve));
                 visitor.visit_handler_dispatch(&path, &operation, static_resource);
 
                 if path == "system/compute/builtins/store"
@@ -182,9 +190,7 @@ fn walk_recursive(
                 {
                     if let Some(args) = data_hash_map(&data, "args") {
                         if let Some((_, path_hash)) = args.iter().find(|(k, _)| k == "path") {
-                            if let Some(path_entity) =
-                                resolve_hash(path_hash, content_store, included)
-                            {
+                            if let Some(path_entity) = resolve(path_hash) {
                                 if path_entity.entity_type == TYPE_LITERAL {
                                     if let Some(lit_data) = decode_data(&path_entity) {
                                         if let Some(store_path) = data_str(&lit_data, "value") {
@@ -201,13 +207,13 @@ fn walk_recursive(
 
         TYPE_CLOSURE => {
             if let Some(env_hash) = data_hash(&data, "env") {
-                if let Some(env) = resolve_hash(&env_hash, content_store, included) {
-                    walk_recursive(&env, visitor, content_store, included, visited, root_path);
+                if let Some(env) = resolve(&env_hash) {
+                    walk_recursive(&env, visitor, resolve, visited, root_path);
                 }
             }
             if let Some(body_hash) = data_hash(&data, "body") {
-                if let Some(body) = resolve_hash(&body_hash, content_store, included) {
-                    walk_recursive(&body, visitor, content_store, included, visited, root_path);
+                if let Some(body) = resolve(&body_hash) {
+                    walk_recursive(&body, visitor, resolve, visited, root_path);
                 }
             }
             return;
@@ -216,55 +222,36 @@ fn walk_recursive(
         _ => {}
     }
 
-    walk_hash_fields(&data, visitor, content_store, included, visited, root_path);
+    walk_hash_fields(&data, visitor, resolve, visited, root_path);
 }
 
 fn walk_hash_fields(
     data: &Value,
     visitor: &mut dyn ExpressionVisitor,
-    content_store: &dyn ContentStore,
-    included: &HashMap<Hash, Entity>,
+    resolve: &dyn Fn(&Hash) -> Option<Entity>,
     visited: &mut HashSet<Hash>,
     root_path: Option<&str>,
 ) {
     match data {
         Value::Bytes(b) => {
             if let Ok(hash) = Hash::from_bytes(b) {
-                if let Some(referenced) = resolve_hash(&hash, content_store, included) {
-                    walk_recursive(
-                        &referenced,
-                        visitor,
-                        content_store,
-                        included,
-                        visited,
-                        root_path,
-                    );
+                if let Some(referenced) = resolve(&hash) {
+                    walk_recursive(&referenced, visitor, resolve, visited, root_path);
                 }
             }
         }
         Value::Map(entries) => {
             for (_, v) in entries {
-                walk_hash_fields(v, visitor, content_store, included, visited, root_path);
+                walk_hash_fields(v, visitor, resolve, visited, root_path);
             }
         }
         Value::Array(items) => {
             for item in items {
-                walk_hash_fields(item, visitor, content_store, included, visited, root_path);
+                walk_hash_fields(item, visitor, resolve, visited, root_path);
             }
         }
         _ => {}
     }
-}
-
-fn resolve_hash(
-    hash: &Hash,
-    content_store: &dyn ContentStore,
-    included: &HashMap<Hash, Entity>,
-) -> Option<Entity> {
-    if let Some(e) = included.get(hash) {
-        return Some(e.clone());
-    }
-    content_store.get(hash)
 }
 
 /// Resolve a hash that may reference a `compute/literal` whose `value` is itself
@@ -273,10 +260,9 @@ fn resolve_hash(
 /// dynamic expressions (anything other than a literal-of-hash).
 fn resolve_static_literal_hash_value(
     hash: &Hash,
-    content_store: &dyn ContentStore,
-    included: &HashMap<Hash, Entity>,
+    resolve: &dyn Fn(&Hash) -> Option<Entity>,
 ) -> Option<Hash> {
-    let entity = resolve_hash(hash, content_store, included)?;
+    let entity = resolve(hash)?;
     if entity.entity_type != TYPE_LITERAL {
         return None;
     }
@@ -297,10 +283,9 @@ fn resolve_static_literal_hash_value(
 /// the resource check to runtime.
 fn resolve_static_resource_target(
     hash: &Hash,
-    content_store: &dyn ContentStore,
-    included: &HashMap<Hash, Entity>,
+    resolve: &dyn Fn(&Hash) -> Option<Entity>,
 ) -> Option<entity_capability::ResourceTarget> {
-    let entity = resolve_hash(hash, content_store, included)?;
+    let entity = resolve(hash)?;
     if entity.entity_type != TYPE_LITERAL {
         return None;
     }
@@ -449,6 +434,17 @@ pub fn audit_subgraph(
 ) -> SubgraphAuditor {
     let mut auditor = SubgraphAuditor::new();
     walk_expression_graph(entity, &mut auditor, content_store, included, root_path);
+    auditor
+}
+
+/// [`audit_subgraph`] over a resolver ([`walk_expression_graph_with`]).
+pub fn audit_subgraph_with(
+    entity: &Entity,
+    resolve: &dyn Fn(&Hash) -> Option<Entity>,
+    root_path: Option<&str>,
+) -> SubgraphAuditor {
+    let mut auditor = SubgraphAuditor::new();
+    walk_expression_graph_with(entity, &mut auditor, resolve, root_path);
     auditor
 }
 

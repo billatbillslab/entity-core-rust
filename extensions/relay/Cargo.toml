@@ -27,4 +27,5 @@ tokio = { version = "1", features = ["sync"] }
 web-time = "1.1"
 
 [dev-dependencies]
+entity-store = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }

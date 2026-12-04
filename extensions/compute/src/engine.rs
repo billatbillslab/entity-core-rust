@@ -4,9 +4,7 @@ use std::sync::{Arc, RwLock};
 use entity_ecf::ValueExt;
 use entity_entity::Entity;
 use entity_hash::Hash;
-use entity_store::{
-    CascadeHalt, ContentStore, ExecutionContext, LocationIndex, SyncTreeHook, TreeChangeEvent,
-};
+use entity_store::{CascadeHalt, ContentStore, ExecutionContext, SyncTreeHook, TreeChangeEvent};
 
 use crate::eval::{self, qualify_path, EvalContext};
 use crate::types::*;
@@ -71,7 +69,7 @@ impl DependencyIndex {
 
 pub struct ComputeEngine {
     content_store: Arc<dyn ContentStore>,
-    location_index: Arc<dyn LocationIndex>,
+    location_index: Arc<dyn entity_store::WritePipeline>,
     local_peer_id: String,
     #[allow(dead_code)]
     identity_hash: Hash,
@@ -82,7 +80,7 @@ pub struct ComputeEngine {
 impl ComputeEngine {
     pub fn new(
         content_store: Arc<dyn ContentStore>,
-        location_index: Arc<dyn LocationIndex>,
+        location_index: Arc<dyn entity_store::WritePipeline>,
         local_peer_id: String,
         identity_hash: Hash,
     ) -> Self {
@@ -125,6 +123,9 @@ impl ComputeEngine {
     }
 
     /// Rebuild the dependency index by scanning installed subgraphs (§7.1).
+    // step 4: the engine is synchronous: `core/peer` calls this at startup, and its
+    // reads are the same as the `SyncTreeHook`'s (`on_tree_change`).
+    #[allow(clippy::disallowed_methods)]
     pub fn rebuild_index(&self) {
         self.dependency_index.clear();
         let prefix = format!("/{}/system/compute/processes/", self.local_peer_id);
@@ -180,6 +181,8 @@ impl ComputeEngine {
         }
     }
 
+    // step 4: reached only from `SyncTreeHook::on_tree_change`, which cannot wait.
+    #[allow(clippy::disallowed_methods)]
     fn re_evaluate(&self, entry: &DependencyEntry, ctx: &mut ExecutionContext) {
         let qualified_subgraph = qualify_path(&entry.subgraph_path, &self.local_peer_id);
         let subgraph_hash = match self.location_index.get(&qualified_subgraph) {
@@ -324,6 +327,8 @@ impl ComputeEngine {
             .set_with_context(&qualified_result, stored_hash, ctx.clone());
     }
 
+    // step 4: reached only from `SyncTreeHook::on_tree_change`, which cannot wait.
+    #[allow(clippy::disallowed_methods)]
     fn freeze_subgraph(
         &self,
         subgraph_path: &str,
@@ -416,6 +421,8 @@ fn reactive_budget(grant_token: Option<&entity_capability::CapabilityToken>) -> 
 // ---------------------------------------------------------------------------
 
 impl SyncTreeHook for ComputeEngine {
+    // step 4: `SyncTreeHook` is synchronous until the write path can wait.
+    #[allow(clippy::disallowed_methods)]
     fn on_tree_change(
         &self,
         event: &TreeChangeEvent,
@@ -484,9 +491,11 @@ impl SyncTreeHook for ComputeEngine {
 
 #[cfg(test)]
 mod tests {
+    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use ciborium::Value;
-    use entity_store::{ContentStore, LocationIndex, MemoryContentStore, MemoryLocationIndex};
+    use entity_store::{ContentStore, MemoryContentStore, MemoryLocationIndex};
 
     // ⚠ **MUST decode as a peer-id, not merely look Base58** — 0.8.2.29 /
     // 0.8.3.20 canonicalize both operands of the `peers` match (§3.6 rule 4), and
@@ -569,7 +578,9 @@ mod tests {
     #[test]
     fn test_register_subgraph_dependencies() {
         let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
-        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
+            Arc::new(MemoryLocationIndex::new()),
+        ));
         let identity_hash = Hash::compute("test", b"identity");
 
         let engine =
@@ -593,7 +604,9 @@ mod tests {
     #[test]
     fn test_self_guard() {
         let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
-        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
+            Arc::new(MemoryLocationIndex::new()),
+        ));
         let identity_hash = Hash::compute("test", b"identity");
 
         let engine =
@@ -616,7 +629,9 @@ mod tests {
     #[test]
     fn test_reactive_re_evaluation() {
         let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
-        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
+            Arc::new(MemoryLocationIndex::new()),
+        ));
         let identity_hash = Hash::compute("test", b"identity");
 
         // Store a literal at app/data/x
@@ -684,7 +699,9 @@ mod tests {
     #[test]
     fn test_value_form_error_at_result_path_materializes_code_only() {
         let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
-        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
+            Arc::new(MemoryLocationIndex::new()),
+        ));
         let identity_hash = Hash::compute("test", b"identity");
 
         // An authored compute/error carrying in-flight diagnostics, sitting in
@@ -796,7 +813,9 @@ mod tests {
     #[test]
     fn test_bare_path_lookup_canonicalized_at_registration_fires_recompute() {
         let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
-        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
+            Arc::new(MemoryLocationIndex::new()),
+        ));
         let identity_hash = Hash::compute("test", b"identity");
 
         // Seed the dependency-target binding at the QUALIFIED path (where
@@ -862,7 +881,9 @@ mod tests {
     #[test]
     fn test_convergence_check() {
         let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
-        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
+            Arc::new(MemoryLocationIndex::new()),
+        ));
         let identity_hash = Hash::compute("test", b"identity");
 
         // Store literal
@@ -919,7 +940,9 @@ mod tests {
     #[test]
     fn test_rebuild_index() {
         let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
-        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let li: Arc<dyn entity_store::WritePipeline> = Arc::new(entity_store::Unhooked::new(
+            Arc::new(MemoryLocationIndex::new()),
+        ));
         let identity_hash = Hash::compute("test", b"identity");
 
         // Store a tree lookup expression

@@ -135,6 +135,10 @@ impl LocalFilesHandler {
     /// freshly-registered roots but not on rehydrated ones. Watcher
     /// startup failures are logged-not-fatal: the root mapping itself
     /// loaded fine, only the observability path is degraded.
+    // step 4: called once from the synchronous peer startup. A root config
+    // whose body fails to read is skipped (that root is not served) until
+    // this read can wait and refuse.
+    #[allow(clippy::disallowed_methods)]
     pub fn load(&self) {
         let prefix = format!("/{}/{}", self.local_peer_id, CONFIG_PATH_PREFIX);
         let entries = self.location_index.list(&prefix);

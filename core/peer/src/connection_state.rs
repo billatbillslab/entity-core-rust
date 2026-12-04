@@ -229,6 +229,10 @@ pub(crate) fn write_connection_active(
 /// entity is a no-op — nothing was recorded at establish (e.g. a
 /// §6.11(b) reentry binding whose dialer is the remote), so there is no
 /// transition to record. Idempotent when already closed.
+// step 4: the read half of a synchronous read-modify-write, called from the
+// network link's synchronous writers and the liveness demotion; it waits when
+// the write path can. A record it cannot read is not rewritten (the no-op arm).
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn mark_connection_closed(
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
@@ -265,6 +269,8 @@ pub(crate) fn mark_connection_closed(
 
 #[cfg(test)]
 mod tests {
+    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    #![allow(clippy::disallowed_methods)]
     use super::*;
 
     fn sample() -> ConnectionData {

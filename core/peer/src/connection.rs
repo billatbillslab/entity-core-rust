@@ -657,35 +657,45 @@ pub async fn handle_connection(
         )));
     }
 
-    let auth_response =
-        match build_authenticate_response_envelope(&auth_envelope, &mut conn, &shared) {
-            Ok(env) => env,
-            Err(e) => {
-                // ⛔ **The default is `invalid_request`, not
-                // `authentication_failed` `[MUST]` (§4.7; 0.8.2.5).** A §4.6
-                // step 1/2/3 failure carries its OWN code
-                // (`authentication_failed`, `identity_mismatch`) and never
-                // reaches this default; what reaches it is a frame the
-                // responder could not act on as a request, which §4.7 puts in
-                // the `invalid_request` class — *"those name what specifically
-                // went wrong in a handshake the responder understood; this
-                // names a request it could not take as one."*
-                //
-                // ⚠ **`authentication_failed` here produced `(400,
-                // authentication_failed)`, a pair in NO row of §4.7**, telling
-                // a caller its credentials failed about a frame whose
-                // credentials were never examined. The status comes from the
-                // error (400) and the code from this argument, so the two
-                // halves came from different places and neither was checked
-                // against the table.
-                let err_env = handshake_error_envelope(&auth_envelope, &e, "invalid_request");
-                refuse_and_close!(&mut writer, err_env);
-                return Err(PeerError::ConnectionError(format!(
-                    "process authenticate: {}",
-                    e
-                )));
-            }
-        };
+    // ⛔ **The handshake is one write scope, committed before its answer
+    // leaves** (-K: the minted token *"is recorded before the response is
+    // sent"*; `PLAN-2026-11-18-a` step 1). Its record, the session entity, the
+    // connected status and the grant's retention all land together or not at
+    // all, and a commit that failed is the `500` / `507` a failed record is:
+    // no token is delivered. Unscoped, a deferred store sent the token with
+    // its record still queued.
+    let (built, kept) = entity_store::scope::run(async {
+        build_authenticate_response_envelope(&auth_envelope, &mut conn, &shared).await
+    })
+    .await;
+    let auth_response = match built.and_then(|env| kept.map(|()| env).map_err(PeerError::from)) {
+        Ok(env) => env,
+        Err(e) => {
+            // ⛔ **The default is `invalid_request`, not
+            // `authentication_failed` `[MUST]` (§4.7; 0.8.2.5).** A §4.6
+            // step 1/2/3 failure carries its OWN code
+            // (`authentication_failed`, `identity_mismatch`) and never
+            // reaches this default; what reaches it is a frame the
+            // responder could not act on as a request, which §4.7 puts in
+            // the `invalid_request` class — *"those name what specifically
+            // went wrong in a handshake the responder understood; this
+            // names a request it could not take as one."*
+            //
+            // ⚠ **`authentication_failed` here produced `(400,
+            // authentication_failed)`, a pair in NO row of §4.7**, telling
+            // a caller its credentials failed about a frame whose
+            // credentials were never examined. The status comes from the
+            // error (400) and the code from this argument, so the two
+            // halves came from different places and neither was checked
+            // against the table.
+            let err_env = handshake_error_envelope(&auth_envelope, &e, "invalid_request");
+            refuse_and_close!(&mut writer, err_env);
+            return Err(PeerError::ConnectionError(format!(
+                "process authenticate: {}",
+                e
+            )));
+        }
+    };
     // ⛔ **The `authenticate` response is a response too `[MUST]`** (§3a; go's
     // `session_authenticate_response_signed_names_its_request`): signed by the
     // responder whose session proof the initiator has just verified, and naming
@@ -1972,12 +1982,14 @@ pub(crate) struct InboundGrant {
     pub(crate) expires_at: Option<u64>,
 }
 
-pub(crate) fn assemble_inbound_grants(
+/// ⛔ `Err` when the policy entry could not be READ — never the floor alone,
+/// which would be another key's grants and lifetime.
+pub(crate) async fn assemble_inbound_grants(
     shared: &Arc<PeerShared>,
     grantee_hash: &entity_hash::Hash,
     remote_peer_id: &entity_crypto::PeerId,
     now_ms: u64,
-) -> InboundGrant {
+) -> Result<InboundGrant, entity_store::StoreError> {
     // Resolver-first, static fallback. Matches the recognize-on-attestation
     // handoff §7 / Go's reference.
     let static_fallback = || {
@@ -2025,7 +2037,7 @@ pub(crate) fn assemble_inbound_grants(
         .is_some()
     {
         if let Some(matched) =
-            lookup_capability_policy(shared, grantee_hash, remote_peer_id.as_str())
+            lookup_capability_policy(shared, grantee_hash, remote_peer_id.as_str()).await?
         {
             expires_at = handshake_mint_expiry(now_ms, &matched);
             // ⛔ **No seam strip and no `exact` branch here any more** —
@@ -2052,7 +2064,7 @@ pub(crate) fn assemble_inbound_grants(
     // already says "never use in production" does not get a second, subtler
     // production-only guarantee layered under it.
     if shared.config.debug_open_grants {
-        return InboundGrant { grants, expires_at };
+        return Ok(InboundGrant { grants, expires_at });
     }
     let advertised = advertised_served_scope(shared);
     // ⚠ **A dropped entry is a grant the operator wrote and the counterpart
@@ -2077,7 +2089,7 @@ pub(crate) fn assemble_inbound_grants(
         }
         covered
     });
-    InboundGrant { grants, expires_at }
+    Ok(InboundGrant { grants, expires_at })
 }
 
 /// ⛔ **THE HANDSHAKE MINT'S LIFETIME, from the entry that matched `[MUST]`**
@@ -2335,7 +2347,7 @@ impl AuthenticatedSession {
 ///
 /// Mutates `conn.state` from `AwaitingAuthenticate` to `Established`
 /// on success and sets `conn.remote_peer_id` + `conn.remote_public_key`.
-pub(crate) fn build_authenticate_response_envelope(
+pub(crate) async fn build_authenticate_response_envelope(
     auth_envelope: &Envelope,
     conn: &mut Connection,
     shared: &Arc<PeerShared>,
@@ -2353,7 +2365,7 @@ pub(crate) fn build_authenticate_response_envelope(
             "process_authenticate returned Ok without setting the session identity".into(),
         )
     })?;
-    build_connection_grant_response(&auth_request_id, &session, shared)
+    build_connection_grant_response(&auth_request_id, &session, shared).await
 }
 
 /// ⭐ **What the `authenticate` exchange delivers — the one body, shared with
@@ -2384,7 +2396,13 @@ pub(crate) fn build_authenticate_response_envelope(
 /// `remote_peer_id` and `conn.remote_identity_hash` are the authenticated
 /// identity — read from the connection, never from the calling frame, because
 /// `renew` carries no `author` to read one from.
-pub(crate) fn build_connection_grant_response(
+///
+/// ⛔ **Every read here is one that may wait and fail, and a failed one is
+/// `PeerError::Storage`** (`500 storage_error`, nothing minted): the policy
+/// entry (read as absent, a named key fell to `default` — other grants, other
+/// lifetime), the session row and the token it would reuse, and that token's
+/// revocation marker (read as absent, a revoked token was handed back).
+pub(crate) async fn build_connection_grant_response(
     request_id: &str,
     session: &AuthenticatedSession,
     shared: &Arc<PeerShared>,
@@ -2451,7 +2469,7 @@ pub(crate) fn build_connection_grant_response(
     let InboundGrant {
         grants,
         expires_at: policy_expiry,
-    } = assemble_inbound_grants(shared, &grantee_hash, &remote_peer_id, now_ms);
+    } = assemble_inbound_grants(shared, &grantee_hash, &remote_peer_id, now_ms).await?;
 
     // R6 (PROPOSAL §9 rulings) — session+capability as tree entity.
     //
@@ -2476,7 +2494,7 @@ pub(crate) fn build_connection_grant_response(
         shared.peer_id,
         crate::session_entity::PeerSession::relative_path(&grantee_hash)
     );
-    let existing_session = shared.tree.get(&session_path).and_then(|e| {
+    let existing_session = shared.tree.load(&session_path).await?.and_then(|e| {
         match crate::session_entity::PeerSession::from_entity(&e) {
             Ok(s) => Some(s),
             Err(err) => {
@@ -2489,9 +2507,29 @@ pub(crate) fn build_connection_grant_response(
             }
         }
     });
-    let reused_cap_entity = existing_session.as_ref().and_then(|session| {
-        let minted = session.minted_capability.as_ref()?;
-        let cap_entity = shared.content_store.get(&minted.hash)?;
+    // The token the session would reuse, and its revocation marker, are read
+    // here, before the reuse decision, so a failed read refuses rather than
+    // reading as *no token* or *not revoked*.
+    let minted_cap = match existing_session
+        .as_ref()
+        .and_then(|session| session.minted_capability.as_ref())
+    {
+        Some(minted) => shared.content_store.load(&minted.hash).await?,
+        None => None,
+    };
+    let minted_cap_marked = match minted_cap.as_ref() {
+        Some(cap_entity) => {
+            shared
+                .location_index
+                .probe(&entity_hash::revocation_marker_path(
+                    shared.peer_id.as_str(),
+                    &cap_entity.content_hash,
+                ))
+                .await?
+        }
+        None => false,
+    };
+    let reused_cap_entity = minted_cap.and_then(|cap_entity| {
         if !cap_is_live(&cap_entity, now_ms) {
             return None;
         }
@@ -2535,14 +2573,7 @@ pub(crate) fn build_connection_grant_response(
             );
             return None;
         }
-        if shared
-            .location_index
-            .get(&entity_hash::revocation_marker_path(
-                shared.peer_id.as_str(),
-                &cap_entity.content_hash,
-            ))
-            .is_some()
-        {
+        if minted_cap_marked {
             tracing::debug!(
                 token = %cap_entity.content_hash,
                 "the minted token this session would reuse is revoked; minting fresh"
@@ -3317,7 +3348,9 @@ async fn dispatch_request_unsaved(
                                     &fields.request_id,
                                     s,
                                     &shared,
-                                ) {
+                                )
+                                .await
+                                {
                                     Ok(env) => env,
                                     Err(e) => {
                                         tracing::warn!(
@@ -3667,6 +3700,10 @@ async fn dispatch_request_unsaved(
     // on its own.
     let sig_store = store.clone();
     let sig_index = li.clone();
+    // step 4: a synchronous callback of `entity_protocol`'s verification walk
+    // (`with_signature_lookup`); its reads wait when that walk can. A pointer
+    // it cannot read counts no signature, so M4 refuses (never admits).
+    #[allow(clippy::disallowed_methods)]
     let signature_from_pointer = move |target: &entity_hash::Hash,
                                        signer: &entity_hash::Hash|
           -> Option<entity_entity::Entity> {
@@ -4077,15 +4114,28 @@ async fn dispatch_request_unsaved(
     // `404`**, which answered `403 capability_denied` to a request naming a
     // path with no handler at all. It reads as the more conservative order and
     // is the wrong one: the fold puts `404` first.
-    // Resolve handler
-    let resolved = match entity_handler::resolve_handler(
+    // Resolve handler. ⛔ A manifest this peer could not READ is
+    // `500 storage_error` at this step, never a shorter prefix's handler.
+    let resolved = match entity_handler::load_resolved_handler(
         handler_path,
         shared.content_store.as_ref(),
         shared.location_index.as_ref(),
         &shared.handler_registry,
-    ) {
-        Some(r) => r,
-        None => {
+    )
+    .await
+    {
+        Ok(Some(r)) => r,
+        Err(e) => {
+            let (status, code) = entity_handler::store_refusal(&e);
+            return build_error_response(
+                &verified.request_id,
+                status,
+                code,
+                &format!("handler resolution for {handler_path}: {e}"),
+            )
+            .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
+        }
+        Ok(None) => {
             tracing::warn!(
                 request_id = %verified.request_id,
                 handler_path = %handler_path,
@@ -4365,7 +4415,9 @@ async fn dispatch_request_unsaved(
     // ceiling for any sub-dispatch this handler performs (D1) — the handler
     // about to run is the deputy.
     let bare_pattern = entity_entity::EntityUri::strip_peer_prefix(&resolved.pattern);
-    let (handler_grant, handler_grant_hash, grant_refusal) = load_local_handler_grant(
+    // ⛔ A grant this peer could not READ is `500 storage_error` at this
+    // step, never `403 permission_denied` for a grant that is bound.
+    let (handler_grant, handler_grant_hash, grant_refusal) = match load_local_handler_grant(
         bare_pattern,
         shared.location_index.as_ref(),
         shared.content_store.as_ref(),
@@ -4373,7 +4425,21 @@ async fn dispatch_request_unsaved(
         shared.identity_hash,
         shared.keypair.key_type(),
         &shared.keypair.public_key_bytes(),
-    );
+    )
+    .await
+    {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            let (status, code) = entity_handler::store_refusal(&e);
+            return build_error_response(
+                &verified.request_id,
+                status,
+                code,
+                &format!("the handler grant for {}: {e}", resolved.pattern),
+            )
+            .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
+        }
+    };
 
     // ⛔ **No grant, no dispatch — for a COMPILED handler too `[MUST]` (§6.8
     // dispatch-time grant validation; 0.8.3.13).**
@@ -5186,14 +5252,27 @@ async fn process_async_delivery(
         // it from the cached session entity (v7.67 Phase 2). This block is
         // diagnostics-only — `get_or_connect` below re-resolves through the
         // same path — so a miss here just skips the debug log, never aborts.
-        let remote_hex = match crate::remote::resolve_peer_id_hex(
+        let remote_hex = match crate::remote::load_peer_id_hex(
             &remote_peer_id,
             shared.content_store.as_ref(),
             shared.location_index.as_ref(),
             local_pid.as_str(),
-        ) {
-            Some(h) => h,
-            None => {
+        )
+        .await
+        {
+            Ok(Some(h)) => h,
+            // Diagnostics only (above): `get_or_connect` re-resolves and
+            // answers a failed read itself.
+            Err(e) => {
+                tracing::warn!(
+                    request_id = %original_request_id,
+                    remote_peer = %remote_peer_id,
+                    error = %e,
+                    "async delivery: the remote's {{peer_id_hex}} could not be read"
+                );
+                String::new()
+            }
+            Ok(None) => {
                 tracing::debug!(
                     request_id = %original_request_id,
                     remote_peer = %remote_peer_id,
@@ -5301,12 +5380,16 @@ async fn process_async_delivery(
                 );
                 // §8.2 direct-send seam: same §A1 demotion as the §10-step-1
                 // dispatch site (guarded eviction + suspect write).
-                crate::liveness::demote_peer_on_transport_error(
-                    &shared,
-                    &remote_peer_id,
-                    &conn,
-                    &e.to_string(),
-                );
+                // A spawned delivery is a root: its suspect write is a scope.
+                let ((), _kept) = entity_store::scope::run(async {
+                    crate::liveness::demote_peer_on_transport_error(
+                        &shared,
+                        &remote_peer_id,
+                        &conn,
+                        &e.to_string(),
+                    )
+                })
+                .await;
             }
         }
     } else {
@@ -5508,13 +5591,25 @@ async fn dispatch_tree_only_handler(
     // at the dispatch boundary using the operation's declared output_type.
     // Look up the type from the handler's interface entity now so the unwrap
     // path can apply it. Defaults to `primitive/any` when absent.
-    let output_type = lookup_operation_output_type(
+    // ⛔ An interface this peer could not READ is `500 storage_error`, never
+    // `primitive/any`: the output type decides how the result is wrapped.
+    let output_type = match lookup_operation_output_type(
         manifest,
         &ctx.operation,
         shared.content_store.as_ref(),
         shared.location_index.as_ref(),
         shared.keypair.peer_id().as_str(),
-    );
+    )
+    .await
+    {
+        Ok(t) => t,
+        Err(e) => {
+            return Ok(entity_handler::store_refusal_result(
+                &e,
+                "entity-native dispatch: the handler's interface",
+            ))
+        }
+    };
 
     tracing::debug!(
         pattern = %resolved.pattern,
@@ -5535,33 +5630,44 @@ async fn dispatch_tree_only_handler(
 }
 
 /// Look up `operations[op].output_type` on the handler's interface entity.
-/// Returns `None` when the manifest has no interface ref, the interface entity
-/// is missing, or the operation/output_type field isn't declared.
+/// Returns `Ok(None)` when the manifest has no interface ref, the interface
+/// entity is missing, or the operation/output_type field isn't declared, and
+/// `Err` when the interface is held and could not be read.
 #[cfg(feature = "compute")]
-fn lookup_operation_output_type(
+async fn lookup_operation_output_type(
     manifest: &entity_entity::Entity,
     operation: &str,
     content_store: &dyn entity_store::ContentStore,
     location_index: &dyn entity_store::LocationIndex,
     local_peer_id: &str,
-) -> Option<String> {
+) -> Result<Option<String>, entity_store::StoreError> {
     use entity_ecf::ValueExt;
-    let data: ciborium::Value = ciborium::from_reader(manifest.data.as_slice()).ok()?;
-    let interface_path = data.get("interface").and_then(|v| v.as_text())?;
-    let qualified = if interface_path.starts_with('/') {
-        interface_path.to_string()
-    } else {
-        format!("/{}/{}", local_peer_id, interface_path)
+    let Some(qualified) = (|| {
+        let data: ciborium::Value = ciborium::from_reader(manifest.data.as_slice()).ok()?;
+        let interface_path = data.get("interface").and_then(|v| v.as_text())?;
+        Some(if interface_path.starts_with('/') {
+            interface_path.to_string()
+        } else {
+            format!("/{}/{}", local_peer_id, interface_path)
+        })
+    })() else {
+        return Ok(None);
     };
-    let iface_hash = location_index.get(&qualified)?;
-    let iface = content_store.get(&iface_hash)?;
-    let iface_data: ciborium::Value = ciborium::from_reader(iface.data.as_slice()).ok()?;
-    let operations = iface_data.get("operations")?;
-    let op_spec = operations.get(operation)?;
-    op_spec
-        .get("output_type")
-        .and_then(|v| v.as_text())
-        .map(String::from)
+    let Some(iface_hash) = location_index.lookup(&qualified).await? else {
+        return Ok(None);
+    };
+    let Some(iface) = content_store.load(&iface_hash).await? else {
+        return Ok(None);
+    };
+    Ok((|| {
+        let iface_data: ciborium::Value = ciborium::from_reader(iface.data.as_slice()).ok()?;
+        let operations = iface_data.get("operations")?;
+        let op_spec = operations.get(operation)?;
+        op_spec
+            .get("output_type")
+            .and_then(|v| v.as_text())
+            .map(String::from)
+    })())
 }
 
 /// Build a minimal error entity for entity-native dispatch fail-closed paths.
@@ -5722,6 +5828,11 @@ impl GrantRefusal {
 /// code the wire boundary's `verify_request` gives for the same capability
 /// (`capability_expired`, `capability_not_yet_valid`, `capability_revoked`,
 /// else `capability_denied`) — the code selects the arming principal's remedy.
+// step 4: the chain is collected and verified by `entity_protocol`'s
+// synchronous walks (`collect_authority_chain`, `verify_capability_chain`),
+// which read through the callbacks below; they wait when those walks can. A
+// link or pointer they cannot read fails the verification (refuses).
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn standing_principal_verifies(
     shared: &PeerShared,
     cap: &entity_entity::Entity,
@@ -5841,7 +5952,7 @@ pub(crate) fn dispatch_serve_bound(
         location_index,
         registry,
     )?;
-    let (grant, _, _) = load_local_handler_grant(
+    let (grant, _, _) = read_local_handler_grant(
         bare_pattern,
         location_index,
         content_store,
@@ -5857,7 +5968,83 @@ pub(crate) fn dispatch_serve_bound(
     ))
 }
 
-fn load_local_handler_grant(
+/// What [`judge_local_handler_grant`] decides on, read before it runs: the
+/// grant, the entity at its §3.5 pointer, and its `minted_under` link.
+#[derive(Default)]
+struct GrantReads {
+    /// `None` is *nothing bound at the grant path* — `GrantRefusal::Missing`.
+    cap_hash: Option<entity_hash::Hash>,
+    cap_entity: Option<entity_entity::Entity>,
+    sig_hash: Option<entity_hash::Hash>,
+    sig_entity: Option<entity_entity::Entity>,
+    /// The grant's `minted_under` link, when it names one and it is held.
+    minted_under: Option<entity_entity::Entity>,
+}
+
+/// The `minted_under` a grant entity names, if it decodes.
+fn grant_minted_under(cap_entity: Option<&entity_entity::Entity>) -> Option<entity_hash::Hash> {
+    cap_entity
+        .and_then(|e| entity_capability::CapabilityToken::from_entity(e).ok())
+        .and_then(|t| t.minted_under)
+}
+
+/// The handler grant at `system/capability/grants/{pattern}`, judged by §6.8's
+/// ladder ([`judge_local_handler_grant`]). ⛔ **`Err` when any of its reads
+/// failed** — the grant, its pointer, its `minted_under` link — which the
+/// dispatcher answers `500 storage_error` at the grant step: read as absent, a
+/// bound grant was `403 permission_denied` and its `minted_under` was
+/// `capability_revoked`.
+async fn load_local_handler_grant(
+    bare_pattern: &str,
+    location_index: &dyn entity_store::LocationIndex,
+    content_store: &dyn entity_store::ContentStore,
+    local_pid: &str,
+    local_identity_hash: entity_hash::Hash,
+    local_key_type: entity_crypto::KeyType,
+    local_pubkey: &[u8],
+) -> Result<
+    (
+        Option<entity_capability::CapabilityToken>,
+        Option<entity_hash::Hash>,
+        GrantRefusal,
+    ),
+    entity_store::StoreError,
+> {
+    let grant_path = handler_grant_path(local_pid, bare_pattern);
+    let mut reads = GrantReads::default();
+    if let Some(cap_hash) = location_index.lookup(&grant_path).await? {
+        reads.cap_hash = Some(cap_hash);
+        reads.cap_entity = content_store.load(&cap_hash).await?;
+        reads.sig_hash = location_index
+            .lookup(&entity_hash::invariant_signature_path(local_pid, &cap_hash))
+            .await?;
+        if let Some(sig_hash) = reads.sig_hash {
+            reads.sig_entity = content_store.load(&sig_hash).await?;
+        }
+        if let Some(parent) = grant_minted_under(reads.cap_entity.as_ref()) {
+            reads.minted_under = content_store.load(&parent).await?;
+        }
+    }
+    Ok(judge_local_handler_grant(
+        &grant_path,
+        reads,
+        location_index,
+        content_store,
+        local_pid,
+        local_identity_hash,
+        local_key_type,
+        local_pubkey,
+    ))
+}
+
+/// [`load_local_handler_grant`] for [`dispatch_serve_bound`], which runs in the
+/// synchronous `TreeServeBound` callback (`pub`): the same reads, the same
+/// judge.
+// step 4: `signature_handler::TreeServeBound` is a synchronous `pub` callback
+// type; its reads wait when it can. A read that fails here is *no grant*, and
+// `dispatch_serve_bound` then answers no bound (the keep is refused).
+#[allow(clippy::disallowed_methods)]
+fn read_local_handler_grant(
     bare_pattern: &str,
     location_index: &dyn entity_store::LocationIndex,
     content_store: &dyn entity_store::ContentStore,
@@ -5871,16 +6058,54 @@ fn load_local_handler_grant(
     GrantRefusal,
 ) {
     let grant_path = handler_grant_path(local_pid, bare_pattern);
+    let mut reads = GrantReads::default();
+    if let Some(cap_hash) = location_index.get(&grant_path) {
+        reads.cap_hash = Some(cap_hash);
+        reads.cap_entity = content_store.get(&cap_hash);
+        reads.sig_hash =
+            location_index.get(&entity_hash::invariant_signature_path(local_pid, &cap_hash));
+        reads.sig_entity = reads.sig_hash.and_then(|h| content_store.get(&h));
+        reads.minted_under =
+            grant_minted_under(reads.cap_entity.as_ref()).and_then(|p| content_store.get(&p));
+    }
+    judge_local_handler_grant(
+        &grant_path,
+        reads,
+        location_index,
+        content_store,
+        local_pid,
+        local_identity_hash,
+        local_key_type,
+        local_pubkey,
+    )
+}
+
+/// §6.8's check ladder over a handler grant already read ([`GrantReads`]).
+#[allow(clippy::too_many_arguments)]
+fn judge_local_handler_grant(
+    grant_path: &str,
+    mut reads: GrantReads,
+    location_index: &dyn entity_store::LocationIndex,
+    content_store: &dyn entity_store::ContentStore,
+    local_pid: &str,
+    local_identity_hash: entity_hash::Hash,
+    local_key_type: entity_crypto::KeyType,
+    local_pubkey: &[u8],
+) -> (
+    Option<entity_capability::CapabilityToken>,
+    Option<entity_hash::Hash>,
+    GrantRefusal,
+) {
     // ⛔ **`Missing` is *nothing bound at the location index*, and nothing
     // else** (`0.8.3.29` §6.8/§6.1/§6.2). The index entry gone is the one
     // absence the fold makes normal for a compiled handler declaring no scope;
     // an index entry whose entity is not in the store is a **broken** binding,
     // which is `Structural` — the grant was bound and the peer cannot read it.
-    let cap_hash = match location_index.get(&grant_path) {
+    let cap_hash = match reads.cap_hash {
         Some(h) => h,
         None => return (None, None, GrantRefusal::Missing),
     };
-    let cap_entity = match content_store.get(&cap_hash) {
+    let cap_entity = match reads.cap_entity.take() {
         Some(e) => e,
         None => return (None, None, GrantRefusal::Structural),
     };
@@ -5944,7 +6169,7 @@ fn load_local_handler_grant(
     // this grant's content hash — without it we can't distinguish a
     // peer-issued grant from one a path-write attacker forged.
     let sig_path = entity_hash::invariant_signature_path(local_pid, &cap_hash);
-    let sig_hash = match location_index.get(&sig_path) {
+    let sig_hash = match reads.sig_hash {
         Some(h) => h,
         None => {
             tracing::warn!(
@@ -5954,7 +6179,7 @@ fn load_local_handler_grant(
             return (None, None, GrantRefusal::Structural);
         }
     };
-    let sig_entity = match content_store.get(&sig_hash) {
+    let sig_entity = match reads.sig_entity.take() {
         Some(e) => e,
         None => {
             tracing::warn!(
@@ -6027,7 +6252,7 @@ fn load_local_handler_grant(
     if let Some(parent_hash) = token.minted_under {
         let view =
             crate::revocation::PeerRevocationView::new(local_pid, content_store, location_index);
-        match content_store.get(&parent_hash) {
+        match reads.minted_under.take() {
             None => {
                 tracing::warn!(
                     grant_path = %grant_path,
@@ -6208,7 +6433,11 @@ impl<'a> From<&'a PeerShared> for OutboundGate<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn outbound_sub_dispatch_authorized(
+///
+/// ⛔ **`Err` when the standing credential could not be READ** (the target's
+/// session row or the grant it holds): the caller refuses `500 storage_error`,
+/// never `403` for a credential that is held.
+pub(crate) async fn outbound_sub_dispatch_authorized(
     shared: &OutboundGate<'_>,
     ceiling: &DispatchCeiling,
     presented: Option<&entity_entity::Entity>,
@@ -6218,7 +6447,7 @@ pub(crate) fn outbound_sub_dispatch_authorized(
     target_peer: &str,
     resource: Option<&entity_capability::ResourceTarget>,
     local_pid: &str,
-) -> bool {
+) -> Result<bool, entity_store::StoreError> {
     // --- The exemption bit: does a target-minted credential relax Dim 4? ----
     //
     // The target's identity hash is derived, never read off the connection:
@@ -6226,12 +6455,13 @@ pub(crate) fn outbound_sub_dispatch_authorized(
     // because that makes an authority question turn on a transport predicate.
     // `resolve_peer_id_hex` derives it from the PeerID itself for identity-form
     // PIDs and falls back to state we already hold for SHA-256-form ones.
-    let target_identity_hex = crate::remote::resolve_peer_id_hex(
+    let target_identity_hex = crate::remote::load_peer_id_hex(
         target_peer,
         shared.content_store,
         shared.location_index,
         local_pid,
-    );
+    )
+    .await?;
 
     let mut candidates: Vec<entity_entity::Entity> = Vec::new();
     if let Some(cap) = presented {
@@ -6240,15 +6470,19 @@ pub(crate) fn outbound_sub_dispatch_authorized(
     // The standing handshake credential, if this peer holds one for the target.
     if let Some(ref hex) = target_identity_hex {
         let session_path = format!("/{}/system/peer/session/{}", local_pid, hex);
-        if let Some(held) = shared
-            .location_index
-            .get(&session_path)
-            .and_then(|h| shared.content_store.get(&h))
-            .and_then(|e| crate::session_entity::PeerSession::from_entity(&e).ok())
-            .and_then(|s| s.held_capability)
-            .and_then(|c| shared.content_store.get(&c.hash))
-        {
-            candidates.push(held);
+        let held_ref = match shared.location_index.lookup(&session_path).await? {
+            Some(h) => shared
+                .content_store
+                .load(&h)
+                .await?
+                .and_then(|e| crate::session_entity::PeerSession::from_entity(&e).ok())
+                .and_then(|s| s.held_capability),
+            None => None,
+        };
+        if let Some(c) = held_ref {
+            if let Some(held) = shared.content_store.load(&c.hash).await? {
+                candidates.push(held);
+            }
         }
     }
 
@@ -6258,7 +6492,7 @@ pub(crate) fn outbound_sub_dispatch_authorized(
         .any(|cand| presented_credential_relaxes_peers(shared, cand, included, target_peer));
 
     // --- The gate: the executing handler's grant ---------------------------
-    match ceiling {
+    Ok(match ceiling {
         // Out of scope by the §1.4 provenance test — this dispatch spends the
         // peer's own root authority, not a handler's grant. See the doc comment;
         // this is NOT the "nobody was on the stack" exemption the spec forbids.
@@ -6291,7 +6525,7 @@ pub(crate) fn outbound_sub_dispatch_authorized(
         // credential does not rescue this: `relax_peers` is deliberately not read
         // on this arm. Fail-closed, as on the local branch.
         DispatchCeiling::Handler(None) => false,
-    }
+    })
 }
 
 /// §1.4's presented-credential verifications (0.8.2.19). Every one already
@@ -6375,6 +6609,11 @@ fn presented_credential_relaxes_peers(
     // the presented entity itself, the parent envelope's `included`, then the
     // local store — so a chain that will travel with the EXECUTE is a chain that
     // verifies here.
+    //
+    // step 4: a synchronous callback of `entity_protocol::collect_chain_bundle`;
+    // its reads wait when that walk can. A link it cannot read fails the
+    // bundle, so the credential relaxes nothing (the gate refuses).
+    #[allow(clippy::disallowed_methods)]
     let resolve = |h: &entity_hash::Hash| -> Option<entity_entity::Entity> {
         if h == &cap_entity.content_hash {
             return Some(cap_entity.clone());
@@ -6654,6 +6893,11 @@ pub fn make_execute_fn(
                     // control that proves the fail-closed still bites
                     // (`unresolvable_granter_identity_still_fails_the_bundle`).
                     // Both refusals happen before the dial either way.
+                    // step 4: a synchronous callback of
+                    // `entity_protocol::collect_chain_bundle`; its reads wait
+                    // when that walk can. A link it cannot read is §4.3's
+                    // `chain_unreachable` below (refused, nothing sent).
+                    #[allow(clippy::disallowed_methods)]
                     let resolve_chain = |h: &entity_hash::Hash| -> Option<entity_entity::Entity> {
                         if let Some(cap) = opts.capability.as_ref() {
                             if &cap.content_hash == h {
@@ -6718,7 +6962,7 @@ pub fn make_execute_fn(
                     let bare_handler = entity_entity::EntityUri::strip_peer_prefix(
                         entity_entity::EntityUri::extract_handler_path(&handler_path),
                     );
-                    if !outbound_sub_dispatch_authorized(
+                    let authorized = match outbound_sub_dispatch_authorized(
                         &OutboundGate::from(shared.as_ref()),
                         &ceiling,
                         opts.capability.as_ref(),
@@ -6728,7 +6972,18 @@ pub fn make_execute_fn(
                         &remote_peer_id,
                         opts.resource.as_ref(),
                         local_pid.as_str(),
-                    ) {
+                    )
+                    .await
+                    {
+                        Ok(authorized) => authorized,
+                        Err(e) => {
+                            return Ok(entity_handler::store_refusal_result(
+                                &e,
+                                "outbound sub-dispatch: the standing credential",
+                            ))
+                        }
+                    };
+                    if !authorized {
                         tracing::warn!(
                             handler_path = %handler_path,
                             operation = %operation,
@@ -6790,12 +7045,26 @@ pub fn make_execute_fn(
                     // dispatch runs under — and an ended window mints
                     // nothing (go 11-06-b §3 row 4).
                     let deliver_to_params = if let Some(ref dt) = opts.deliver_to {
-                        let window_end = opts.capability.as_ref().and_then(|cap| {
-                            entity_handler::earliest_chain_expiry(
+                        // ⛔ A link that cannot be READ is `500 storage_error`:
+                        // read as absent it answered `None`, which here is a
+                        // token with NO end — the opposite of the window.
+                        let window_end = match opts.capability.as_ref() {
+                            Some(cap) => match entity_handler::load_earliest_chain_expiry(
                                 &cap.content_hash,
                                 shared.content_store.as_ref(),
                             )
-                        });
+                            .await
+                            {
+                                Ok(end) => end,
+                                Err(e) => {
+                                    return Ok(entity_handler::store_refusal_result(
+                                        &e,
+                                        "remote dispatch: the dispatch window's chain",
+                                    ))
+                                }
+                            },
+                            None => None,
+                        };
                         // ⛔ -K §5.1: the deliver token is a root this peer
                         // signs and the remote presents back here, so it is
                         // recorded before it leaves; a record that does not
@@ -6883,6 +7152,16 @@ pub fn make_execute_fn(
                                 "remote execute to {}: {}",
                                 remote_peer_id, e
                             )));
+                        }
+                        // ⛔ This peer's store refused the commit `dispatch_raw`
+                        // makes before the frame (K-56): nothing crossed and the
+                        // connection is fine. §3.3's `507`/`500`, never a
+                        // transport error that demotes a live peer.
+                        Err(PeerError::Storage(e)) => {
+                            return Ok(entity_handler::store_refusal_result(
+                                &e,
+                                "the write was not kept",
+                            ));
                         }
                         Err(e) => {
                             // Transport error on a connection we believed active
@@ -6997,14 +7276,22 @@ pub fn make_execute_fn(
                 // this aligns the local path so internal callers (SDK
                 // `dispatch_execute`, recursive sub-dispatch) see the same
                 // 4xx-bearing HandlerResult an external caller would.
-                let resolved = match entity_handler::resolve_handler(
+                let resolved = match entity_handler::load_resolved_handler(
                     &qualified,
                     shared.content_store.as_ref(),
                     shared.location_index.as_ref(),
                     &shared.handler_registry,
-                ) {
-                    Some(r) => r,
-                    None => {
+                )
+                .await
+                {
+                    Ok(Some(r)) => r,
+                    Err(e) => {
+                        return Ok(entity_handler::store_refusal_result(
+                            &e,
+                            &format!("internal dispatch: handler resolution for {handler_path}"),
+                        ))
+                    }
+                    Ok(None) => {
                         tracing::warn!(handler_path = %handler_path, "internal dispatch: no handler found");
                         return Ok(entity_handler::HandlerResult::error(
                             entity_handler::STATUS_NOT_FOUND,
@@ -7258,7 +7545,7 @@ pub fn make_execute_fn(
                 // deputy for anything IT sub-dispatches, so this is the §5.2
                 // resource ceiling one level down (D1).
                 let child_bare = entity_entity::EntityUri::strip_peer_prefix(&resolved.pattern);
-                let (child_handler_grant, child_grant_hash, _) = load_local_handler_grant(
+                let (child_handler_grant, child_grant_hash, _) = match load_local_handler_grant(
                     child_bare,
                     shared.location_index.as_ref(),
                     shared.content_store.as_ref(),
@@ -7266,7 +7553,17 @@ pub fn make_execute_fn(
                     shared.identity_hash,
                     shared.keypair.key_type(),
                     &shared.keypair.public_key_bytes(),
-                );
+                )
+                .await
+                {
+                    Ok(loaded) => loaded,
+                    Err(e) => {
+                        return Ok(entity_handler::store_refusal_result(
+                            &e,
+                            &format!("internal dispatch: the handler grant for {}", resolved.pattern),
+                        ))
+                    }
+                };
 
                 // ⛔ **The child is not dispatched without its own grant either
                 // `[MUST]` (§6.8; 0.8.3.13).** §6.8's context-propagation rule
@@ -7421,8 +7718,19 @@ pub fn make_execute_fn(
                     .and_then(|t: &entity_capability::CapabilityToken| t.granter.as_single())
                 {
                     if !child_included.contains_key(h) {
-                        if let Some(e) = shared.content_store.get(h) {
-                            child_included.insert(*h, e);
+                        match shared.content_store.load(h).await {
+                            Ok(Some(e)) => {
+                                child_included.insert(*h, e);
+                            }
+                            Ok(None) => {}
+                            // The principal's identity, held and unreadable, is
+                            // not a principal without one.
+                            Err(e) => {
+                                return Ok(entity_handler::store_refusal_result(
+                                    &e,
+                                    "internal dispatch: the principal's granter identity",
+                                ))
+                            }
                         }
                     }
                 }
@@ -8242,28 +8550,32 @@ pub(crate) struct MatchedPolicy {
     pub(crate) live: bool,
 }
 
-fn lookup_capability_policy(
+/// ⛔ **An entry that cannot be READ is `Err`, never "no entry at this form"**:
+/// the lookup falls through form by form, so a failed read of the hex entry
+/// matched the Base58 one or `default` instead — another entry's grants, and
+/// `default`'s lifetime for a key the operator named.
+async fn lookup_capability_policy(
     shared: &Arc<PeerShared>,
     remote_identity_hash: &entity_hash::Hash,
     remote_peer_id_base58: &str,
-) -> Option<MatchedPolicy> {
+) -> Result<Option<MatchedPolicy>, entity_store::StoreError> {
     let remote_hex = remote_identity_hash.to_hex();
     let by_hex = format!(
         "/{}/system/capability/policy/{}",
         shared.peer_id, remote_hex
     );
-    if let Some(g) = decode_policy_grants_at(shared, &by_hex) {
-        return Some(g);
+    if let Some(g) = decode_policy_grants_at(shared, &by_hex).await? {
+        return Ok(Some(g));
     }
     let by_b58 = format!(
         "/{}/system/capability/policy/{}",
         shared.peer_id, remote_peer_id_base58
     );
-    if let Some(g) = decode_policy_grants_at(shared, &by_b58) {
+    if let Some(g) = decode_policy_grants_at(shared, &by_b58).await? {
         // V7 §3.6 v7.65 lazy-canonicalization event: rebind under
         // canonical hex form. Idempotent + self-healing — concurrent
         // handshakes race to the same end state.
-        if let Some(h) = shared.location_index.get(&by_b58) {
+        if let Some(h) = shared.location_index.lookup(&by_b58).await? {
             shared.location_index.set(&by_hex, h);
             shared.location_index.remove(&by_b58);
             tracing::debug!(
@@ -8273,22 +8585,44 @@ fn lookup_capability_policy(
                  Base58-form policy entry to canonical hex form"
             );
         }
-        return Some(g);
+        return Ok(Some(g));
     }
     let by_default = format!(
         "/{}/system/capability/policy/{}",
         shared.peer_id,
         entity_capability::POLICY_FALLBACK_SEGMENT
     );
-    decode_policy_grants_at(shared, &by_default).map(|p| MatchedPolicy { exact: false, ..p })
+    Ok(decode_policy_grants_at(shared, &by_default)
+        .await?
+        .map(|p| MatchedPolicy { exact: false, ..p }))
 }
 
 /// Decode the entry at `path`. Returned with `exact: true`; the one `default`
 /// call site overrides it, so a new lookup form cannot silently inherit the
 /// named-key privileges by forgetting to set the flag.
-fn decode_policy_grants_at(shared: &Arc<PeerShared>, path: &str) -> Option<MatchedPolicy> {
-    let h = shared.location_index.get(path)?;
-    let entity = shared.content_store.get(&h)?;
+///
+/// `Ok(None)` is *no entry here* (unbound, not held, not a policy entry, or
+/// one that does not decode); `Err` is an entry that could not be READ.
+async fn decode_policy_grants_at(
+    shared: &Arc<PeerShared>,
+    path: &str,
+) -> Result<Option<MatchedPolicy>, entity_store::StoreError> {
+    let Some(h) = shared.location_index.lookup(path).await? else {
+        return Ok(None);
+    };
+    let Some(entity) = shared.content_store.load(&h).await? else {
+        return Ok(None);
+    };
+    Ok(decode_policy_entry(shared, path, &entity))
+}
+
+/// The decode and liveness half of [`decode_policy_grants_at`], over an entry
+/// already read.
+fn decode_policy_entry(
+    shared: &Arc<PeerShared>,
+    path: &str,
+    entity: &entity_entity::Entity,
+) -> Option<MatchedPolicy> {
     if entity.entity_type != entity_types::TYPE_CAP_POLICY_ENTRY {
         return None;
     }
@@ -8873,6 +9207,8 @@ mod reentry_grant_tests {
 
 #[cfg(test)]
 mod marker_injection_tests {
+    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    #![allow(clippy::disallowed_methods)]
     use super::*;
 
     /// Ruling 13 / the `security.marker_path_injection_contained` probe.
@@ -9640,6 +9976,7 @@ mod connect_renew_tests {
         .await;
         // ...and once through the shared body `authenticate` calls, directly.
         let via_authenticate = build_connection_grant_response("auth-same", &session, &shared)
+            .await
             .expect("the authenticate body builds a grant");
 
         assert_eq!(
@@ -9748,6 +10085,8 @@ mod connect_renew_tests {
             &session.remote_identity_hash,
             session.remote_peer_id.as_str(),
         )
+        .await
+        .expect("the policy entry reads")
         .expect("the policy entry just written is findable by its hex segment");
         assert_eq!(matched.grants.len(), 1, "the entry carries the added grant");
 

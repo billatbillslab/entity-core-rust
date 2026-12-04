@@ -20,6 +20,9 @@
 //! blocked on `PROPOSAL-SDK-HANDLER-OWNED-SERVICES` precisely because no such
 //! seam exists for it.
 
+// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+#![allow(clippy::disallowed_methods)]
+
 use std::sync::Arc;
 
 use entity_core::crypto::{IdentityKeypair, Keypair};

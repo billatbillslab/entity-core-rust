@@ -944,6 +944,39 @@ impl LocationIndex for NotifyingLocationIndex {
         self.inner.len_prefix(prefix)
     }
 
+    fn compare_and_swap(&self, path: &str, expected: Hash, new_hash: Hash) -> Result<(), CasError> {
+        self.cas_swap_impl(path, expected, new_hash, None)
+            .map(|_| ())
+    }
+
+    fn compare_and_remove(&self, path: &str, expected: Hash) -> Result<Hash, CasError> {
+        self.cas_remove_impl(path, expected, None).map(|(h, _)| h)
+    }
+
+    fn compare_and_create(&self, path: &str, new_hash: Hash) -> Result<(), CasError> {
+        self.cas_create_impl(path, new_hash, None).map(|_| ())
+    }
+
+    fn lookup<'a>(&'a self, path: &'a str) -> IndexFuture<'a, Option<Hash>> {
+        self.inner.lookup(path)
+    }
+
+    fn probe<'a>(&'a self, path: &'a str) -> IndexFuture<'a, bool> {
+        self.inner.probe(path)
+    }
+
+    fn scan<'a>(
+        &'a self,
+        prefix: &'a str,
+        after: Option<&'a str>,
+        limit: usize,
+    ) -> IndexFuture<'a, ScanPage> {
+        self.inner.scan(prefix, after, limit)
+    }
+}
+
+/// The pipeline half: what a write runs above the store (K-54 (b)).
+impl WritePipeline for NotifyingLocationIndex {
     fn set_with_context(&self, path: &str, hash: Hash, ctx: ExecutionContext) -> CascadeResult {
         self.set_impl(path, hash, Some(ctx))
     }
@@ -1000,15 +1033,6 @@ impl LocationIndex for NotifyingLocationIndex {
         self.remove_impl(path, Some(ctx))
     }
 
-    fn compare_and_swap(&self, path: &str, expected: Hash, new_hash: Hash) -> Result<(), CasError> {
-        self.cas_swap_impl(path, expected, new_hash, None)
-            .map(|_| ())
-    }
-
-    fn compare_and_remove(&self, path: &str, expected: Hash) -> Result<Hash, CasError> {
-        self.cas_remove_impl(path, expected, None).map(|(h, _)| h)
-    }
-
     fn compare_and_swap_with_context(
         &self,
         path: &str,
@@ -1026,10 +1050,6 @@ impl LocationIndex for NotifyingLocationIndex {
         ctx: ExecutionContext,
     ) -> Result<(Hash, CascadeResult), CasError> {
         self.cas_remove_impl(path, expected, Some(ctx))
-    }
-
-    fn compare_and_create(&self, path: &str, new_hash: Hash) -> Result<(), CasError> {
-        self.cas_create_impl(path, new_hash, None).map(|_| ())
     }
 
     fn compare_and_create_with_context(
@@ -1178,6 +1198,9 @@ impl ContentStore for NotifyingContentStore {
         Ok(result)
     }
 
+    // step 5 deletes: the wrapper's own `get` forwards to the inner store's
+    // until `ContentStore::get` goes; `load` forwards below.
+    #[allow(clippy::disallowed_methods)]
     fn get(&self, hash: &Hash) -> Option<Entity> {
         self.inner.get(hash)
     }
@@ -1229,6 +1252,23 @@ impl Header {
 /// (`entity-browser-rust` `DESIGN-2026-11-16-b` §1): an error is never absence.
 pub type LoadResult = Result<Option<Entity>, StoreError>;
 
+/// `entity` re-hashes to its key (`DESIGN-2026-11-16-b` §1: content addressing
+/// is the checksum). Every store that reads bodies off a medium asks it before
+/// answering one: bytes that do not re-hash are `Err`, never the entity.
+#[cfg(any(
+    test,
+    feature = "sqlite",
+    all(target_arch = "wasm32", feature = "wasm-idb-persist")
+))]
+pub(crate) fn rehashes(entity: &Entity) -> bool {
+    Hash::compute_format(
+        &entity.entity_type,
+        &entity.data,
+        entity.content_hash.format_code(),
+    )
+    .is_ok_and(|h| h == entity.content_hash)
+}
+
 /// ⚠ **Collapses a store error to absence** — what every `load` caller did
 /// before [`LoadResult`] could tell them apart. Logged, never silent. A caller
 /// whose answer can carry `500 storage_error` matches the `Err` instead. K-41
@@ -1255,6 +1295,80 @@ pub type LoadFuture<'a> =
 #[cfg(target_arch = "wasm32")]
 pub type LoadFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = LoadResult> + 'a>>;
 
+/// What an index read that may wait answers (A-17f-3): the value, or **`Err`
+/// when the index cannot say** — a read that failed or a record that does not
+/// decode. As with [`LoadResult`], an error is never absence.
+pub type IndexResult<T> = Result<T, StoreError>;
+/// What [`LocationIndex::lookup`], [`LocationIndex::probe`] and
+/// [`LocationIndex::scan`] return.
+#[cfg(not(target_arch = "wasm32"))]
+pub type IndexFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = IndexResult<T>> + Send + 'a>>;
+/// What an index read that may wait returns (wasm: not `Send`).
+#[cfg(target_arch = "wasm32")]
+pub type IndexFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = IndexResult<T>> + 'a>>;
+
+/// An index answer that is already known, as an [`IndexFuture`]. The form an
+/// index whose map is in memory writes its waiting reads in.
+pub fn index_ready<'a, T: Send + 'a>(answer: IndexResult<T>) -> IndexFuture<'a, T> {
+    Box::pin(std::future::ready(answer))
+}
+
+/// One page of [`LocationIndex::scan`]: entries in path order, and the cursor
+/// for the next page — the last path returned, passed back as `after` — or
+/// `None` when the prefix is exhausted.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ScanPage {
+    pub entries: Vec<LocationEntry>,
+    pub next: Option<String>,
+}
+
+/// The page size [`scan_all`] asks for.
+pub const SCAN_PAGE: usize = 1024;
+
+/// One page of `entries` (already in path order, all under the prefix) after
+/// `after`, at most `limit`. The paging rule every in-memory index shares, so
+/// a cursor means the same thing on each.
+pub fn page_of(
+    entries: impl IntoIterator<Item = LocationEntry>,
+    after: Option<&str>,
+    limit: usize,
+) -> ScanPage {
+    let mut it = entries
+        .into_iter()
+        .filter(|e| after.is_none_or(|a| e.path.as_str() > a))
+        .peekable();
+    let mut out = Vec::with_capacity(limit.min(SCAN_PAGE));
+    while out.len() < limit {
+        match it.next() {
+            Some(e) => out.push(e),
+            None => break,
+        }
+    }
+    let next = match (it.peek(), out.last()) {
+        (Some(_), Some(last)) => Some(last.path.clone()),
+        _ => None,
+    };
+    ScanPage { entries: out, next }
+}
+
+/// Every entry under `prefix`, read page by page through
+/// [`LocationIndex::scan`]: the waiting, failing form of [`LocationIndex::list`]
+/// for a caller that does need the whole set.
+pub async fn scan_all(index: &dyn LocationIndex, prefix: &str) -> IndexResult<Vec<LocationEntry>> {
+    let mut out = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let page = index.scan(prefix, after.as_deref(), SCAN_PAGE).await?;
+        out.extend(page.entries);
+        match page.next {
+            Some(next) => after = Some(next),
+            None => return Ok(out),
+        }
+    }
+}
+
 /// A content-addressed entity store.
 ///
 /// Entities are stored by their content hash. Implementations must be
@@ -1275,6 +1389,9 @@ pub trait ContentStore: Send + Sync {
     /// synchronous `get` of a large body with `None`.
     ///
     /// The default reads the body; a store that can answer without it does.
+    // step 5: a synchronous trait method's default; every store that keeps a
+    // body off memory overrides it.
+    #[allow(clippy::disallowed_methods)]
     fn header(&self, hash: &Hash) -> Option<Header> {
         self.get(hash).map(|e| Header::of(&e))
     }
@@ -1287,6 +1404,9 @@ pub trait ContentStore: Send + Sync {
     /// needs it; nothing is pinned. **`Err` is not absence** ([`LoadResult`]).
     /// The default is `get`, which is the whole answer for a store that keeps
     /// every body in memory.
+    // step 5: the default `load` IS the in-memory `get`, until `get` is
+    // deleted and every store states its own `load`.
+    #[allow(clippy::disallowed_methods)]
     fn load<'a>(&'a self, hash: &'a Hash) -> LoadFuture<'a> {
         Box::pin(std::future::ready(Ok(self.get(hash))))
     }
@@ -1449,63 +1569,35 @@ pub trait LocationIndex: Send + Sync {
     /// reference.
     fn len_prefix(&self, prefix: &str) -> usize;
 
-    /// Set a path with execution context for richer event notifications.
-    /// Default implementation ignores context and delegates to `set`.
-    fn set_with_context(&self, path: &str, hash: Hash, _ctx: EmitContext) -> CascadeResult {
-        self.set(path, hash);
-        CascadeResult::empty_success()
+    /// ⛔ **The index reads that may wait and fail (A-17f-3).** `get`, `has`
+    /// and `list` answer from memory and stop the process on a bad read; these
+    /// are the forms a medium that holds its index off-heap can answer, and the
+    /// ones a call site reaches for when it is made async (PLAN-2026-11-18-a
+    /// step 3 onward). A failure is `Err`, never absence.
+    ///
+    /// ⚠ **Each implementation states all three** (gate
+    /// `every_location_index_states_its_waiting_reads`), and a wrapper does
+    /// not forward blindly: an index with an overlay answers what its own
+    /// `get` answers. The defaults are the in-memory answer.
+    fn lookup<'a>(&'a self, path: &'a str) -> IndexFuture<'a, Option<Hash>> {
+        index_ready(Ok(self.get(path)))
     }
 
-    /// Bind `path → hash` for a write that CARRIES entities — a sync's
-    /// envelope — so the [`PreBindHook`] keepers registered on the dispatcher
-    /// keep what the statement relies on before it is reachable (companion
-    /// DRAFT 12 item 34). ⚠ The default runs no keeper and binds as
-    /// [`LocationIndex::set_with_context`]: a wrapper index that delegates
-    /// `set_with_context` must delegate this too, or its carrying writes bind
-    /// without their keep. `binds` is every hash the same write binds — what a
-    /// keeper may select from besides bound state ([`PreBindHook`]).
-    fn set_with_context_carrying(
-        &self,
-        path: &str,
-        hash: Hash,
-        ctx: EmitContext,
-        _carried: &HashMap<Hash, Entity>,
-        _binds: &HashSet<Hash>,
-    ) -> CascadeResult {
-        self.set_with_context(path, hash, ctx)
+    /// Whether a path is bound, as a read that may wait and fail.
+    fn probe<'a>(&'a self, path: &'a str) -> IndexFuture<'a, bool> {
+        index_ready(Ok(self.has(path)))
     }
 
-    /// Run the [`PreBindHook`] keepers for `path → hash`, about to bind
-    /// CARRYING `carried`, and return their releases — to be called once the
-    /// binding has committed or been refused. The keep half of
-    /// [`LocationIndex::set_with_context_carrying`], for a write that binds by
-    /// another road: a `tree:put`, whose compare-and-swap forms have no
-    /// carrying variant (the put keeper, ruled *keep*: arch
-    /// `ROUTING-2026-11-06-a` §3, A-R38-3). ⚠ The default keeps nothing, under
-    /// the same delegation rule as the carrying write.
-    fn keep_before_bind(
-        &self,
-        _path: &str,
-        _hash: Hash,
-        _carried: &HashMap<Hash, Entity>,
-        _binds: &HashSet<Hash>,
-    ) -> Vec<PreBindRelease> {
-        Vec::new()
-    }
-
-    /// A `system/tree:merge` (or a binding `system/tree:put`) has committed
-    /// every binding in `applied`, in its bind order: run the [`PostMergeHook`]
-    /// arrival passes registered on the
-    /// dispatcher. ⚠ The default runs none: a wrapper index that delegates
-    /// [`LocationIndex::set_with_context_carrying`] must delegate this too, or
-    /// its merges arrive unjudged.
-    fn merge_committed(&self, _applied: &[(String, Hash)]) {}
-
-    /// Remove a path with execution context for richer event notifications.
-    /// Default implementation ignores context and delegates to `remove`.
-    fn remove_with_context(&self, path: &str, _ctx: EmitContext) -> (Option<Hash>, CascadeResult) {
-        let removed = self.remove(path);
-        (removed, CascadeResult::empty_success())
+    /// At most `limit` entries under `prefix` with a path after `after`, in
+    /// path order — a fallible cursor over [`list`](Self::list), so no read
+    /// materializes an unbounded set. [`scan_all`] walks every page.
+    fn scan<'a>(
+        &'a self,
+        prefix: &'a str,
+        after: Option<&'a str>,
+        limit: usize,
+    ) -> IndexFuture<'a, ScanPage> {
+        index_ready(Ok(page_of(self.list(prefix), after, limit)))
     }
 
     /// Atomically set the binding at `path` to `new_hash`, only if the
@@ -1537,31 +1629,6 @@ pub trait LocationIndex: Send + Sync {
         }
     }
 
-    /// CAS variant of `set_with_context`. Default delegates to
-    /// `compare_and_swap` and drops the context.
-    fn compare_and_swap_with_context(
-        &self,
-        path: &str,
-        expected: Hash,
-        new_hash: Hash,
-        _ctx: EmitContext,
-    ) -> Result<CascadeResult, CasError> {
-        self.compare_and_swap(path, expected, new_hash)?;
-        Ok(CascadeResult::empty_success())
-    }
-
-    /// CAS variant of `remove_with_context`. Default delegates to
-    /// `compare_and_remove` and drops the context.
-    fn compare_and_remove_with_context(
-        &self,
-        path: &str,
-        expected: Hash,
-        _ctx: EmitContext,
-    ) -> Result<(Hash, CascadeResult), CasError> {
-        let removed = self.compare_and_remove(path, expected)?;
-        Ok((removed, CascadeResult::empty_success()))
-    }
-
     /// Atomically bind `path` to `new_hash`, only if the path is currently
     /// unbound. V7 §3.9 (v7.50) CAS-create: callers signal "expect absent"
     /// with `expected_hash = zero` in `tree:put`. Returns `CasError::Mismatch`
@@ -1579,16 +1646,207 @@ pub trait LocationIndex: Send + Sync {
             }
         }
     }
+}
 
-    /// Cascade-aware CAS-create variant. Default delegates to
-    /// `compare_and_create` and drops the context.
+/// ⛔ **The write pipeline (K-54 (b)): what a write runs ABOVE the store** —
+/// the Phase-1 consumers ([`SyncTreeHook`]), cascade depth, the keepers
+/// ([`PreBindHook`]) and the arrival passes ([`PostMergeHook`]). **Not a
+/// storage method:** a backend implements [`LocationIndex`] and never this, so
+/// no backend and no wrapper index has a pipeline method to forget to delegate
+/// (the defect `carrying_write_delegation.rs` existed for).
+///
+/// [`NotifyingLocationIndex`] is the pipeline. [`Unhooked`] is the named
+/// absence of one, for a deployment with no dispatcher.
+///
+/// ⚠ **A plain [`LocationIndex::set`] on the pipeline runs its hooks too**,
+/// with no context: about 400 writers bind that way. They move to the
+/// pipeline's awaitable writes in step 4 (`PLAN-2026-11-18-a`), not here.
+pub trait WritePipeline: LocationIndex {
+    /// Bind `path → hash` with the context the hooks attribute it to.
+    fn set_with_context(&self, path: &str, hash: Hash, ctx: EmitContext) -> CascadeResult;
+
+    /// Bind `path → hash` for a write that CARRIES entities — a sync's
+    /// envelope — so the [`PreBindHook`] keepers keep what the statement relies
+    /// on before it is reachable (companion DRAFT 12 item 34). `binds` is every
+    /// hash the same write binds — what a keeper may select from besides bound
+    /// state.
+    fn set_with_context_carrying(
+        &self,
+        path: &str,
+        hash: Hash,
+        ctx: EmitContext,
+        carried: &HashMap<Hash, Entity>,
+        binds: &HashSet<Hash>,
+    ) -> CascadeResult;
+
+    /// Run the [`PreBindHook`] keepers for `path → hash`, about to bind
+    /// CARRYING `carried`, and return their releases — to be called once the
+    /// binding has committed or been refused. The keep half of
+    /// [`WritePipeline::set_with_context_carrying`], for a write that binds by
+    /// another road: a `tree:put`, whose compare-and-swap forms have no
+    /// carrying variant (the put keeper, ruled *keep*: arch
+    /// `ROUTING-2026-11-06-a` §3, A-R38-3).
+    fn keep_before_bind(
+        &self,
+        path: &str,
+        hash: Hash,
+        carried: &HashMap<Hash, Entity>,
+        binds: &HashSet<Hash>,
+    ) -> Vec<PreBindRelease>;
+
+    /// A `system/tree:merge` (or a binding `system/tree:put`) has committed
+    /// every binding in `applied`, in its bind order: run the [`PostMergeHook`]
+    /// arrival passes.
+    fn merge_committed(&self, applied: &[(String, Hash)]);
+
+    /// Remove a path with the context the hooks attribute it to.
+    fn remove_with_context(&self, path: &str, ctx: EmitContext) -> (Option<Hash>, CascadeResult);
+
+    /// [`LocationIndex::compare_and_swap`], with context.
+    fn compare_and_swap_with_context(
+        &self,
+        path: &str,
+        expected: Hash,
+        new_hash: Hash,
+        ctx: EmitContext,
+    ) -> Result<CascadeResult, CasError>;
+
+    /// [`LocationIndex::compare_and_remove`], with context.
+    fn compare_and_remove_with_context(
+        &self,
+        path: &str,
+        expected: Hash,
+        ctx: EmitContext,
+    ) -> Result<(Hash, CascadeResult), CasError>;
+
+    /// [`LocationIndex::compare_and_create`], with context.
+    fn compare_and_create_with_context(
+        &self,
+        path: &str,
+        new_hash: Hash,
+        ctx: EmitContext,
+    ) -> Result<CascadeResult, CasError>;
+}
+
+/// ⚠ **No pipeline: an index whose writes run no hook, keeper or arrival pass**,
+/// the context dropped. For a deployment with no dispatcher (the data toolkit)
+/// and for rows over a bare index. **A peer never builds one:** its index is the
+/// [`NotifyingLocationIndex`], and a peer's write through this would bind with
+/// every Phase-1 consumer skipped.
+pub struct Unhooked(pub Arc<dyn LocationIndex>);
+
+impl Unhooked {
+    pub fn new(inner: Arc<dyn LocationIndex>) -> Self {
+        Self(inner)
+    }
+
+    /// [`Unhooked::new`], shared: what a row passes where a pipeline is owed.
+    pub fn over(inner: Arc<dyn LocationIndex>) -> Arc<Self> {
+        Arc::new(Self(inner))
+    }
+}
+
+impl LocationIndex for Unhooked {
+    fn set(&self, path: &str, hash: Hash) {
+        self.0.set(path, hash)
+    }
+    fn get(&self, path: &str) -> Option<Hash> {
+        self.0.get(path)
+    }
+    fn has(&self, path: &str) -> bool {
+        self.0.has(path)
+    }
+    fn remove(&self, path: &str) -> Option<Hash> {
+        self.0.remove(path)
+    }
+    fn list(&self, prefix: &str) -> Vec<LocationEntry> {
+        self.0.list(prefix)
+    }
+    fn len_prefix(&self, prefix: &str) -> usize {
+        self.0.len_prefix(prefix)
+    }
+    fn compare_and_swap(&self, path: &str, expected: Hash, new_hash: Hash) -> Result<(), CasError> {
+        self.0.compare_and_swap(path, expected, new_hash)
+    }
+    fn compare_and_remove(&self, path: &str, expected: Hash) -> Result<Hash, CasError> {
+        self.0.compare_and_remove(path, expected)
+    }
+    fn compare_and_create(&self, path: &str, new_hash: Hash) -> Result<(), CasError> {
+        self.0.compare_and_create(path, new_hash)
+    }
+
+    fn lookup<'a>(&'a self, path: &'a str) -> IndexFuture<'a, Option<Hash>> {
+        self.0.lookup(path)
+    }
+
+    fn probe<'a>(&'a self, path: &'a str) -> IndexFuture<'a, bool> {
+        self.0.probe(path)
+    }
+
+    fn scan<'a>(
+        &'a self,
+        prefix: &'a str,
+        after: Option<&'a str>,
+        limit: usize,
+    ) -> IndexFuture<'a, ScanPage> {
+        self.0.scan(prefix, after, limit)
+    }
+}
+
+impl WritePipeline for Unhooked {
+    fn set_with_context(&self, path: &str, hash: Hash, _ctx: EmitContext) -> CascadeResult {
+        self.0.set(path, hash);
+        CascadeResult::empty_success()
+    }
+    fn set_with_context_carrying(
+        &self,
+        path: &str,
+        hash: Hash,
+        ctx: EmitContext,
+        _carried: &HashMap<Hash, Entity>,
+        _binds: &HashSet<Hash>,
+    ) -> CascadeResult {
+        self.set_with_context(path, hash, ctx)
+    }
+    fn keep_before_bind(
+        &self,
+        _path: &str,
+        _hash: Hash,
+        _carried: &HashMap<Hash, Entity>,
+        _binds: &HashSet<Hash>,
+    ) -> Vec<PreBindRelease> {
+        Vec::new()
+    }
+    fn merge_committed(&self, _applied: &[(String, Hash)]) {}
+    fn remove_with_context(&self, path: &str, _ctx: EmitContext) -> (Option<Hash>, CascadeResult) {
+        (self.0.remove(path), CascadeResult::empty_success())
+    }
+    fn compare_and_swap_with_context(
+        &self,
+        path: &str,
+        expected: Hash,
+        new_hash: Hash,
+        _ctx: EmitContext,
+    ) -> Result<CascadeResult, CasError> {
+        self.0.compare_and_swap(path, expected, new_hash)?;
+        Ok(CascadeResult::empty_success())
+    }
+    fn compare_and_remove_with_context(
+        &self,
+        path: &str,
+        expected: Hash,
+        _ctx: EmitContext,
+    ) -> Result<(Hash, CascadeResult), CasError> {
+        let removed = self.0.compare_and_remove(path, expected)?;
+        Ok((removed, CascadeResult::empty_success()))
+    }
     fn compare_and_create_with_context(
         &self,
         path: &str,
         new_hash: Hash,
         _ctx: EmitContext,
     ) -> Result<CascadeResult, CasError> {
-        self.compare_and_create(path, new_hash)?;
+        self.0.compare_and_create(path, new_hash)?;
         Ok(CascadeResult::empty_success())
     }
 }
@@ -1740,6 +1998,42 @@ impl LocationIndex for MemoryLocationIndex {
             .collect()
     }
 
+    fn lookup<'a>(&'a self, path: &'a str) -> IndexFuture<'a, Option<Hash>> {
+        index_ready(Ok(self.get(path)))
+    }
+
+    fn probe<'a>(&'a self, path: &'a str) -> IndexFuture<'a, bool> {
+        index_ready(Ok(self.has(path)))
+    }
+
+    /// A range read from the cursor: `limit + 1` entries visited, not the
+    /// prefix.
+    fn scan<'a>(
+        &'a self,
+        prefix: &'a str,
+        after: Option<&'a str>,
+        limit: usize,
+    ) -> IndexFuture<'a, ScanPage> {
+        use std::ops::Bound;
+        let paths = self.paths.read().unwrap();
+        let start = match after {
+            Some(a) if a >= prefix => Bound::Excluded(a.to_string()),
+            _ => Bound::Included(prefix.to_string()),
+        };
+        let page = page_of(
+            paths
+                .range((start, Bound::Unbounded))
+                .take_while(|(k, _)| k.starts_with(prefix))
+                .map(|(k, v)| LocationEntry {
+                    path: k.clone(),
+                    hash: *v,
+                }),
+            after,
+            limit,
+        );
+        index_ready(Ok(page))
+    }
+
     fn len_prefix(&self, prefix: &str) -> usize {
         let paths = self.paths.read().unwrap();
         if prefix.is_empty() {
@@ -1843,6 +2137,8 @@ pub enum StoreError {
 
 #[cfg(test)]
 mod tests {
+    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    #![allow(clippy::disallowed_methods)]
     use super::*;
 
     // --- ContentStore tests (via shared suite) ---
@@ -1850,6 +2146,19 @@ mod tests {
     #[test]
     fn test_content_store_put_get() {
         test_suite::test_content_store_put_get(&MemoryContentStore::new());
+    }
+    #[test]
+    fn test_content_store_load_answers_what_was_put() {
+        test_suite::test_content_store_load_answers_what_was_put(
+            &MemoryContentStore::new(),
+            &test_suite::ready_now,
+        );
+    }
+    #[test]
+    fn test_content_store_header_answers_for_every_held_body() {
+        test_suite::test_content_store_header_answers_for_every_held_body(
+            &MemoryContentStore::new(),
+        );
     }
     #[test]
     fn test_content_store_has() {
@@ -1926,6 +2235,18 @@ mod tests {
     #[test]
     fn test_location_index_len_prefix() {
         test_suite::test_location_index_len_prefix(&MemoryLocationIndex::new());
+    }
+
+    #[test]
+    fn the_waiting_index_reads_agree_with_the_sync_reads() {
+        test_suite::test_location_index_waiting_reads_agree_with_the_sync_reads(
+            &MemoryLocationIndex::new(),
+        );
+    }
+
+    #[test]
+    fn a_prefix_ending_in_a_continuation_byte_lists_and_counts_without_panicking() {
+        test_suite::test_location_index_prefix_at_character_boundaries(&MemoryLocationIndex::new());
     }
 
     // --- CAS tests (memory) ---

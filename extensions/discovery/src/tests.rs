@@ -5,6 +5,9 @@
 //! the §2.2.1 fail-closed admission gate, and cohort-stable byte-equal
 //! content-hash fixtures (the cross-impl convergence pins).
 
+// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+#![allow(clippy::disallowed_methods)]
+
 use entity_ecf::{text, Value};
 use entity_hash::Hash;
 

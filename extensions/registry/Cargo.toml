@@ -23,4 +23,5 @@ web-time = "1.1"
 unicode-normalization.workspace = true
 
 [dev-dependencies]
+entity-store = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }

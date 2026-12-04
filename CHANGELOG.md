@@ -13,6 +13,116 @@ release. Published numbers are oracle-pinned and reproducible.
 
 Development lands on `dev`; `master` carries the last release.
 
+### Changed — every handler reads stored data in a form that can wait, and a failed read is an error
+
+**Breaking: yes.** Across the workspace, a read of stored data that fails is now answered `500 storage_error`
+(or `507 storage_full`), where it used to be treated as absent. On a healthy store nothing changes. On a failing
+one, these used to decide something wrong, and now refuse:
+
+- a handshake fell through to the `default` policy entry; a handler grant read as `403 permission_denied`; a
+  published root restarted its signed chain at `seq 0`; a transport dial skipped to the next endpoint; a manifest
+  resolved a shorter prefix's handler;
+- `subscription:unsubscribe` skipped its ownership check; `system/handler:register` overwrote a bound handler;
+  `compute` installed an expression graph it had not fully audited; a restricting capability policy fell through to
+  the wider default; a revoked registry binding resolved; a role re-derive left the old token live;
+- revision chose another merge base or returned a shorter log; history rolled back as if a transition were absent;
+  a type definition that could not be read produced a verdict.
+
+**If you call these, they are now `async` and return `Result<_, StoreError>` (or a crate error with a storage
+case):**
+- `entity_type_system::compare::{compare, compatible}` (new `CompareError::Storage`),
+  `entity_type_system::narrowing::verify_narrowing`;
+- `entity_history::engine::find_history_config`;
+- `entity_revision::dag::{walk_history, find_common_ancestor, is_ancestor, check_relationship, detect_oscillation}`,
+  `entity_revision::merge::{merge_snapshots, merge_snapshots_with_rule, find_merge_strategy}`;
+- `entity_registry::peer_issued::resolve_one`, `entity_registry::local_name::{resolve_one, load_local_name_config}`;
+- `entity_storage_substitute_sources::ChainConsultHook::candidates_for` (an unreadable entry is a transient miss,
+  `503`, not *disabled*);
+- `entity_peer::remote::resolve_transport_address` (new `PeerError::Storage`).
+
+**Added, the waiting forms beside synchronous helpers that remain until the synchronous body read is removed:**
+`entity_handler::{load_resolved_handler, load_earliest_chain_expiry, load_identity_for_peer_id,
+load_pointer_signed_by_peer_id}`, `entity_store::BoundRetention::{settle_loaded, abandon_loaded}`,
+`entity_tree::Tree::{load, load_by_hash}`, `entity_peer::remote::load_peer_id_hex`,
+`entity_content::{verify_content_async, reassemble_stream_async}`, `entity_compute::dispatch_entity_native_async`,
+`entity_compute::walker::{walk_expression_graph_with, audit_subgraph_with}`.
+
+**Also:** `entity-peer` fails to start when the published-root head is stored but unreadable. The HTTP
+`content/{hash}` and manifest routes answer `500` rather than `404` for a body that is held but unreadable.
+
+### Changed — relay refuses a forward it cannot read the routing facts for
+
+**Breaking: yes.** `InboxRelayResolver::resolve` now returns `Result<Option<InboxRelayData>, StoreError>`.
+`Ok(None)` still means no declaration, or one that does not verify. `Err` means this peer could not read it.
+
+- **If you implement `InboxRelayResolver`:** wrap your answer in `Ok`, and return `Err` for a storage failure
+  instead of `None`.
+- **Behaviour:** `relay:forward` answers `500 storage_error` when a route in its table, or the destination's
+  inbox-relay declaration, is stored but cannot be read. Before, the unreadable route was skipped (so a less
+  specific route could win and send the message to a different hop), and the unreadable declaration was
+  treated as absent (so the message was stored under the default namespace instead of the declared one). A
+  healthy store answers exactly as before.
+- **Added:** `entity_handler::load_at_pointer`, the waiting form of `entity_at_pointer`.
+
+### Added — index reads that can wait and fail
+
+**Breaking: no.** `LocationIndex` has three new methods with defaults: `lookup(path)`, `probe(path)` and
+`scan(prefix, after, limit)`, the waiting forms of `get`, `has` and `list`. Each returns a future of
+`Result<_, StoreError>`, so an index kept off the heap can answer them, and a read that fails is an error, never
+an absent path. `scan` returns a `ScanPage` (entries in path order and a `next` cursor to pass back as `after`), so
+no read has to hold a whole prefix in memory. `entity_store::scan_all` reads every page. On SQLite they fail where
+the synchronous reads panic or answer a corrupt record as unbound.
+
+- **If you implement `LocationIndex`:** the defaults answer through your `get`, `has` and `list`, so nothing
+  breaks. A wrapper should forward them to whatever index its own reads use.
+
+### Changed — the write pipeline is no longer part of the storage trait
+
+**Breaking: yes.** `LocationIndex` no longer has `set_with_context`, `set_with_context_carrying`,
+`keep_before_bind`, `merge_committed`, `remove_with_context`, `compare_and_swap_with_context`,
+`compare_and_remove_with_context` or `compare_and_create_with_context`. They are the required methods of a new
+trait, `entity_store::WritePipeline: LocationIndex`, which only the peer's dispatcher
+(`NotifyingLocationIndex`) implements. A storage backend now implements reads, plain writes and
+compare-and-swap, and knows nothing of hooks or execution contexts.
+
+- **If you implement `LocationIndex`:** delete any of those methods you defined. Nothing else changes.
+- **If you call them:** take the peer's pipeline, `PeerShared::pipeline` or `Peer::pipeline()`. It is the
+  same object as `location_index`, typed for an attributed write.
+- **If you have no dispatcher** (a bare index, in a tool or a test): `entity_store::Unhooked` is a pipeline
+  that runs no hook and drops the context, which is what the removed defaults did.
+- A plain `set`/`remove` on the peer's index still runs its hooks, as before. `PeerShared` has a new public
+  field, `pipeline`.
+
+### Fixed — a query's type glob matches the same entities on SQLite as in memory
+
+**Breaking: no.** On a SQLite-backed peer, a type filter `prefix/*` was matched with SQL `LIKE`, which reads `_`
+and `%` in the prefix as wildcards and ignores ASCII case: `my_app/*` also matched `myXapp/…` and `MY_APP/…`. It
+is now a literal, case-sensitive prefix, as the in-memory index has always answered it. Results were still
+filtered by the caller's capability, so the extra entries were wrong answers, not disclosures.
+
+### Fixed — the SQLite index no longer panics on a prefix ending in some non-ASCII characters
+
+**Breaking: no.** `SqliteLocationIndex::list` and `len_prefix` computed the end of a prefix range by adding one
+to the prefix's last byte. After a character whose UTF-8 ends in `0xBF` (`¿`, for one) that is not valid UTF-8,
+and the conversion panicked while holding the database lock, which left every later read on that index
+panicking too. The range end is now computed by character. Answers are unchanged for every other prefix.
+
+### Fixed — a cross-peer subscribe keeps its delivery grant before sending it
+
+**Breaking: no.** On a store that commits later (the browser's IndexedDB store), a cross-peer subscribe could
+send its delivery grant before the record of that grant was kept, so a crash in between left a peer holding a
+grant its issuer would refuse. The grant is now minted in the subscribe's write scope, which is kept before the
+request leaves. If that commit fails, the subscribe returns `507 storage_full` (or `500 storage_error`) and
+nothing is sent. A failed commit before an outbound request is also no longer treated as a transport error, so
+it no longer drops the connection or marks the remote peer suspect.
+
+### Fixed — the SQLite store reports a failed or corrupt read instead of crashing
+
+**Breaking: no.** `SqliteContentStore::load` now answers `Err` when the database cannot be read, where it
+used to panic, and `Err` when the stored bytes do not re-hash to their key, where it used to return them.
+`header` answers an entity's type and size from the index without reading its body. A synchronous `get` of
+bytes that do not re-hash now panics, as a failed read already did, rather than returning the wrong entity.
+
 ### Changed — a write is kept before it is seen, and before anything leaves the peer
 
 **Breaking: yes.** Every root dispatch (an inbound request, and every local execute) now runs in a **write

@@ -283,12 +283,38 @@ impl IdentityHandler {
         // replacement ends it at the commit. The peer's own record keeps none.
         let generation = match record_minted_under {
             Some(leaf) => {
-                let chain = match entity_protocol::collect_authority_chain(&leaf, |h| {
-                    ctx.included
-                        .get(h)
-                        .cloned()
-                        .or_else(|| self.content_store.get(h))
-                }) {
+                // The walk's resolver is synchronous, so a link not carried is
+                // read with `load` where the walk first misses it, and the walk
+                // re-run: the same order (carried, then held). ⛔ A link this
+                // peer could not READ is `500`/`507`, never *the chain does not
+                // resolve* (`403`).
+                let mut held: HashMap<Hash, Entity> = HashMap::new();
+                let walked = loop {
+                    let missed = std::cell::Cell::new(None);
+                    let walk = entity_protocol::collect_authority_chain(&leaf, |h| {
+                        let found = ctx.included.get(h).or_else(|| held.get(h)).cloned();
+                        if found.is_none() {
+                            missed.set(Some(*h));
+                        }
+                        found
+                    });
+                    let Some(h) = missed.get().filter(|_| walk.is_err()) else {
+                        break walk;
+                    };
+                    match self.content_store.load(&h).await {
+                        Ok(Some(e)) => {
+                            held.insert(h, e);
+                        }
+                        Ok(None) => break walk,
+                        Err(e) => {
+                            return Ok(entity_handler::store_refusal_result(
+                                &e,
+                                "identity:configure: the presented capability's chain",
+                            ))
+                        }
+                    }
+                };
+                let chain = match walked {
                     Ok(c) => c.into_iter().map(|(e, _)| e).collect::<Vec<_>>(),
                     Err(e) => {
                         return Ok(error(

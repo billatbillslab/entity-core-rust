@@ -10,7 +10,7 @@ use std::sync::Arc;
 use ciborium::Value;
 use entity_ecf::{array, bool_val, text, to_ecf, ValueExt};
 use entity_entity::Entity;
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::{ContentStore, LocationIndex, StoreError};
 use entity_types::{TYPE_COMPARE_RES, TYPE_COMPATIBILITY_REPORT};
 
 /// Why `compare` / `compatible` could not produce a report.
@@ -33,22 +33,34 @@ pub enum CompareError {
     /// The result entity could not be encoded. §3's last row — **500
     /// `internal_error`**. Nothing about the request is wrong.
     Encode(String),
+    /// ⛔ A type definition is held and could not be READ (K-41). Not
+    /// `TypeNotFound`: *that type does not exist* about a type this peer holds
+    /// is a wrong answer. Core §3.3's **500 `storage_error`** (or `507`).
+    Storage(StoreError),
+}
+
+impl From<StoreError> for CompareError {
+    fn from(e: StoreError) -> Self {
+        CompareError::Storage(e)
+    }
 }
 
 /// Compare two type definitions structurally.
-pub fn compare(
+pub async fn compare(
     type_a_path: &str,
     type_b_path: &str,
     local_peer_id: &str,
     content_store: &Arc<dyn ContentStore>,
     location_index: &Arc<dyn LocationIndex>,
 ) -> Result<Entity, CompareError> {
-    let def_a =
-        resolve(local_peer_id, type_a_path, content_store, location_index).ok_or_else(|| {
+    let def_a = resolve(local_peer_id, type_a_path, content_store, location_index)
+        .await?
+        .ok_or_else(|| {
             CompareError::TypeNotFound(format!("type_a not resolved: {}", type_a_path))
         })?;
-    let def_b =
-        resolve(local_peer_id, type_b_path, content_store, location_index).ok_or_else(|| {
+    let def_b = resolve(local_peer_id, type_b_path, content_store, location_index)
+        .await?
+        .ok_or_else(|| {
             CompareError::TypeNotFound(format!("type_b not resolved: {}", type_b_path))
         })?;
 
@@ -114,7 +126,7 @@ pub fn compare(
 }
 
 /// Directional compatibility check.
-pub fn compatible(
+pub async fn compatible(
     type_a_path: &str,
     type_b_path: &str,
     direction: &str,
@@ -122,12 +134,14 @@ pub fn compatible(
     content_store: &Arc<dyn ContentStore>,
     location_index: &Arc<dyn LocationIndex>,
 ) -> Result<Entity, CompareError> {
-    let def_a =
-        resolve(local_peer_id, type_a_path, content_store, location_index).ok_or_else(|| {
+    let def_a = resolve(local_peer_id, type_a_path, content_store, location_index)
+        .await?
+        .ok_or_else(|| {
             CompareError::TypeNotFound(format!("type_a not resolved: {}", type_a_path))
         })?;
-    let def_b =
-        resolve(local_peer_id, type_b_path, content_store, location_index).ok_or_else(|| {
+    let def_b = resolve(local_peer_id, type_b_path, content_store, location_index)
+        .await?
+        .ok_or_else(|| {
             CompareError::TypeNotFound(format!("type_b not resolved: {}", type_b_path))
         })?;
 
@@ -223,23 +237,30 @@ pub fn compatible(
     Entity::new(TYPE_COMPATIBILITY_REPORT, data).map_err(|e| CompareError::Encode(e.to_string()))
 }
 
-fn resolve(
+/// The type definition at `path`: `Ok(None)` when nothing usable is there
+/// (unbound, not held, not a `system/type`, undecodable), and ⛔ **`Err` when
+/// a read failed** — never answered as *not resolved* (K-41).
+async fn resolve(
     local_peer_id: &str,
     path: &str,
     content_store: &Arc<dyn ContentStore>,
     location_index: &Arc<dyn LocationIndex>,
-) -> Option<Value> {
+) -> Result<Option<Value>, StoreError> {
     let qualified = if path.starts_with('/') {
         path.to_string()
     } else {
         format!("/{}/{}", local_peer_id, path)
     };
-    let hash = location_index.get(&qualified)?;
-    let entity = content_store.get(&hash)?;
+    let Some(hash) = location_index.lookup(&qualified).await? else {
+        return Ok(None);
+    };
+    let Some(entity) = content_store.load(&hash).await? else {
+        return Ok(None);
+    };
     if entity.entity_type != "system/type" {
-        return None;
+        return Ok(None);
     }
-    ciborium::from_reader(entity.data.as_slice()).ok()
+    Ok(ciborium::from_reader(entity.data.as_slice()).ok())
 }
 
 fn fields_of(def: &Value) -> Vec<(String, Value)> {

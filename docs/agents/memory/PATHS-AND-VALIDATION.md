@@ -315,3 +315,22 @@ segment of a path that does not start with `/`.
 five shapes; red with `qualify_path`'s arm restored), `a_relative_path_names_no_peer_whatever_its_first_segment`
 (red with the relative arm restored in `is_remote_uri`); go's `tree_operations.path_classify_by_leading_slash`.
 **Grep:** `is_peer_id(` after a `strip_prefix('/').unwrap_or(` — that is the guess.
+
+## A SQLite query matches what the in-memory index matches — or the backends answer differently (2026-11-18, A-17f-3 sweep)
+
+**Symptom:** a listing, count or type query on a SQLite-backed peer returns more, fewer or different entries
+than the same request on a memory-backed one; or a SQLite peer's index starts panicking on every read.
+
+**Mechanism.** Two shapes in one sweep of `core/store/src/sqlite.rs` and `extensions/query/src/sqlite_index.rs`.
+(1) A prefix range's end was built by **incrementing the last byte**, which is invalid UTF-8 after a
+continuation byte `0xBF` (`¿`), and `String::from_utf8(..).expect(..)` panicked **with the connection lock
+held**, poisoning it for every later read. The end is now built by character (`prefix_upper_bound`). (2) A type
+glob `p/*` was `LIKE 'p/%%'`, so `_`/`%` in `p` were wildcards and ASCII case was ignored. It is now a literal
+`substr` comparison. **Every SQL predicate over a caller's string owes the in-memory index's semantics**, and
+only a parity row on both backends sees a divergence. A same-backend row passes with either.
+⚠ **Neighbouring, same file:** the sync `get` answers an undecodable record as *unbound*, and `list` drops
+one silently. `lookup`/`scan` return `Err`; the sync forms keep their behaviour until step 5.
+**Enforcement:** `no_production_sql_matches_with_like` (grammar), and the parity rows
+`a_prefix_ending_in_a_continuation_byte_lists_and_counts_without_panicking` and
+`a_type_glob_is_a_literal_case_sensitive_prefix_as_in_memory`.
+

@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use entity_content::{
-    blob_chunk_hashes, create_blob_fastcdc, create_blob_fastcdc_stream, reassemble,
+    blob_chunk_hashes_async, create_blob_fastcdc, create_blob_fastcdc_stream, reassemble,
     reassemble_stream,
 };
 use entity_entity::Entity;
@@ -154,9 +154,9 @@ pub(crate) async fn handle_read(h: &LocalFilesHandler, ctx: &HandlerContext) -> 
     // events for this path hit the L7 fast-path.
     h.stat_cache.record(&fs_path, &metadata, blob_hash);
 
-    let included = match build_included(h, blob_hash, raw_len) {
+    let included = match build_included(h, blob_hash, raw_len).await {
         Ok(map) => map,
-        Err(e) => return bad_request("internal_error", &e),
+        Err(refused) => return *refused,
     };
 
     HandlerResult::ok_with_included(file_entity, included)
@@ -339,9 +339,9 @@ pub(crate) async fn handle_write(h: &LocalFilesHandler, ctx: &HandlerContext) ->
         h.stat_cache.record(&fs_path, md, blob_hash);
     }
 
-    let included = match build_included(h, blob_hash, size) {
+    let included = match build_included(h, blob_hash, size).await {
         Ok(map) => map,
-        Err(e) => return bad_request("internal_error", &e),
+        Err(refused) => return *refused,
     };
 
     HandlerResult::ok_with_included(file_entity, included)
@@ -704,23 +704,60 @@ fn guess_media_type(relative_path: &str) -> Option<String> {
 /// Build the `included` map for a read/write response per §4.3:
 /// always include the blob; include chunks too when `total_size ≤
 /// MIN_CHUNK_SIZE` (64 KiB).
-fn build_included(
+///
+/// ⛔ `Err` is the refusal: a blob or chunk this peer HOLDS and could not
+/// read is `500 storage_error` / `507` (core §3.3), never `400` and never a
+/// chunk silently left out of a result that promises it.
+async fn build_included(
     h: &LocalFilesHandler,
     blob_hash: Hash,
     total_size: u64,
-) -> Result<HashMap<Hash, Entity>, String> {
+) -> Result<HashMap<Hash, Entity>, Box<HandlerResult>> {
+    let refused = |e: &entity_store::StoreError| {
+        Box::new(entity_handler::store_refusal_result(
+            e,
+            "local/files: the file's blob",
+        ))
+    };
     let mut included: HashMap<Hash, Entity> = HashMap::new();
-    let blob = h
-        .content_store
-        .get(&blob_hash)
-        .ok_or_else(|| "blob missing from store after put".to_string())?;
+    let blob = match h.content_store.load(&blob_hash).await {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            return Err(Box::new(bad_request(
+                "internal_error",
+                "blob missing from store after put",
+            )))
+        }
+        Err(e) => return Err(refused(&e)),
+    };
     included.insert(blob_hash, blob);
     if total_size <= CONTENT_MIN_CHUNK_SIZE {
-        let (_size, chunk_hashes) = blob_chunk_hashes(&h.content_store, &blob_hash)
-            .map_err(|e| format!("decode blob chunks: {e}"))?;
+        let (_size, chunk_hashes) =
+            match blob_chunk_hashes_async(&h.content_store, &blob_hash).await {
+                Ok(v) => v,
+                Err(entity_content::VerifyError::Unreadable(hash, why)) => {
+                    return Err(Box::new(HandlerResult::error(
+                        entity_handler::STATUS_INTERNAL_ERROR,
+                        entity_handler::error_entity(
+                            "storage_error",
+                            &format!("local/files: the file's blob {hash}: {why}"),
+                        ),
+                    )))
+                }
+                Err(e) => {
+                    return Err(Box::new(bad_request(
+                        "internal_error",
+                        &format!("decode blob chunks: {e}"),
+                    )))
+                }
+            };
         for ch in chunk_hashes {
-            if let Some(ent) = h.content_store.get(&ch) {
-                included.insert(ch, ent);
+            match h.content_store.load(&ch).await {
+                Ok(Some(ent)) => {
+                    included.insert(ch, ent);
+                }
+                Ok(None) => {}
+                Err(e) => return Err(refused(&e)),
             }
         }
     }

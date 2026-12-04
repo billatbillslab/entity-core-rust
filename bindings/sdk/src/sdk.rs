@@ -1487,37 +1487,49 @@ impl PeerContextBuilder {
             });
         }
 
-        let mut peer = builder
-            .build()
-            .map_err(|e| SdkError::PeerBuild(e.to_string()))?;
-        // Install grant resolver before any `shared()` snapshot — each
-        // `PeerShared` clone captures the resolver at clone time
-        // (`core/peer/src/lib.rs:260`), so resolver must land first.
-        if let Some(resolver) = self.grant_resolver {
-            peer.set_grant_resolver(resolver);
-        }
-        // Same ordering constraint, same reason: `PeerShared` captures the
-        // §10.3 seam at clone time, so a seam installed after the first
-        // `shared()` snapshot would never be consulted by it.
-        if let Some(seam) = self.live_establish {
-            peer.set_live_establish(seam);
-        }
-        let shared = peer.shared();
+        let (grant_resolver, live_establish) = (self.grant_resolver, self.live_establish);
+        // ⛔ **Boot is one write scope** (`entity_store::scope`,
+        // `PLAN-2026-11-18-a` step 1). Everything the build writes, the owner
+        // cap and the sweep of the last session commit together, before the
+        // peer is handed out. Unscoped, a deferred store kept each write as
+        // its own commit, visible before it was kept. A boot that is not kept
+        // is a build that failed: nothing of it landed.
+        let (booted, kept) = entity_store::scope::run(async {
+            let mut peer = builder
+                .build()
+                .map_err(|e| SdkError::PeerBuild(e.to_string()))?;
+            // Install grant resolver before any `shared()` snapshot — each
+            // `PeerShared` clone captures the resolver at clone time
+            // (`core/peer/src/lib.rs:260`), so resolver must land first.
+            if let Some(resolver) = grant_resolver {
+                peer.set_grant_resolver(resolver);
+            }
+            // Same ordering constraint, same reason: `PeerShared` captures the
+            // §10.3 seam at clone time, so a seam installed after the first
+            // `shared()` snapshot would never be consulted by it.
+            if let Some(seam) = live_establish {
+                peer.set_live_establish(seam);
+            }
+            let shared = peer.shared();
 
-        let (owner_self_cap, owner_capability_hash) = mint_owner_self_cap(
-            shared
-                .keypair
-                .as_ed25519()
-                .expect("entity-sdk peers are Ed25519-only (Ed448 backends use core PeerBuilder)"),
-            shared.identity_hash,
-            shared.content_store.as_ref(),
-            shared.location_index.as_ref(),
-            &shared.retentions,
-        )?;
+            let (owner_self_cap, owner_capability_hash) = mint_owner_self_cap(
+                shared.keypair.as_ed25519().expect(
+                    "entity-sdk peers are Ed25519-only (Ed448 backends use core PeerBuilder)",
+                ),
+                shared.identity_hash,
+                shared.content_store.as_ref(),
+                shared.location_index.as_ref(),
+                &shared.retentions,
+            )?;
 
-        // Before anything of this session subscribes: a durable store still
-        // holds the last session's (`subscription::sweep_previous_sessions`).
-        crate::subscription::sweep_previous_sessions(&peer, &shared, &peer_id_string);
+            // Before anything of this session subscribes: a durable store still
+            // holds the last session's (`subscription::sweep_previous_sessions`).
+            crate::subscription::sweep_previous_sessions(&peer, &shared, &peer_id_string);
+            Ok::<_, SdkError>((peer, shared, owner_self_cap, owner_capability_hash))
+        })
+        .await;
+        let (peer, shared, owner_self_cap, owner_capability_hash) = booted?;
+        kept.map_err(|e| SdkError::PeerBuild(format!("boot writes not kept: {e}")))?;
         Ok(PeerContext {
             peer,
             shared,

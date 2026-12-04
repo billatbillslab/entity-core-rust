@@ -1,6 +1,9 @@
 //! EXTENSION-RELAY v1.0 unit tests — entity codecs (§3, §4) + handler behavior
 //! (Mode S put/poll/cursor/errors, Mode F ttl/no_route/fallback).
 
+// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+#![allow(clippy::disallowed_methods)]
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -851,9 +854,111 @@ fn inbox_relay_round_trip() {
 struct StaticResolver(Option<InboxRelayData>);
 #[async_trait::async_trait]
 impl InboxRelayResolver for StaticResolver {
-    async fn resolve(&self, _destination: &str) -> Option<InboxRelayData> {
-        self.0.clone()
+    async fn resolve(
+        &self,
+        _destination: &str,
+    ) -> Result<Option<InboxRelayData>, entity_store::StoreError> {
+        Ok(self.0.clone())
     }
+}
+
+/// ⛔ **A route that is held and cannot be read is not a missing route**
+/// (PLAN-2026-11-17-c stage 1). The exact route is unreadable and a `"*"`
+/// default is readable: read with `get`, the exact one was skipped and the
+/// default won, so the message left for `HOP_C`. Now `(500, storage_error)`,
+/// and nothing is forwarded.
+#[tokio::test]
+async fn a_route_that_cannot_be_read_is_a_storage_error_not_a_less_specific_route() {
+    let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    let cs: Arc<dyn ContentStore> = store.clone();
+    let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+    let exact = entity_route::RouteData {
+        match_dest: DEST.into(),
+        action: entity_route::ROUTE_ACTION_FORWARD.into(),
+        via: Some(HOP_B.into()),
+        metric: 0,
+        expires_at: 0,
+    };
+    install_route(&cs, &li, exact.clone());
+    install_route(
+        &cs,
+        &li,
+        entity_route::RouteData {
+            match_dest: entity_route::ROUTE_MATCH_DEFAULT.into(),
+            via: Some(HOP_C.into()),
+            ..exact.clone()
+        },
+    );
+    store.make_unreadable(exact.to_entity().unwrap().content_hash);
+    let req = ForwardRequest {
+        destination: DEST.into(),
+        route: None,
+        next_hop: None,
+        ttl_hops: 4,
+        expires_at: None,
+        envelope_inner: lit_hash(0x27),
+    };
+    let (res, recorded) = forward_recorded_with(&cs, &li, req).await;
+    let code = entity_handler::decode_error_entity(&res.result).and_then(|(c, _)| c);
+    assert_eq!(
+        (res.status, code.as_deref()),
+        (500, Some("storage_error")),
+        "an unreadable route was skipped; forwarded to {:?}",
+        recorded.as_ref().map(|h| &h.next_hop)
+    );
+    assert!(recorded.is_none(), "nothing is forwarded on a failed read");
+}
+
+/// ⛔ **An inbox-relay declaration that is held and cannot be read is not an
+/// absent one.** Driven through `:forward` to an unreachable destination with
+/// the default convention enabled and the TREE resolver: read with `get`, the
+/// declaration was `None`, so the mail was stored at the default namespace
+/// (`queued_fallback`, 200), not where the destination declared. Now
+/// `(500, storage_error)`, and nothing is stored.
+#[tokio::test]
+async fn an_unreadable_inbox_relay_declaration_is_a_storage_error_not_the_default_namespace() {
+    let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    let cs: Arc<dyn ContentStore> = store.clone();
+    let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+    let dest = "z6MkOffline";
+    let decl = InboxRelayData {
+        relays: vec![InboxRelayEntry {
+            relay: PEER.into(),
+            namespace: "custom-inbox".into(),
+            priority: 10,
+        }],
+        expires_at: None,
+    };
+    let decl_hash = cs.put(decl.to_entity().unwrap()).unwrap();
+    li.set(
+        &format!("/{PEER}/{}", crate::inbox_relay_path(dest)),
+        decl_hash,
+    );
+    store.make_unreadable(decl_hash);
+    let resolver =
+        crate::resolver::TreeInboxRelayResolver::new(cs.clone(), li.clone(), PEER.into());
+    let r = relay(&cs, &li).with_inbox_relay_resolver(Arc::new(resolver));
+    let inner = inner_envelope(6);
+    let req = ForwardRequest {
+        destination: dest.into(),
+        route: None,
+        next_hop: Some(dest.into()),
+        ttl_hops: 4,
+        expires_at: None,
+        envelope_inner: inner.content_hash,
+    };
+    let res = r.handle(&forward_ctx(&req, &inner)).await.unwrap();
+    let code = entity_handler::decode_error_entity(&res.result).and_then(|(c, _)| c);
+    assert_eq!(
+        (res.status, code.as_deref()),
+        (500, Some("storage_error")),
+        "a failed read of the declaration fell back to the default namespace"
+    );
+    let stored = li.list(&format!("/{PEER}/system/relay/"));
+    assert!(
+        stored.is_empty(),
+        "nothing is stored on a failed read: {stored:?}"
+    );
 }
 
 #[tokio::test]
@@ -994,7 +1099,13 @@ async fn tree_resolver_returns_verified_declaration() {
     publish_inbox_relay_decl(&cs, &li, &dest_pid, &decl, &dest_kp);
 
     let resolver = TreeInboxRelayResolver::new(cs.clone(), li.clone(), PEER.into());
-    assert_eq!(resolver.resolve(&dest_pid).await, Some(decl));
+    assert_eq!(
+        resolver
+            .resolve(&dest_pid)
+            .await
+            .expect("the declaration reads"),
+        Some(decl)
+    );
 }
 
 #[tokio::test]
@@ -1019,7 +1130,10 @@ async fn tree_resolver_rejects_forged_declaration() {
 
     let resolver = TreeInboxRelayResolver::new(cs.clone(), li.clone(), PEER.into());
     assert_eq!(
-        resolver.resolve(&dest_pid).await,
+        resolver
+            .resolve(&dest_pid)
+            .await
+            .expect("a forged declaration is not a failed read"),
         None,
         "forged decl (signed by a non-destination key) MUST be rejected fail-closed"
     );
@@ -1032,7 +1146,13 @@ async fn tree_resolver_none_when_undeclared() {
     let resolver = TreeInboxRelayResolver::new(cs.clone(), li.clone(), PEER.into());
     // No declaration published → None (the handler then takes the default
     // convention or surfaces no_inbox_relay under the MX-required posture).
-    assert_eq!(resolver.resolve(dest_kp.peer_id().as_str()).await, None);
+    assert_eq!(
+        resolver
+            .resolve(dest_kp.peer_id().as_str())
+            .await
+            .expect("an absent declaration is not a failed read"),
+        None
+    );
 }
 
 // ---------------------------------------------------------------------------

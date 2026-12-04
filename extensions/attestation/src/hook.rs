@@ -45,6 +45,9 @@ impl AttestationIndexHook {
 }
 
 impl SyncTreeHook for AttestationIndexHook {
+    // step 4: a `SyncTreeHook` runs inside the synchronous bind and cannot
+    // wait; the hook reads move to `load` when the write path can.
+    #[allow(clippy::disallowed_methods)]
     fn on_tree_change(
         &self,
         event: &TreeChangeEvent,

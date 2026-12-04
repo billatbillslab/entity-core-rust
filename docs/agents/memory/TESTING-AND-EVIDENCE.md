@@ -1574,3 +1574,25 @@ it. The empty case is usually the defect.
 its own; red with `has()`'s reliance removed). **Grep:** `so the scope has` / `so it has a` in a
 row's comments.
 
+
+## A type change that makes you WRAP a value can wrap the very thing you are replacing (2026-11-18, K-54 (b))
+
+- ⚠ **CANDIDATE.** Moving the pipeline methods off `LocationIndex` broke ~45 test sites that built an engine
+  over a bare index. The mechanical fix is `Unhooked::over(li)` (the old no-hook default, named). Safe where
+  the compiler names a **concrete** bare type (E0277, `MemoryLocationIndex: WritePipeline` not satisfied).
+  **Not safe where it names a type-ERASED one** (E0308, `expected WritePipeline, found LocationIndex`): two of
+  those were a `NotifyingLocationIndex` erased to `Arc<dyn LocationIndex>` (`subscription::chain_error`'s
+  row, `continuation`'s retention row, the one that needs `RetentionEndHook`). Wrapping either would have
+  compiled, dropped every hook, and left the row asserting nothing. **Trace an erased value to its `let`
+  before you wrap it; retype it instead if it is the real thing.** Tool used: an origin tracer over the
+  compiler's `file:line:col`, auto-wrapping E0277 only and stopping on every E0308.
+
+## A step sized by a grep of method NAMES misses the writes that reach the same code by another name (2026-11-18)
+
+- ⚠ **CANDIDATE, second shape of step 1's miss** (step 1 listed five unscoped roads; a sweep found nine).
+  Step 2 was sized as "~60 call sites" of the `_with_context` methods. But on the dispatcher, plain
+  `set`/`remove`/CAS run the hooks too (`set_impl(.., None)`), so ~410 plain writes were pipeline writes under
+  another name, and the plan's target (*a pipeline that does not implement `LocationIndex`*) would have
+  meant retyping all of them. **Size a step by what the code DOES at the seam, not by the names that cross
+  it:** read the implementation of the trait you are splitting before counting its callers. Measured with a
+  grep per method form, recorded in `PLAN-2026-11-18-a` §4.

@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "entity_store::ContentStore::get", reason = "a body read may wait: use `load` (PLAN-2026-11-17-c stage 1)" },
+]

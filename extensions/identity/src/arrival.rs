@@ -48,6 +48,9 @@ impl entity_store::PostMergeHook for IdentityHandler {
         "identity/arrival"
     }
 
+    // step 4: a `PostMergeHook` runs inside the synchronous merge and cannot
+    // wait. A statement whose body fails to read is skipped by this pass.
+    #[allow(clippy::disallowed_methods)]
     fn after_merge(&self, applied: &[(String, Hash)]) {
         let own = self.qualify("");
         let mut publishes: Vec<Hash> = Vec::new();

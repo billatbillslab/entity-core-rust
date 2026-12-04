@@ -14,13 +14,16 @@ pub mod signature;
 pub use signature::{
     any_signature_verifies, entity_at_pointer, identity_for_peer_id, keep_ahead, keep_ahead_via,
     keep_bound_statement, keep_chain, keep_signature, keep_signature_via, keep_with_identity,
-    parse_keep_request, pointer_signature_verifies, pointer_signed_by_peer_id, signature_bytes,
-    signature_verifies, signer_signed, store_kept, verifiable_key_type, verifies_under,
-    verify_keep_request, KeepRefusal, KeepRequest, Kept,
+    load_at_pointer, load_identity_for_peer_id, load_pointer_signed_by_peer_id, parse_keep_request,
+    pointer_signature_verifies, pointer_signed_by_peer_id, signature_bytes, signature_verifies,
+    signer_signed, store_kept, verifiable_key_type, verifies_under, verify_keep_request,
+    KeepRefusal, KeepRequest, Kept,
 };
 /// S-7's *"every operation that revokes writes a marker"* — see [`revoke_marker`].
 pub mod revoke_marker;
-pub use revoke_marker::{earliest_chain_expiry, write_revocation_marker};
+pub use revoke_marker::{
+    earliest_chain_expiry, load_earliest_chain_expiry, write_revocation_marker,
+};
 pub mod issuance_record;
 pub use issuance_record::{
     drop_issuance_record, holds_issuance_record, record_issuance, store_refusal,
@@ -1420,76 +1423,128 @@ pub struct ResolvedHandler {
 ///      `ResolvedHandler`.
 ///
 /// First successful prefix wins (longest-prefix match).
+// step 5 deletes: kept for `dispatch_serve_bound` (`entity-peer`), which runs
+// inside the synchronous `TreeServeBound` callback, and this crate's unit
+// rows. [`load_resolved_handler`] is the waiting form, through the same
+// per-prefix decision.
+#[allow(clippy::disallowed_methods)]
 pub fn resolve_handler(
     handler_path: &str,
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
     registry: &HandlerRegistry,
 ) -> Option<ResolvedHandler> {
-    let segments: Vec<&str> = handler_path.split('/').collect();
-
-    tracing::trace!(handler_path = %handler_path, segments = segments.len(), "resolving handler");
-
-    for i in (1..=segments.len()).rev() {
-        let prefix = segments[..i].join("/");
-        let suffix = if prefix.len() < handler_path.len() {
-            handler_path[prefix.len()..].to_string()
-        } else {
-            String::new()
-        };
-
+    tracing::trace!(handler_path = %handler_path, "resolving handler");
+    for (prefix, suffix) in resolution_prefixes(handler_path) {
         // 1. Tree at this prefix — record the manifest if present and typed correctly.
         let manifest = location_index
             .get(&prefix)
             .and_then(|h| content_store.get(&h))
             .filter(|e| e.entity_type == entity_types::TYPE_HANDLER);
-
-        // 2. Registry at this prefix — compiled implementations.
-        let registered = registry.get(&prefix);
-
-        match (registered, manifest) {
-            (Some(handler), manifest) => {
-                tracing::trace!(
-                    handler_path = %handler_path,
-                    resolved_pattern = %prefix,
-                    suffix = %suffix,
-                    handler_name = %handler.name(),
-                    source = if manifest.is_some() { "tree+registry" } else { "registry" },
-                    "handler resolved"
-                );
-                return Some(ResolvedHandler {
-                    handler: Some(handler),
-                    manifest,
-                    pattern: prefix,
-                    suffix,
-                });
-            }
-            (None, Some(manifest)) => {
-                // Tree-only: no compiled code, but the tree carries a system/handler
-                // entity. Caller routes via manifest.data.expression_path (V7 §6.6).
-                tracing::trace!(
-                    handler_path = %handler_path,
-                    resolved_pattern = %prefix,
-                    suffix = %suffix,
-                    source = "tree-only",
-                    "handler resolved (tree-only manifest)"
-                );
-                return Some(ResolvedHandler {
-                    handler: None,
-                    manifest: Some(manifest),
-                    pattern: prefix,
-                    suffix,
-                });
-            }
-            (None, None) => {
-                // Neither registered nor in tree — keep walking.
-                continue;
-            }
+        if let Some(resolved) = resolution_at(handler_path, prefix, suffix, registry, manifest) {
+            return Some(resolved);
         }
     }
-
     tracing::trace!(handler_path = %handler_path, "no handler found");
     None
+}
+
+/// [`resolve_handler`] through reads that may wait and fail: `Ok(None)` when
+/// no prefix resolves, and ⛔ **`Err` when a manifest at any prefix could not
+/// be READ** — never a prefix with no manifest. Skipping it would resolve a
+/// SHORTER prefix (a different handler), or a compiled handler with no
+/// manifest, whose declared scope then reads as empty. The caller answers
+/// `500 storage_error`.
+pub async fn load_resolved_handler(
+    handler_path: &str,
+    content_store: &dyn ContentStore,
+    location_index: &dyn LocationIndex,
+    registry: &HandlerRegistry,
+) -> Result<Option<ResolvedHandler>, entity_store::StoreError> {
+    tracing::trace!(handler_path = %handler_path, "resolving handler");
+    for (prefix, suffix) in resolution_prefixes(handler_path) {
+        let manifest = match location_index.lookup(&prefix).await? {
+            Some(h) => content_store
+                .load(&h)
+                .await?
+                .filter(|e| e.entity_type == entity_types::TYPE_HANDLER),
+            None => None,
+        };
+        if let Some(resolved) = resolution_at(handler_path, prefix, suffix, registry, manifest) {
+            return Ok(Some(resolved));
+        }
+    }
+    tracing::trace!(handler_path = %handler_path, "no handler found");
+    Ok(None)
+}
+
+/// The prefixes [`resolve_handler`] tries, longest first, each with the URI
+/// suffix after it.
+fn resolution_prefixes(handler_path: &str) -> Vec<(String, String)> {
+    let segments: Vec<&str> = handler_path.split('/').collect();
+    (1..=segments.len())
+        .rev()
+        .map(|i| {
+            let prefix = segments[..i].join("/");
+            let suffix = if prefix.len() < handler_path.len() {
+                handler_path[prefix.len()..].to_string()
+            } else {
+                String::new()
+            };
+            (prefix, suffix)
+        })
+        .collect()
+}
+
+/// The resolution at ONE prefix, given what the tree holds there: the one
+/// statement of §6.6's per-prefix rule, for both forms of the walk.
+fn resolution_at(
+    handler_path: &str,
+    prefix: String,
+    suffix: String,
+    registry: &HandlerRegistry,
+    manifest: Option<Entity>,
+) -> Option<ResolvedHandler> {
+    // 2. Registry at this prefix — compiled implementations.
+    let registered = registry.get(&prefix);
+
+    match (registered, manifest) {
+        (Some(handler), manifest) => {
+            tracing::trace!(
+                handler_path = %handler_path,
+                resolved_pattern = %prefix,
+                suffix = %suffix,
+                handler_name = %handler.name(),
+                source = if manifest.is_some() { "tree+registry" } else { "registry" },
+                "handler resolved"
+            );
+            Some(ResolvedHandler {
+                handler: Some(handler),
+                manifest,
+                pattern: prefix,
+                suffix,
+            })
+        }
+        (None, Some(manifest)) => {
+            // Tree-only: no compiled code, but the tree carries a system/handler
+            // entity. Caller routes via manifest.data.expression_path (V7 §6.6).
+            tracing::trace!(
+                handler_path = %handler_path,
+                resolved_pattern = %prefix,
+                suffix = %suffix,
+                source = "tree-only",
+                "handler resolved (tree-only manifest)"
+            );
+            Some(ResolvedHandler {
+                handler: None,
+                manifest: Some(manifest),
+                pattern: prefix,
+                suffix,
+            })
+        }
+        // Neither registered nor in tree — keep walking.
+        (None, None) => None,
+    }
 }
 
 #[derive(Debug, Error)]
@@ -1663,6 +1718,42 @@ mod tests {
             result.manifest.is_some(),
             "manifest must be carried for entity-native dispatch"
         );
+    }
+
+    /// ⛔ K-41: **a manifest that is held and unreadable is `Err`**, never a
+    /// prefix with no manifest — read as absent, the walk went on to a SHORTER
+    /// prefix and resolved a different handler (here the compiled `system`).
+    #[tokio::test]
+    async fn test_load_resolved_handler_an_unreadable_manifest_is_err_not_a_shorter_prefix() {
+        let reg = HandlerRegistry::new();
+        reg.register(test_handler("system"));
+        let store = entity_store::testing::ColdBodiesStore::new();
+        let index = MemoryLocationIndex::new();
+        let handler_data = entity_ecf::to_ecf(&entity_ecf::cbor_map! {
+            "expression_path" => entity_ecf::text("system/native/expr"),
+            "interface" => entity_ecf::text("system/handler/system/native")
+        });
+        let manifest = Entity::new(entity_types::TYPE_HANDLER, handler_data).unwrap();
+        let hash = store.put(manifest).unwrap();
+        index.set("system/native", hash);
+
+        let control = load_resolved_handler("system/native/x", &store, &index, &reg)
+            .await
+            .expect("control: the manifest reads")
+            .expect("control: it resolves");
+        assert_eq!(
+            control.pattern, "system/native",
+            "control: the longer prefix wins"
+        );
+
+        store.make_unreadable(hash);
+        match load_resolved_handler("system/native/x", &store, &index, &reg).await {
+            Err(_) => {}
+            Ok(r) => panic!(
+                "an unreadable manifest resolved {:?} instead of failing",
+                r.map(|r| r.pattern)
+            ),
+        }
     }
 
     #[test]

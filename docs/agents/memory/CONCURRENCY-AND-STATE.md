@@ -203,7 +203,10 @@ only in the drop guard.
   and a caller could carry a predecessor it never binds and choose whose signatures were kept.
   go's `46467aa` had it too; arch's packet called both seats *"check"*. ⚠ **Never widen a verifier
   either way:** `keep` verifies every signature it stores, and readers judge over bound state
-  only. **Enforcement:** the wrapper half is gated (`core/store/tests/carrying_write_delegation.rs`).
+  only. **Enforcement:** the wrapper half is now structural (K-54 (b), 2026-11-18): the keep
+  methods are `WritePipeline`'s and **required**, so no wrapper can take a silent default; gate
+  `core/store/tests/the_storage_traits_name_no_pipeline_type.rs` (`carrying_write_delegation.rs`
+  retired with it).
   The selection half is `item_34_a_sync_carrying_the_quorum_and_its_chain_keeps_in_any_bind_order`
   (bound U2 → U1 → Q; red with selection from bound state only) and
   `item_42_a_keeper_selects_from_what_the_merge_binds_not_what_it_carries` (U1 carried, not bound
@@ -309,3 +312,51 @@ one_scopes_refusal_is_not_every_scope_in_its_batch,
 a_queued_write_does_not_land_over_a_scope_that_committed_ahead_of_it}`, and
 `tests::a_scoped_dedup_of_an_unflushed_body_is_not_kept_until_that_body_is`. Each was mutated
 red. **Grep:** `durable_through(` reached from a scoped road.
+
+## "A write is visible, then refused by a hook": no such state exists
+
+- ⚠ **CANDIDATE (2026-11-18, K-55).** A Phase-1 consumer **never reverses a binding**
+  (ENTITY-CORE-PROTOCOL, `tree.put` atomicity: *"a Phase 1 consumer's error signal does not
+  reverse the binding update"*). A halt is `207`, binding kept. `PreBindHook` keepers refuse nothing.
+  The only pre-write refusals are path validity and cascade depth (`NotifyingLocationIndex::set_impl`).
+  browser-rust's `-18-b` reasoned from *"refused by a hook"*. The conclusion survived, but on a
+  different reason: Phase 1 is **inline**, so its writes must commit in the binding's scope. **When a
+  packet's argument turns on what a hook can do, check it against that sentence first.**
+
+## A spawned task is a root: it opens its own write scope, or its writes are visible before kept
+
+- ⚠ **CANDIDATE (2026-11-18, step 1 of the store plan), with the gate owed.** The scope is installed
+  per poll and **never follows into a spawned task**. A dispatch is scoped by `make_execute_fn` and
+  the inbound session's dispatch, but a body spawned from one is not. The plan listed five roads; a
+  sweep of every spawn site found four more, and one was a **-K defect**: the responder's handshake
+  (`connection::handle_connection`, always spawned) sent the minted token while its issuance record
+  was still queued on IndexedDB, with no `commit_now` before `write_frame`. Fixed shapes: boot
+  (`PeerContextBuilder::build_async`), the inbox's spawned advance, the local-files watcher, the
+  handshake, a dial and a renew (`remote::{connect_and_pool, get_or_connect, renew_held_grant}`),
+  the subscription delivery worker. **When you add a spawn, or a `pub async fn` the app calls
+  outside a dispatch, wrap its body in `entity_store::scope::run`** (a nested one joins).
+  ⚠ **A row on `scope::unscoped_writes()` proves nothing on native**: only the IndexedDB store
+  counts, and none is built on native, so it reads 0 either way. Use
+  `entity_store::testing::ScopeProbe` (records `scope::current()` per binding write) natively, or a
+  `Deferred` fake that enlists (`the_responder_handshake_is_one_write_scope.rs`). **Owed:** a gate
+  listing every spawn site, each scoped or exempt with a reason. **Grep until then:**
+  `tokio::spawn\|spawn_local\|spawn_task(\|runtime::spawn` outside tests, then read each body.
+- ⚠ **Second shape (K-56, 2026-11-18 (d)): a SYNCHRONOUS PRELUDE before the scope opens is a root
+  too.** Cross-peer subscribe minted its delivery grant (`subscription::mint_delivery_grant`, both
+  sites) in the sync half of the fn, *then* dispatched through `make_execute_fn`'s scope. The
+  dispatch was scoped; the record it depended on was not, and `write_behind`'s commit waits only for
+  unscoped writes the scope **relied on** (K-49), so the token left with its record queued. Fixed:
+  the mint moved inside one `scope::run` that the dispatch joins. Rows:
+  `a_cross_peer_subscribe_keeps_its_token_record_before_the_token_leaves` (SDK, entry point) and
+  `a_scope_that_never_reads_an_unscoped_record_answers_kept_before_it_is` (store; it shows the store
+  is right and the fix belongs at the mint). **Ask of a mint: is the scope that commits before the
+  frame already open when the record is written?** Not yet fixed: `mint_chain_capability` (sync,
+  `pub`, returns the token to the app; no deferred-store caller today), which closes with step 4's
+  awaitable direct writes. ⚠ **Two shapes of one rule, so it is due for ratification, but only with
+  the spawn-site gate as its enforcement point.**
+- ⛔ **A local store refusing the commit before a frame is not a transport error** (found with
+  K-56). `dispatch_raw`'s `commit_now` failure is `PeerError::Storage`, and the remote branch of
+  `make_execute_fn` sent it through the generic arm that **evicts the live connection and demotes
+  the peer to suspect**, returning a bare string that lost `(507, storage_full)`. Now its own arm:
+  `store_refusal_result`, no demote. **Grep before adding a send-side error arm:**
+  `demote_peer_on_transport_error` and check that no `PeerError::Storage` can reach it.

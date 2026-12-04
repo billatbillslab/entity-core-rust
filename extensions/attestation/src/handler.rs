@@ -221,7 +221,7 @@ impl AttestationHandler {
             Ok(e) => e,
             Err(e) => return Ok(error(STATUS_BAD_REQUEST, "encode_failed", &e.to_string())),
         };
-        self.persist(&resource, entity, &att, ctx)
+        self.persist(&resource, entity, &att, ctx).await
     }
 
     // -------------------------------------------------------------------
@@ -285,7 +285,7 @@ impl AttestationHandler {
             Ok(e) => e,
             Err(e) => return Ok(error(STATUS_BAD_REQUEST, "encode_failed", &e.to_string())),
         };
-        self.persist(&resource, entity, &att, ctx)
+        self.persist(&resource, entity, &att, ctx).await
     }
 
     // -------------------------------------------------------------------
@@ -326,7 +326,7 @@ impl AttestationHandler {
             Ok(e) => e,
             Err(e) => return Ok(error(STATUS_BAD_REQUEST, "encode_failed", &e.to_string())),
         };
-        self.persist(&resource, entity, &att, ctx)
+        self.persist(&resource, entity, &att, ctx).await
     }
 
     // -------------------------------------------------------------------
@@ -394,7 +394,7 @@ impl AttestationHandler {
     // Persistence + index maintenance
     // -------------------------------------------------------------------
 
-    fn persist(
+    async fn persist(
         &self,
         resource: &str,
         _entity: Entity,
@@ -411,7 +411,18 @@ impl AttestationHandler {
             Ok(e) => e.content_hash,
             Err(e) => return Ok(error(STATUS_BAD_REQUEST, "store_failed", &e.to_string())),
         };
-        self.keep_entitled_signatures(&att_hash, att, ctx, &window);
+        // ⛔ An attesting identity this peer could not READ is not an absent
+        // one: the create would be answered as kept with its entitled
+        // signature silently dropped. `500`/`507`, nothing bound.
+        if let Err(e) = self
+            .keep_entitled_signatures(&att_hash, att, ctx, &window)
+            .await
+        {
+            return Ok(entity_handler::store_refusal_result(
+                &e,
+                "attestation: the attesting identity",
+            ));
+        }
         match persist_attestation(
             &self.content_store,
             &self.location_index,
@@ -441,24 +452,30 @@ impl AttestationHandler {
     /// (`QuorumHandler::keep_entitled_signatures`). ⚠ This line claimed it
     /// for weeks while QUORUM kept nothing — invisible until item 30 made an
     /// update count only when its signature is found.
-    fn keep_entitled_signatures(
+    ///
+    /// `Err`: the attesting identity is not carried and the store could not
+    /// read it — never answered as *no identity*.
+    async fn keep_entitled_signatures(
         &self,
         att_hash: &Hash,
         att: &AttestationData,
         ctx: &HandlerContext,
         window: &entity_store::Retentions,
-    ) {
-        let Some(identity) = ctx
-            .included
-            .get(&att.attesting)
-            .cloned()
-            .or_else(|| self.content_store.get(&att.attesting))
-        else {
-            return;
+    ) -> Result<(), entity_store::StoreError> {
+        let candidates: Vec<&Entity> =
+            entity_entity::signatures_by_signer(ctx.included.values(), att_hash, &att.attesting);
+        // Nothing carried, nothing to keep: the identity is not read.
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let identity = match ctx.included.get(&att.attesting).cloned() {
+            Some(i) => i,
+            None => match self.content_store.load(&att.attesting).await? {
+                Some(i) => i,
+                None => return Ok(()),
+            },
         };
-        for candidate in
-            entity_entity::signatures_by_signer(ctx.included.values(), att_hash, &att.attesting)
-        {
+        for candidate in candidates {
             let (kept, _effect) = entity_handler::keep_ahead(
                 candidate,
                 &identity,
@@ -470,6 +487,7 @@ impl AttestationHandler {
                 break;
             }
         }
+        Ok(())
     }
 }
 

@@ -77,6 +77,10 @@ pub fn marker_root(local_peer_id: &str) -> String {
 /// content-addressed and may be referenced from anywhere — a reaper that
 /// followed a path removal with a store delete would be a data-loss bug wearing
 /// a GC costume. The tree is the index this obligation is about.
+// step 4: reached from the marker-BIND path (`write_lost_error_marker_ext`,
+// sync) and from `core/peer`'s sync dispatcher collector. A marker that cannot
+// be read is kept, never removed: the reaper removes only what it identified.
+#[allow(clippy::disallowed_methods)]
 pub fn collect_expired_markers(
     content_store: &Arc<dyn ContentStore>,
     location_index: &Arc<dyn LocationIndex>,
@@ -135,6 +139,9 @@ pub fn collect_expired_markers(
 /// `Some(0)` is meaningful and distinct from `None`: it is the operator
 /// explicitly choosing [`RETAIN_MARKERS_FOREVER`], which is why this returns an
 /// `Option` rather than folding "absent" and "zero" together.
+// step 4: the same two sync callers as `collect_expired_markers`. A config that
+// cannot be read yields the working default (advisory, never a precondition).
+#[allow(clippy::disallowed_methods)]
 pub fn retention_from_config(
     content_store: &Arc<dyn ContentStore>,
     location_index: &Arc<dyn LocationIndex>,

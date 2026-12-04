@@ -30,6 +30,65 @@ use entity_store::{ContentStore, LocationIndex};
 use crate::eval::EvalContext;
 use crate::types::*;
 
+/// Run a walk whose resolver is synchronous (the expression walker's,
+/// `check_creator_authority`'s, `collect_authority_chain`'s) over `included`
+/// and what the store holds, with the store read through `load`.
+///
+/// The walk is run, every hash it asked for and did not get is loaded, and it
+/// is run again until it asks for nothing new — the same entities it would
+/// have read with `get`, each read once. ⛔ **A read that fails is `Err`**,
+/// never a sub-expression or a link the walk skipped (K-41). Not held is
+/// `None`, as before.
+async fn load_for_sync_walk<R>(
+    store: &dyn ContentStore,
+    included: &std::collections::HashMap<entity_hash::Hash, Entity>,
+    walk: impl Fn(&dyn Fn(&entity_hash::Hash) -> Option<Entity>) -> R,
+) -> Result<R, entity_store::StoreError> {
+    let mut loaded: std::collections::HashMap<entity_hash::Hash, Entity> =
+        std::collections::HashMap::new();
+    let mut tried: std::collections::HashSet<entity_hash::Hash> = std::collections::HashSet::new();
+    loop {
+        let missed = std::sync::Mutex::new(Vec::<entity_hash::Hash>::new());
+        let result = {
+            let resolve = |h: &entity_hash::Hash| -> Option<Entity> {
+                if let Some(e) = included.get(h).or_else(|| loaded.get(h)) {
+                    return Some(e.clone());
+                }
+                if !tried.contains(h) {
+                    missed.lock().unwrap_or_else(|e| e.into_inner()).push(*h);
+                }
+                None
+            };
+            walk(&resolve)
+        };
+        let missed = missed.into_inner().unwrap_or_else(|e| e.into_inner());
+        if missed.is_empty() {
+            return Ok(result);
+        }
+        for h in missed {
+            if !tried.insert(h) {
+                continue;
+            }
+            if let Some(e) = store.load(&h).await? {
+                loaded.insert(h, e);
+            }
+        }
+    }
+}
+
+/// The entity bound at `qualified`: `Ok(None)` when unbound or not held, `Err`
+/// when the index or the body could not be read (K-41).
+async fn load_bound(
+    location_index: &dyn LocationIndex,
+    content_store: &dyn ContentStore,
+    qualified: &str,
+) -> Result<Option<Entity>, entity_store::StoreError> {
+    let Some(hash) = location_index.lookup(qualified).await? else {
+        return Ok(None);
+    };
+    content_store.load(&hash).await
+}
+
 /// Unwrap a handler result into a ComputeValue.
 ///
 /// compute/result entities are unwrapped to their inner value (the eval handler
@@ -155,7 +214,7 @@ impl ComputeHandler {
         self
     }
 
-    fn handle_eval(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_eval(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         // Path-as-resource (PROPOSAL-PATH-AS-RESOURCE-HYGIENE §3.1, P-COMPUTE-1):
         // the expression path is carried in resource, not params. Single-target
         // URI-only resource shape — anything else is 400 ambiguous_resource.
@@ -180,20 +239,23 @@ impl ComputeHandler {
         // call below is idempotent so it works for both qualified and bare.
         let qualified = eval::qualify_path(&expression_uri, &self.local_peer_id);
 
-        let hash = match self.location_index.get(&qualified) {
-            Some(h) => h,
-            None => {
-                let err = make_error_entity(
-                    "not_found",
-                    &format!("No entity at path: {}", expression_uri),
-                );
-                return Ok(HandlerResult::error(STATUS_NOT_FOUND, err));
+        // ⛔ An expression this peer holds and cannot READ is `500`, never
+        // `404 not_found` (K-41).
+        let expression = match load_bound(
+            self.location_index.as_ref(),
+            self.content_store.as_ref(),
+            &qualified,
+        )
+        .await
+        {
+            Ok(Some(e)) => e,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "system/compute:eval: the expression",
+                ))
             }
-        };
-
-        let expression = match self.content_store.get(&hash) {
-            Some(e) => e,
-            None => {
+            Ok(None) => {
                 let err = make_error_entity(
                     "not_found",
                     &format!("No entity at path: {}", expression_uri),
@@ -287,7 +349,7 @@ impl ComputeHandler {
     /// (`ROUTING-2026-10-01-e`), the second is not an authorization verdict.
     /// Eval-time impure-op denial stays a **200** `compute/error{permission_denied}`
     /// **value** (§3.19c) — a different surface, and the code there is correct.
-    fn handle_install(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_install(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         // §3.3: Installation requires a caller capability — it becomes the
         // installation grant that authorizes all reactive re-evaluation.
         // The capability may be available as a decoded token (caller_capability)
@@ -359,20 +421,21 @@ impl ComputeHandler {
 
         let qualified_root = eval::qualify_path(&root_path, &self.local_peer_id);
 
-        let hash = match self.location_index.get(&qualified_root) {
-            Some(h) => h,
-            None => {
-                let err = make_error_entity(
-                    "not_found",
-                    &format!("No expression at path: {}", root_path),
-                );
-                return Ok(HandlerResult::error(STATUS_NOT_FOUND, err));
+        let expression = match load_bound(
+            self.location_index.as_ref(),
+            self.content_store.as_ref(),
+            &qualified_root,
+        )
+        .await
+        {
+            Ok(Some(e)) => e,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "system/compute:install: the root expression",
+                ))
             }
-        };
-
-        let expression = match self.content_store.get(&hash) {
-            Some(e) => e,
-            None => {
+            Ok(None) => {
                 let err = make_error_entity(
                     "not_found",
                     &format!("No expression at path: {}", root_path),
@@ -389,14 +452,26 @@ impl ComputeHandler {
             return Ok(HandlerResult::error(STATUS_BAD_REQUEST, err));
         }
 
-        // Phase 1: Audit subgraph
+        // Phase 1: Audit subgraph.
+        //
+        // ⛔ A sub-expression this peer holds and cannot READ is `500`, never
+        // skipped: a skipped one is a handler dispatch, a read or a write the
+        // audit never saw, installed under a grant that was never checked
+        // against it (K-41).
         let included = &ctx.included;
-        let auditor = walker::audit_subgraph(
-            &expression,
-            self.content_store.as_ref(),
-            included,
-            Some(&root_path),
-        );
+        let auditor = match load_for_sync_walk(self.content_store.as_ref(), included, |resolve| {
+            walker::audit_subgraph_with(&expression, resolve, Some(&root_path))
+        })
+        .await
+        {
+            Ok(a) => a,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "system/compute:install: the expression graph",
+                ))
+            }
+        };
 
         // F5 install-time enforcement (v3.10): static structural errors collected
         // by the walker (compute/apply with `capability` but no `resource`) are
@@ -432,19 +507,31 @@ impl ComputeHandler {
                     return Ok(HandlerResult::error(STATUS_FORBIDDEN, err));
                 }
             };
-            let cs = self.content_store.clone();
             let included_ref = &ctx.included;
             let mut chains_to_persist: Vec<Vec<Entity>> = Vec::new();
             for cap_hash in &auditor.static_literal_capabilities {
-                let resolve = |h: &entity_hash::Hash| -> Option<Entity> {
-                    included_ref.get(h).cloned().or_else(|| cs.get(h))
+                // ⛔ A link this peer cannot READ is `500`, never `404
+                // chain_unreachable` (K-41).
+                let walked =
+                    load_for_sync_walk(self.content_store.as_ref(), included_ref, |resolve| {
+                        entity_protocol::check_creator_authority(
+                            cap_hash,
+                            &author,
+                            included_ref,
+                            resolve,
+                        )
+                    })
+                    .await;
+                let walked = match walked {
+                    Ok(w) => w,
+                    Err(e) => {
+                        return Ok(entity_handler::store_refusal_result(
+                            &e,
+                            "system/compute:install: a compute/apply.capability chain",
+                        ))
+                    }
                 };
-                let auth_result = match entity_protocol::check_creator_authority(
-                    cap_hash,
-                    &author,
-                    included_ref,
-                    resolve,
-                ) {
+                let auth_result = match walked {
                     Ok(r) => r,
                     Err(_) => {
                         let err = make_error_entity(
@@ -608,9 +695,15 @@ impl ComputeHandler {
             for (hash, path_hint) in &auditor.data_hashes {
                 if let Some(hint_path) = path_hint {
                     let qualified_hint = eval::qualify_path(hint_path, &self.local_peer_id);
-                    let hint_hash = match self.location_index.get(&qualified_hint) {
-                        Some(h) => h,
-                        None => {
+                    let hint_hash = match self.location_index.lookup(&qualified_hint).await {
+                        Ok(Some(h)) => h,
+                        Err(e) => {
+                            return Ok(entity_handler::store_refusal_result(
+                                &e,
+                                "system/compute:install: a lookup/hash path hint",
+                            ))
+                        }
+                        Ok(None) => {
                             let err = make_error_entity(
                                 "not_found",
                                 &format!("No entity at hint path: {}", hint_path),
@@ -732,18 +825,30 @@ impl ComputeHandler {
         let authority = installation_authority(&metadata_entity).ok_or_else(|| {
             HandlerError::Internal("compute install: the subgraph names no authority".into())
         })?;
-        let generation = self.retentions.begin_bound(&qualified_subgraph, &authority);
         let mut kept_chain = static_chains;
         if let Some(leaf) = cap_hash_for_chain {
-            if let Ok(chain) = entity_protocol::collect_authority_chain(&leaf, |h| {
-                ctx.included
-                    .get(h)
-                    .cloned()
-                    .or_else(|| self.content_store.get(h))
-            }) {
+            // ⛔ A link this peer cannot READ is `500`: dropping the chain kept
+            // an installation whose re-evaluation cannot verify (K-41). Read
+            // before the generation begins, so nothing is held on a refusal.
+            let collected =
+                match load_for_sync_walk(self.content_store.as_ref(), &ctx.included, |resolve| {
+                    entity_protocol::collect_authority_chain(&leaf, resolve)
+                })
+                .await
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return Ok(entity_handler::store_refusal_result(
+                            &e,
+                            "system/compute:install: the installation grant's chain",
+                        ))
+                    }
+                };
+            if let Ok(chain) = collected {
                 kept_chain.extend(chain.into_iter().map(|(e, _)| e));
             }
         }
+        let generation = self.retentions.begin_bound(&qualified_subgraph, &authority);
         if let Err(entity_handler::KeepRefusal::Internal(e)) = entity_handler::keep_chain(
             &kept_chain,
             &ctx.included,
@@ -817,7 +922,7 @@ impl ComputeHandler {
         Ok(HandlerResult::ok(result_entity))
     }
 
-    fn handle_uninstall(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_uninstall(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         // Path-as-resource (PROPOSAL-PATH-AS-RESOURCE-HYGIENE §3.1, P-COMPUTE-3):
         // the subgraph path is carried in resource; the
         // `system/compute/uninstall-request` wrapper is eliminated. Params is
@@ -840,17 +945,23 @@ impl ComputeHandler {
         let subgraph_path = EntityUri::strip_peer_prefix(&qualified_resource).to_string();
 
         let qualified = eval::qualify_path(&subgraph_path, &self.local_peer_id);
-        let hash = match self.location_index.get(&qualified) {
-            Some(h) => h,
-            None => {
-                let err = make_error_entity("not_found", "No installed subgraph at path");
-                return Ok(HandlerResult::error(STATUS_NOT_FOUND, err));
+        // ⛔ An installed subgraph this peer cannot READ is `500`, never `404`:
+        // answered as not installed, it went on re-evaluating (K-41).
+        let subgraph = match load_bound(
+            self.location_index.as_ref(),
+            self.content_store.as_ref(),
+            &qualified,
+        )
+        .await
+        {
+            Ok(Some(e)) => e,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "system/compute:uninstall: the subgraph",
+                ))
             }
-        };
-
-        let subgraph = match self.content_store.get(&hash) {
-            Some(e) => e,
-            None => {
+            Ok(None) => {
                 let err = make_error_entity("not_found", "No installed subgraph at path");
                 return Ok(HandlerResult::error(STATUS_NOT_FOUND, err));
             }
@@ -886,9 +997,9 @@ impl ComputeHandler {
 impl Handler for ComputeHandler {
     async fn handle(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         match ctx.operation.as_str() {
-            "eval" => self.handle_eval(ctx),
-            "install" => self.handle_install(ctx),
-            "uninstall" => self.handle_uninstall(ctx),
+            "eval" => self.handle_eval(ctx).await,
+            "install" => self.handle_install(ctx).await,
+            "uninstall" => self.handle_uninstall(ctx).await,
             other => {
                 let err = make_error_entity(
                     "unsupported_operation",
@@ -1009,6 +1120,10 @@ impl Handler for ComputeHandler {
 ///
 /// Returns `Ok(HandlerResult)` for any outcome representable as a handler response;
 /// `Err(HandlerError)` only for infrastructure failures (entity not loadable, etc.).
+// step 5 deletes: kept for `core/peer`'s entity-native dispatch
+// (`connection.rs`), which is synchronous; `dispatch_entity_native_async` is the
+// waiting form.
+#[allow(clippy::disallowed_methods)]
 pub fn dispatch_entity_native(
     expression_path: &str,
     handler_grant: &entity_capability::CapabilityToken,
@@ -1021,27 +1136,99 @@ pub fn dispatch_entity_native(
     let qualified_expr = eval::qualify_path(expression_path, local_peer_id);
     let expr_hash = match location_index.get(&qualified_expr) {
         Some(h) => h,
-        None => {
-            let err = make_error_entity(
-                "handler_expression_missing",
-                &format!("No expression at expression_path: {}", expression_path),
-            );
-            return Ok(HandlerResult::error(STATUS_NOT_FOUND, err));
+        None => return Ok(handler_expression_missing(expression_path)),
+    };
+    let Some(expression) = content_store.get(&expr_hash) else {
+        return Ok(handler_expression_not_held(expression_path));
+    };
+    dispatch_entity_native_over(
+        expression,
+        expression_path,
+        handler_grant,
+        content_store,
+        location_index,
+        local_peer_id,
+        ctx,
+        output_type,
+    )
+}
+
+/// [`dispatch_entity_native`] with the expression read through `load`: an
+/// expression this peer holds and cannot READ is `500 storage_error`, never
+/// `404 handler_expression_missing` (K-41).
+pub async fn dispatch_entity_native_async(
+    expression_path: &str,
+    handler_grant: &entity_capability::CapabilityToken,
+    content_store: Arc<dyn ContentStore>,
+    location_index: Arc<dyn LocationIndex>,
+    local_peer_id: &str,
+    ctx: &HandlerContext,
+    output_type: Option<&str>,
+) -> Result<HandlerResult, HandlerError> {
+    let qualified_expr = eval::qualify_path(expression_path, local_peer_id);
+    let expr_hash = match location_index.lookup(&qualified_expr).await {
+        Ok(Some(h)) => h,
+        Ok(None) => return Ok(handler_expression_missing(expression_path)),
+        Err(e) => {
+            return Ok(entity_handler::store_refusal_result(
+                &e,
+                "entity-native dispatch: the handler expression",
+            ))
         }
     };
-    let expression = match content_store.get(&expr_hash) {
-        Some(e) => e,
-        None => {
-            let err = make_error_entity(
-                "handler_expression_missing",
-                &format!(
-                    "Expression entity missing in content store: {}",
-                    expression_path
-                ),
-            );
-            return Ok(HandlerResult::error(STATUS_NOT_FOUND, err));
+    let expression = match content_store.load(&expr_hash).await {
+        Ok(Some(e)) => e,
+        Ok(None) => return Ok(handler_expression_not_held(expression_path)),
+        Err(e) => {
+            return Ok(entity_handler::store_refusal_result(
+                &e,
+                "entity-native dispatch: the handler expression",
+            ))
         }
     };
+    dispatch_entity_native_over(
+        expression,
+        expression_path,
+        handler_grant,
+        content_store,
+        location_index,
+        local_peer_id,
+        ctx,
+        output_type,
+    )
+}
+
+fn handler_expression_missing(expression_path: &str) -> HandlerResult {
+    let err = make_error_entity(
+        "handler_expression_missing",
+        &format!("No expression at expression_path: {}", expression_path),
+    );
+    HandlerResult::error(STATUS_NOT_FOUND, err)
+}
+
+fn handler_expression_not_held(expression_path: &str) -> HandlerResult {
+    let err = make_error_entity(
+        "handler_expression_missing",
+        &format!(
+            "Expression entity missing in content store: {}",
+            expression_path
+        ),
+    );
+    HandlerResult::error(STATUS_NOT_FOUND, err)
+}
+
+/// The body of [`dispatch_entity_native`] once the expression is read.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_entity_native_over(
+    expression: Entity,
+    expression_path: &str,
+    handler_grant: &entity_capability::CapabilityToken,
+    content_store: Arc<dyn ContentStore>,
+    location_index: Arc<dyn LocationIndex>,
+    local_peer_id: &str,
+    ctx: &HandlerContext,
+    output_type: Option<&str>,
+) -> Result<HandlerResult, HandlerError> {
     if !is_compute_expression(&expression) {
         let err = make_error_entity(
             "invalid_expression",
@@ -1393,7 +1580,20 @@ fn make_error_entity(code: &str, message: &str) -> Entity {
 
 #[cfg(test)]
 mod entity_native_tests {
+    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    #![allow(clippy::disallowed_methods)]
     use super::*;
+
+    /// The handler's operations wait now (PLAN-2026-11-18-a step 3). A
+    /// multi-thread runtime: an `apply` dispatch is `block_in_place`.
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
     use entity_store::{ContentStore, LocationIndex, MemoryContentStore, MemoryLocationIndex};
     use std::collections::HashMap;
 
@@ -1573,6 +1773,50 @@ mod entity_native_tests {
         assert_eq!(code.as_deref(), Some("handler_expression_missing"));
     }
 
+    /// ⛔ The waiting form: a handler expression this peer holds and cannot
+    /// read is `(500, storage_error)`, never `404 handler_expression_missing`;
+    /// an unbound one is still the `404` (the control).
+    #[test]
+    fn dispatch_entity_native_async_answers_an_unreadable_expression_storage_error() {
+        let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let cs: Arc<dyn ContentStore> = store.clone();
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let expr = Entity::new(
+            "compute/literal",
+            entity_ecf::to_ecf(&entity_ecf::cbor_map! { "value" => entity_ecf::integer(7) }),
+        )
+        .unwrap();
+        let h = cs.put(expr).unwrap();
+        li.set(&format!("/{}/app/echo/expr", TEST_PID), h);
+        store.make_unreadable(h);
+        let grant = wildcard_grant();
+        let ctx = make_handler_context("run");
+        let run = |path: &'static str| {
+            block_on(dispatch_entity_native_async(
+                path,
+                &grant,
+                cs.clone(),
+                li.clone(),
+                TEST_PID,
+                &ctx,
+                None,
+            ))
+            .expect("dispatch ok")
+        };
+        let code =
+            |r: &HandlerResult| entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c);
+        let r = run("app/echo/expr");
+        assert_eq!(
+            (r.status, code(&r).as_deref()),
+            (500, Some("storage_error"))
+        );
+        let r = run("app/echo/missing");
+        assert_eq!(
+            (r.status, code(&r).as_deref()),
+            (STATUS_NOT_FOUND, Some("handler_expression_missing"))
+        );
+    }
+
     #[test]
     fn test_dispatch_entity_native_non_compute_expression_returns_400() {
         let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
@@ -1691,7 +1935,7 @@ mod entity_native_tests {
             exclude: vec![],
         });
 
-        let result = handler.handle_eval(&ctx).expect("handle_eval ok");
+        let result = block_on(handler.handle_eval(&ctx)).expect("handle_eval ok");
         assert_eq!(
             result.status, 200,
             "evaluated compute/error must surface at 200"
@@ -1753,9 +1997,9 @@ mod entity_native_tests {
                 let mut ctx = make_handler_context(op);
                 ctx.resource_target = rt;
                 let r = match op {
-                    "eval" => handler.handle_eval(&ctx),
-                    "install" => handler.handle_install(&ctx),
-                    _ => handler.handle_uninstall(&ctx),
+                    "eval" => block_on(handler.handle_eval(&ctx)),
+                    "install" => block_on(handler.handle_install(&ctx)),
+                    _ => block_on(handler.handle_uninstall(&ctx)),
                 }
                 .expect("handler returns a response");
                 assert_eq!(r.status, 400, "{op} / {label}");
@@ -1951,8 +2195,7 @@ mod entity_native_tests {
 
         // (a) POSITIVE CONTROL — both authorities cover the read and the
         // result write. Without this row the file asserts only refusals.
-        let ok = handler
-            .handle_install(&ctx_for(vec!["/*/*".into()]))
+        let ok = block_on(handler.handle_install(&ctx_for(vec!["/*/*".into()])))
             .expect("handle_install returns");
         assert_eq!(
             ok.status, 200,
@@ -1965,8 +2208,7 @@ mod entity_native_tests {
         let mut no_bound = ctx_for(vec!["/*/*".into()]);
         no_bound.serve_bound = None;
         assert_eq!(
-            handler
-                .handle_install(&no_bound)
+            block_on(handler.handle_install(&no_bound))
                 .expect("handle_install returns")
                 .status,
             403,
@@ -1977,9 +2219,9 @@ mod entity_native_tests {
         // (c) THE DISCRIMINATOR — the installer covers `app/src/doc`, compute's
         // declared reach does not. A peer that checks only the caller's
         // capability answers 200 here.
-        let refused = handler
-            .handle_install(&ctx_for(vec![format!("/{}/other/*", TEST_PID)]))
-            .expect("handle_install returns");
+        let refused =
+            block_on(handler.handle_install(&ctx_for(vec![format!("/{}/other/*", TEST_PID)])))
+                .expect("handle_install returns");
         assert_eq!(
             refused.status, 403,
             "the serve bound does not cover the read the installed expression \
@@ -1994,6 +2236,190 @@ mod entity_native_tests {
             "and it is the CALLER's code, not the handler's: §6.8 gives the \
              principal half and the ceiling half the same refusal, because \
              naming the ceiling would leak the handler's declared reach"
+        );
+    }
+
+    fn pair(r: &HandlerResult) -> (u32, Option<String>) {
+        (
+            r.status,
+            entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c),
+        )
+    }
+
+    /// ⛔ **A sub-expression this peer holds and cannot read is not one the
+    /// audit may skip** (PLAN-2026-11-18-a step 3, K-41). The root adds a
+    /// literal to a `compute/lookup/tree` of `app/secret/doc`, a read compute's
+    /// serve bound does not cover. Readable, the audit sees the read and the
+    /// install is `403 capability_denied` (the control). Read with `get`, the
+    /// unreadable lookup was skipped, the audit saw no read, and the install
+    /// was `200` — a standing grant over a read nobody checked. Now
+    /// `(500, storage_error)`, and nothing is installed.
+    #[test]
+    fn an_unreadable_sub_expression_at_install_is_a_storage_error_not_an_unaudited_install() {
+        let granter_entity =
+            entity_crypto::peer_entity_from_components(&[0x11u8; 32]).expect("peer entity");
+        let granter_hash = granter_entity.content_hash;
+        let entry = |handlers: Vec<String>, ops: Vec<String>, resources: Vec<String>| {
+            entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::new(handlers),
+                resources: entity_capability::PathScope::new(resources),
+                operations: entity_capability::IdScope::new(ops),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            }
+        };
+        let installer = entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: vec![
+                entry(
+                    vec!["system/compute".into()],
+                    vec!["install".into()],
+                    vec!["app/work/installed".into()],
+                ),
+                entry(
+                    vec!["system/tree".into()],
+                    vec!["get".into(), "put".into()],
+                    vec!["/*/*".into()],
+                ),
+            ],
+            granter: entity_capability::Granter::Single(granter_hash),
+            grantee: Hash::compute("test", b"grantee"),
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+        };
+        let secret = Entity::new(
+            "compute/lookup/tree",
+            entity_ecf::to_ecf(&entity_ecf::cbor_map! {
+                "path" => entity_ecf::text("app/secret/doc")
+            }),
+        )
+        .unwrap();
+        let one = Entity::new(
+            "compute/literal",
+            entity_ecf::to_ecf(&entity_ecf::cbor_map! { "value" => entity_ecf::integer(1) }),
+        )
+        .unwrap();
+        let root = Entity::new(
+            "compute/arithmetic",
+            entity_ecf::to_ecf(&entity_ecf::cbor_map! {
+                "left" => Value::Bytes(secret.content_hash.to_bytes().to_vec()),
+                "op" => entity_ecf::text("add"),
+                "right" => Value::Bytes(one.content_hash.to_bytes().to_vec())
+            }),
+        )
+        .unwrap();
+
+        for unreadable in [false, true] {
+            let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
+            let cs: Arc<dyn ContentStore> = store.clone();
+            let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+            cs.put(secret.clone()).unwrap();
+            cs.put(one.clone()).unwrap();
+            li.set(
+                &format!("/{}/app/work/installed", TEST_PID),
+                cs.put(root.clone()).unwrap(),
+            );
+            if unreadable {
+                store.make_unreadable(secret.content_hash);
+            }
+            let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string());
+            let mut ctx = make_handler_context("install");
+            ctx.resource_target = Some(entity_capability::ResourceTarget {
+                targets: vec!["app/work/installed".to_string()],
+                exclude: vec![],
+            });
+            ctx.caller_capability = Some(installer.clone());
+            ctx.included.insert(granter_hash, granter_entity.clone());
+            // compute's reach covers its result write, not `app/secret/*`.
+            ctx.serve_bound = Some(entity_capability::ServeBound::for_handler(
+                Some(vec![entry(
+                    vec!["system/tree".into()],
+                    vec!["get".into(), "put".into()],
+                    vec![format!("/{}/app/work/*", TEST_PID)],
+                )]),
+                &wildcard_grant(),
+            ));
+            let r = block_on(handler.handle_install(&ctx)).unwrap();
+            if unreadable {
+                assert_eq!(
+                    pair(&r),
+                    (500, Some("storage_error".into())),
+                    "an unreadable sub-expression was skipped by the audit"
+                );
+                assert!(
+                    li.list(&format!("/{}/system/compute/processes/", TEST_PID))
+                        .is_empty(),
+                    "nothing is installed on a failed read"
+                );
+            } else {
+                assert_eq!(
+                    pair(&r),
+                    (403, Some("capability_denied".into())),
+                    "control: the audit sees the uncovered read"
+                );
+            }
+        }
+    }
+
+    /// ⛔ `eval` of an expression this peer holds and cannot read: `404
+    /// not_found` with `get`. Now `(500, storage_error)`.
+    #[test]
+    fn evaluating_an_unreadable_expression_is_a_storage_error_not_not_found() {
+        let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let cs: Arc<dyn ContentStore> = store.clone();
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let expr = Entity::new(
+            "compute/literal",
+            entity_ecf::to_ecf(&entity_ecf::cbor_map! { "value" => entity_ecf::integer(7) }),
+        )
+        .unwrap();
+        let h = cs.put(expr).unwrap();
+        li.set(&format!("/{}/app/expr", TEST_PID), h);
+        store.make_unreadable(h);
+        let handler = ComputeHandler::new(cs, li, TEST_PID.to_string());
+        let mut ctx = make_handler_context("eval");
+        ctx.resource_target = Some(entity_capability::ResourceTarget {
+            targets: vec!["app/expr".to_string()],
+            exclude: vec![],
+        });
+        let r = block_on(handler.handle_eval(&ctx)).unwrap();
+        assert_eq!(pair(&r), (500, Some("storage_error".into())));
+    }
+
+    /// ⛔ `uninstall` of a subgraph this peer holds and cannot read: `404
+    /// not_found` with `get`, and the subgraph stayed installed while the
+    /// caller was told there was none. Now `(500, storage_error)`.
+    #[test]
+    fn uninstalling_an_unreadable_subgraph_is_a_storage_error_not_not_found() {
+        let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let cs: Arc<dyn ContentStore> = store.clone();
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let subgraph = Entity::new(
+            TYPE_SUBGRAPH,
+            entity_ecf::to_ecf(&entity_ecf::cbor_map! { "status" => entity_ecf::text("active") }),
+        )
+        .unwrap();
+        let h = cs.put(subgraph).unwrap();
+        let path = format!("/{}/system/compute/processes/x", TEST_PID);
+        li.set(&path, h);
+        store.make_unreadable(h);
+        let handler = ComputeHandler::new(cs, li.clone(), TEST_PID.to_string());
+        let mut ctx = make_handler_context("uninstall");
+        ctx.resource_target = Some(entity_capability::ResourceTarget {
+            targets: vec!["system/compute/processes/x".to_string()],
+            exclude: vec![],
+        });
+        let r = block_on(handler.handle_uninstall(&ctx)).unwrap();
+        assert_eq!(pair(&r), (500, Some("storage_error".into())));
+        assert_eq!(
+            li.get(&path),
+            Some(h),
+            "nothing is unbound on a failed read"
         );
     }
 
@@ -2081,7 +2507,7 @@ mod entity_native_tests {
             )]),
             &wildcard_grant(),
         ));
-        assert_eq!(handler.handle_install(&ctx).unwrap().status, 200);
+        assert_eq!(block_on(handler.handle_install(&ctx)).unwrap().status, 200);
 
         let keep = || {
             entity_handler::keep_with_identity(
@@ -2105,7 +2531,7 @@ mod entity_native_tests {
             targets: vec![subgraph],
             exclude: vec![],
         });
-        assert_eq!(handler.handle_uninstall(&un).unwrap().status, 200);
+        assert_eq!(block_on(handler.handle_uninstall(&un)).unwrap().status, 200);
         assert_eq!(
             keep().unwrap_err(),
             entity_handler::KeepRefusal::TargetNotHeld,
@@ -2228,7 +2654,7 @@ mod entity_native_tests {
                 None,
                 &wildcard_grant(),
             ));
-            let r = self.handler.handle_install(&ctx).unwrap();
+            let r = block_on(self.handler.handle_install(&ctx)).unwrap();
             assert_eq!(r.status, 200, "the install answers 200");
             let d = decode_data(&r.result).unwrap();
             format!("/{}/{}", TEST_PID, data_str(&d, "subgraph_path").unwrap())
@@ -2384,9 +2810,7 @@ mod entity_native_tests {
         let mut ctx = make_handler_context("install");
         ctx.resource_target = Some(resource.clone());
         ctx.caller_capability = Some(uncovering);
-        let result = handler
-            .handle_install(&ctx)
-            .expect("handle_install returns");
+        let result = block_on(handler.handle_install(&ctx)).expect("handle_install returns");
         assert_eq!(
             result.status, 403,
             "an uncovered caller at install is refused"
@@ -2409,9 +2833,7 @@ mod entity_native_tests {
         ctx.resource_target = Some(resource);
         ctx.caller_capability = None;
         ctx.capability_hash = None;
-        let result = handler
-            .handle_install(&ctx)
-            .expect("handle_install returns");
+        let result = block_on(handler.handle_install(&ctx)).expect("handle_install returns");
         assert_eq!(
             result.status, 403,
             "fail CLOSED on an absent capability — arch confirmed this half is \
@@ -2485,7 +2907,7 @@ mod entity_native_tests {
         });
         ctx.caller_capability = Some(narrow_cap);
 
-        let result = handler.handle_eval(&ctx).expect("handle_eval ok");
+        let result = block_on(handler.handle_eval(&ctx)).expect("handle_eval ok");
         assert_eq!(
             result.status, 200,
             "impure-op permission_denied during eval MUST surface at 200 \

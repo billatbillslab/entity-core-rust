@@ -1,6 +1,10 @@
 //! Test doubles for the content store. Behind the `testing` feature; never in a
 //! shipped build.
 
+// Test doubles keep `ContentStore::get` until step 5 deletes it: each one
+// implements the synchronous read it is a double for (PLAN-2026-11-18-a step 3).
+#![allow(clippy::disallowed_methods)]
+
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -116,6 +120,93 @@ impl ContentStore for ColdBodiesStore {
 
     fn len(&self) -> usize {
         self.inner.len()
+    }
+}
+
+/// A location index that records **which write scope each binding write was
+/// made in** (`crate::scope::current()`), `None` for a write made in none.
+///
+/// The instrument for an unscoped road on any target. `scope::unscoped_writes`
+/// counts only what a deferred store takes, and no deferred store is built on
+/// native, so a native row reading it reads 0 whether the road is scoped or
+/// not. This probe sits at the bottom of the stack, under any notifying
+/// wrapper: the context-carrying and CAS forms all reach `set` / `remove` here
+/// through their defaults, so it sees every binding write.
+#[derive(Default)]
+pub struct ScopeProbe {
+    inner: crate::MemoryLocationIndex,
+    writes: Mutex<Vec<(String, Option<crate::scope::ScopeId>)>>,
+}
+
+impl ScopeProbe {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Every `set` and `remove` so far, in order: the path and its scope.
+    pub fn writes(&self) -> Vec<(String, Option<crate::scope::ScopeId>)> {
+        self.writes.lock().unwrap().clone()
+    }
+
+    /// The paths written outside any scope. A scoped road's row asserts none.
+    pub fn unscoped(&self) -> Vec<String> {
+        self.writes()
+            .into_iter()
+            .filter(|(_, s)| s.is_none())
+            .map(|(p, _)| p)
+            .collect()
+    }
+
+    fn note(&self, path: &str) {
+        self.writes
+            .lock()
+            .unwrap()
+            .push((path.to_string(), crate::scope::current()));
+    }
+}
+
+impl crate::LocationIndex for ScopeProbe {
+    fn set(&self, path: &str, hash: Hash) {
+        self.note(path);
+        self.inner.set(path, hash);
+    }
+
+    fn get(&self, path: &str) -> Option<Hash> {
+        self.inner.get(path)
+    }
+
+    fn has(&self, path: &str) -> bool {
+        self.inner.has(path)
+    }
+
+    fn remove(&self, path: &str) -> Option<Hash> {
+        self.note(path);
+        self.inner.remove(path)
+    }
+
+    fn list(&self, prefix: &str) -> Vec<crate::LocationEntry> {
+        self.inner.list(prefix)
+    }
+
+    fn len_prefix(&self, prefix: &str) -> usize {
+        self.inner.len_prefix(prefix)
+    }
+
+    fn lookup<'a>(&'a self, path: &'a str) -> crate::IndexFuture<'a, Option<Hash>> {
+        self.inner.lookup(path)
+    }
+
+    fn probe<'a>(&'a self, path: &'a str) -> crate::IndexFuture<'a, bool> {
+        self.inner.probe(path)
+    }
+
+    fn scan<'a>(
+        &'a self,
+        prefix: &'a str,
+        after: Option<&'a str>,
+        limit: usize,
+    ) -> crate::IndexFuture<'a, crate::ScanPage> {
+        self.inner.scan(prefix, after, limit)
     }
 }
 

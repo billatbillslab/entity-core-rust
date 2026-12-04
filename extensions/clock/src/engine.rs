@@ -9,8 +9,8 @@ use std::sync::{Arc, RwLock};
 use entity_entity::Entity;
 use entity_hash::Hash;
 use entity_store::{
-    ClockHlc, ClockLogical, ClockState, ContentStore, ExecutionContext, LocationIndex,
-    SyncTreeHook, TreeChangeEvent,
+    ClockHlc, ClockLogical, ClockState, ContentStore, ExecutionContext, SyncTreeHook,
+    TreeChangeEvent,
 };
 
 use crate::{
@@ -53,7 +53,7 @@ pub const MAX_HLC_DRIFT_MS: u64 = 60000;
 /// The clock engine that advances clock state on tree writes.
 pub struct ClockEngine {
     content_store: Arc<dyn ContentStore>,
-    location_index: Arc<dyn LocationIndex>,
+    location_index: Arc<dyn entity_store::WritePipeline>,
     local_peer_id: Hash,
     local_peer_id_str: String,
     /// Pre-computed self-guard prefix to avoid format! allocation per event.
@@ -73,7 +73,7 @@ pub struct ClockEngine {
 impl ClockEngine {
     pub fn new(
         content_store: Arc<dyn ContentStore>,
-        location_index: Arc<dyn LocationIndex>,
+        location_index: Arc<dyn entity_store::WritePipeline>,
         local_peer_id: Hash,
         local_peer_id_str: String,
     ) -> Self {
@@ -281,6 +281,10 @@ impl ClockEngine {
         }
     }
 
+    // step 4: the clock engine advances inside its `SyncTreeHook`, on the
+    // synchronous write path. ⚠ A state that fails to read restarts from zero
+    // here (a counter regression) until this read can wait and halt.
+    #[allow(clippy::disallowed_methods)]
     fn read_logical_counter(&self) -> u64 {
         let path = format!("/{}/system/clock/logical", self.local_peer_id_str);
         let hash = match self.location_index.get(&path) {
@@ -336,6 +340,10 @@ impl ClockEngine {
         self.store_vector(&entries);
     }
 
+    // step 4: the clock engine advances inside its `SyncTreeHook`, on the
+    // synchronous write path. ⚠ A state that fails to read restarts from zero
+    // here (a counter regression) until this read can wait and halt.
+    #[allow(clippy::disallowed_methods)]
     fn read_vector_entries(&self) -> HashMap<String, u64> {
         let path = format!("/{}/system/clock/vector", self.local_peer_id_str);
         let hash = match self.location_index.get(&path) {
@@ -378,6 +386,10 @@ impl ClockEngine {
         self.store_hlc(&new_hlc);
     }
 
+    // step 4: the clock engine advances inside its `SyncTreeHook`, on the
+    // synchronous write path. ⚠ A state that fails to read restarts from zero
+    // here (a counter regression) until this read can wait and halt.
+    #[allow(clippy::disallowed_methods)]
     fn read_hlc(&self) -> HlcValue {
         let path = format!("/{}/system/clock/hlc", self.local_peer_id_str);
         let hash = match self.location_index.get(&path) {
@@ -479,6 +491,7 @@ fn hlc_local_event(current: &HlcValue, local_peer_id: &Hash) -> HlcValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use entity_store::LocationIndex;
     use entity_store::{ChangeType, MemoryContentStore, MemoryLocationIndex};
 
     fn test_peer_id_str() -> String {
@@ -496,7 +509,7 @@ mod tests {
         let peer_id_str = test_peer_id_str();
         let engine = Arc::new(ClockEngine::new(
             store.clone(),
-            index.clone(),
+            entity_store::Unhooked::over(index.clone()),
             peer_id,
             peer_id_str,
         ));

@@ -150,6 +150,10 @@ time. Give each tree its own caches on the command line (both are `:=`, so the o
 wins), with a copied registry so no network is needed:
 `cp -a ~/.cache/cargo-entity-core-rust ~/.cache/<tree>-registry` then
 `make check CARGO_CACHE=$HOME/.cache/<tree>-registry TARGET_CACHE=$HOME/.cache/<tree>-target`.
+⚠ **Separate caches do not help with ONE tree mounted twice**: the source mount (`$(CURDIR):/work:Z`)
+is relabelled too (2026-11-18: a scratch-target `cargo test` beside a running `make test` failed
+both, every time). **One container per tree at a time**: while a gate runs in the background,
+do host-only work.
 
 ---
 
@@ -218,3 +222,33 @@ fake), and that is all `make test` sees of them.
 
 Provenance: `PLAN-2026-11-17-a` W-A4, after 26 store commits landed with these lanes in the
 `Makefile` and in no doc.
+
+## An "unused import" from `cargo check --all-targets` can be used by the TEST build (2026-11-18)
+
+- A `use entity_store::{.., LocationIndex}` reported unused names the **library** target; the file's
+  `#[cfg(test)] mod tests { use super::*; .. }` still used it. Removing it broke `make test` and `make lint`
+  across seven crates. **Move the import into the test module** (`use entity_store::LocationIndex;`) rather
+  than deleting it, then re-run `cargo check --all-targets` **before** the gate: the warning is per target,
+  and the fix for one target is a break for the other.
+
+## A workspace `clippy.toml` rule reaches `bindings/godot`, and the native census does not (2026-11-18)
+
+- `clippy.toml`'s `disallowed-methods` (step 3's lock on `ContentStore::get`) applies to every package clippy
+  runs on, and `make godot` runs clippy on `bindings/godot`, which is outside `default-members`. The census
+  (`cargo clippy --all-targets`, default members) never saw its three sites, so the rule went in green on
+  `make lint` and red on `make godot`. **A lint rule added at the workspace root owes every clippy lane in the
+  Makefile, not just `lint`:** `lint`, `clippy-wasm` and `godot`.
+
+## Splitting a migration across parallel worktrees (2026-11-18, step 3)
+
+**Symptom:** a parallel agent's branch is based on an old commit, or every agent's gate is green and the merge is red.
+
+**Mechanism.** (1) An agent worktree was created at an old release commit, not at `dev`'s tip. All three agents
+found this only because their brief named the base SHA. **Name the base SHA in the brief, and tell the agent to
+verify it before the first edit.** (2) A source-scanning gate over the whole workspace (`status_code_vocabulary.rs`,
+the `*_sites.rs` gates) judges the **union** of the branches, which no agent ever built. One agent's test tuple
+`(STATUS_OK, "fast_forward")` read as an emitted code only once merged. **Each agent gets its own caches**
+(`CARGO_CACHE`/`TARGET_CACHE` copies), **its own crates and a disjoint `core/*` rule** (add a sibling, never change a
+shared signature), and **the full gate runs once, on the merge, before anything is pushed.** While agent worktrees
+live under `.claude/worktrees/` in this tree, no container may mount the main tree (`:Z` relabels them too).
+**Enforcement:** the full gate on the merge commit. There is no check for the base SHA; it is a brief line.

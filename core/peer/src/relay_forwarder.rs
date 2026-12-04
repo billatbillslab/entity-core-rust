@@ -129,13 +129,13 @@ impl PeerRelayForwarder {
 /// authority — which is what PD-2's scope test asks. Gating one and not the
 /// other would leave the last hop ungated, which is the hop that touches the
 /// destination.
-fn hop_authorized(
+async fn hop_authorized(
     ctx: &ForwardCtx<'_>,
     gate: &crate::connection::OutboundGate<'_>,
     local_peer_id: &str,
     handler_pattern: &str,
     operation: &str,
-) -> bool {
+) -> Result<bool, entity_store::StoreError> {
     crate::connection::outbound_sub_dispatch_authorized(
         gate,
         // ⛔ **`Handler`, never `PeerRoot`** (§1.4's provenance test: *"does
@@ -161,6 +161,7 @@ fn hop_authorized(
         None,
         local_peer_id,
     )
+    .await
 }
 
 /// The `code` a refusal's `result` carries (§3.3's error shape), or `None`.
@@ -250,7 +251,21 @@ impl RelayForwarder for PeerRelayForwarder {
         // handler of ours, so it is gated on the same relay pattern that
         // authorizes the operation being performed.
         let (pattern, operation) = ("system/relay", "forward");
-        if !hop_authorized(&ctx, &gate, &self.local_peer_id, pattern, operation) {
+        // ⛔ A standing credential this peer could not READ is `500
+        // storage_error`, never the `403` below for a grant that is held.
+        let authorized =
+            match hop_authorized(&ctx, &gate, &self.local_peer_id, pattern, operation).await {
+                Ok(authorized) => authorized,
+                Err(e) => {
+                    let (status, code) = entity_handler::store_refusal(&e);
+                    return ForwardOutcome::Refused {
+                        status,
+                        code: code.to_string(),
+                        message: format!("relay hop: the standing credential: {e}"),
+                    };
+                }
+            };
+        if !authorized {
             tracing::warn!(
                 next_hop = %ctx.next_hop,
                 destination = %ctx.destination,
@@ -442,6 +457,18 @@ mod tests {
     use super::*;
     use entity_store::{MemoryContentStore, MemoryLocationIndex};
 
+    /// Poll a future once: every store these rows build answers without waiting.
+    fn now<F: std::future::Future>(f: F) -> F::Output {
+        let mut f = std::pin::pin!(f);
+        match f
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        {
+            std::task::Poll::Ready(v) => v,
+            std::task::Poll::Pending => panic!("a memory store's read pended"),
+        }
+    }
+
     fn grant_entry(handlers: &[&str], operations: &[&str]) -> entity_capability::GrantEntry {
         entity_capability::GrantEntry {
             readable: true,
@@ -526,7 +553,14 @@ mod tests {
                     inner: &inner,
                     handler_grant: grant,
                 };
-                hop_authorized(&ctx, &gate, local, "system/relay", "forward")
+                now(hop_authorized(
+                    &ctx,
+                    &gate,
+                    local,
+                    "system/relay",
+                    "forward",
+                ))
+                .expect("a memory store reads")
             };
 
         for terminal in [false, true] {

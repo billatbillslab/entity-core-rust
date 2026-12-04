@@ -43,3 +43,9 @@ entity-shell.workspace = true
 ciborium.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 cbor-diag = "0.1"
+
+# ⛔ PLAN-2026-11-17-c stage 1: `ContentStore::get` is disallowed (`clippy.toml`; a body read may wait, so it
+# is `load`). This crate is NOT migrated yet. Migrating it deletes these two lines, and `make godot`'s clippy
+# then keeps it migrated. ⚠ Outside `default-members`: only `make godot` lints it.
+[lints.clippy]
+disallowed_methods = "allow"

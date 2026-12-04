@@ -198,6 +198,8 @@ pub(crate) fn load_scope(
 /// Resolve a scope-related hash via envelope-included first, content store
 /// second (v3.19b N6 + the §4.2 tier-1 envelope-included path for the deferred
 /// N7 cross-peer arrival).
+// step 4: the evaluator is synchronous (a trampoline under `stacker`) and is reached from the engine's `SyncTreeHook`.
+#[allow(clippy::disallowed_methods)]
 fn resolve_scope_entity(hash: &Hash, ctx: &EvalContext<'_>) -> Option<Entity> {
     if let Some(e) = ctx.included.get(hash) {
         return Some(e.clone());

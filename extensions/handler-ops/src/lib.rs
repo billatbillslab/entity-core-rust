@@ -106,7 +106,7 @@ impl HandlersHandler {
         retentions
     }
 
-    fn handle_register(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_register(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         // Path-as-resource (PROPOSAL-PATH-AS-RESOURCE-HYGIENE §3.4, P-V7-1):
         // resource = `system/handler/{pattern}`. Pattern is derived from the
         // resource path; manifest.pattern (if present) MUST agree.
@@ -200,9 +200,31 @@ impl HandlersHandler {
         }
 
         // Refuse to clobber an existing registration. Caller should unregister first.
+        //
+        // ⛔ A registration this peer cannot READ is not an absent one: reading
+        // it as absent overwrote a handler that is bound here. `500`, nothing
+        // written (K-41).
         let qualified_pattern = self.qualify(&pattern);
-        if let Some(existing) = self.location_index.get(&qualified_pattern) {
-            if let Some(ent) = self.content_store.get(&existing) {
+        let existing = match self.location_index.lookup(&qualified_pattern).await {
+            Ok(existing) => existing,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "system/handler:register: the existing registration",
+                ))
+            }
+        };
+        if let Some(existing) = existing {
+            let held = match self.content_store.load(&existing).await {
+                Ok(held) => held,
+                Err(e) => {
+                    return Ok(entity_handler::store_refusal_result(
+                        &e,
+                        "system/handler:register: the existing registration",
+                    ))
+                }
+            };
+            if let Some(ent) = held {
                 if ent.entity_type == "system/handler" {
                     return Ok(HandlerResult::error(
                         STATUS_CONFLICT,
@@ -456,12 +478,24 @@ impl HandlersHandler {
             if let Some(h) = ctx.capability_hash {
                 // The leaf: prefer the request's view, fall back to anything
                 // already durable (a re-register under the same token).
-                if let Some(e) = ctx
-                    .included
-                    .get(&h)
-                    .cloned()
-                    .or_else(|| self.content_store.get(&h))
-                {
+                //
+                // ⛔ A durable leaf that cannot be READ is `500`, never
+                // skipped: skipping persists a grant whose `parent` this peer
+                // then cannot present, and rule 3 refuses its dispatch as
+                // `403 permission_denied` — a refusal naming the wrong thing.
+                let leaf = match ctx.included.get(&h) {
+                    Some(e) => Some(e.clone()),
+                    None => match self.content_store.load(&h).await {
+                        Ok(held) => held,
+                        Err(e) => {
+                            return Ok(entity_handler::store_refusal_result(
+                                &e,
+                                "system/handler:register: the presented capability",
+                            ))
+                        }
+                    },
+                };
+                if let Some(e) = leaf {
                     to_persist.push(e);
                 }
             }
@@ -745,7 +779,7 @@ impl HandlersHandler {
         Ok(HandlerResult::ok(result_entity))
     }
 
-    fn handle_unregister(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_unregister(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         // Path-as-resource (PROPOSAL-PATH-AS-RESOURCE-HYGIENE §3.4, P-V7-2):
         // resource = `system/handler/{pattern}`. The
         // `system/handler/unregister-request` wrapper is eliminated; params
@@ -788,9 +822,17 @@ impl HandlersHandler {
         }
 
         let qualified_pattern = self.qualify(&pattern);
-        let existing = match self.location_index.get(&qualified_pattern) {
-            Some(h) => h,
-            None => {
+        // ⛔ A registration this peer cannot READ is not an absent one: `500`,
+        // never `404 not_registered` about a handler that is bound (K-41).
+        let existing = match self.location_index.lookup(&qualified_pattern).await {
+            Ok(Some(h)) => h,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "system/handler:unregister: the registration",
+                ))
+            }
+            Ok(None) => {
                 return Ok(HandlerResult::error(
                     STATUS_NOT_FOUND,
                     error_entity(
@@ -800,9 +842,15 @@ impl HandlersHandler {
                 ))
             }
         };
-        let ent = match self.content_store.get(&existing) {
-            Some(e) if e.entity_type == "system/handler" => e,
-            _ => {
+        let ent = match self.content_store.load(&existing).await {
+            Ok(Some(e)) if e.entity_type == "system/handler" => e,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "system/handler:unregister: the registration",
+                ))
+            }
+            Ok(_) => {
                 return Ok(HandlerResult::error(
                     STATUS_NOT_FOUND,
                     error_entity(
@@ -882,8 +930,8 @@ impl HandlersHandler {
 impl Handler for HandlersHandler {
     async fn handle(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         match ctx.operation.as_str() {
-            "register" => self.handle_register(ctx),
-            "unregister" => self.handle_unregister(ctx),
+            "register" => self.handle_register(ctx).await,
+            "unregister" => self.handle_unregister(ctx).await,
             other => Ok(HandlerResult::error(
                 STATUS_NOT_SUPPORTED,
                 error_entity(
@@ -1030,6 +1078,8 @@ fn parse_handler_resource_pattern(qualified_resource: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_capability::{GrantEntry, IdScope, PathScope};
     use entity_store::{MemoryContentStore, MemoryLocationIndex};
@@ -1051,6 +1101,19 @@ mod tests {
             .peer_entity()
             .unwrap()
             .content_hash
+    }
+
+    /// [`test_handler`] over a store whose bodies a test can make unreadable.
+    fn cold_handler(store: Arc<entity_store::testing::ColdBodiesStore>) -> HandlersHandler {
+        let kp = entity_crypto::Keypair::from_seed([7u8; 32]);
+        let identity_hash = kp.peer_entity().unwrap().content_hash;
+        HandlersHandler::new(
+            store,
+            Arc::new(MemoryLocationIndex::new()),
+            TEST_PID.to_string(),
+            identity_hash,
+            IdentityKeypair::Ed25519(kp),
+        )
     }
 
     fn test_handler() -> HandlersHandler {
@@ -1529,6 +1592,66 @@ mod tests {
         assert_eq!(result.status, STATUS_NOT_FOUND);
         let data = decode_data(&result.result).unwrap();
         assert_eq!(data_str(&data, "code"), Some("not_registered".into()));
+    }
+
+    /// ⛔ **A registration this peer holds and cannot read is not an absent
+    /// one** (PLAN-2026-11-18-a step 3, K-41). Read with `get`, the clobber
+    /// check saw no handler and the second `register` overwrote the bound one
+    /// (`200`). Now `(500, storage_error)`, and the bound manifest is still the
+    /// one at the pattern.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_registration_that_cannot_be_read_is_a_storage_error_not_overwritten() {
+        let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let handler = cold_handler(store.clone());
+        let pattern = "app/unreadable";
+        let r1 = handler
+            .handle(&ctx_with_params(
+                build_register_request(pattern, true, None),
+                "register",
+                pattern,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r1.status, 200);
+        let bound = handler
+            .location_index
+            .get(&format!("/{TEST_PID}/{pattern}"))
+            .expect("the first register bound the manifest");
+        store.make_unreadable(bound);
+
+        let r2 = handler
+            .handle(&ctx_with_params(
+                build_register_request(pattern, true, None),
+                "register",
+                pattern,
+            ))
+            .await
+            .unwrap();
+        let data = decode_data(&r2.result).unwrap();
+        assert_eq!(
+            (r2.status, data_str(&data, "code").as_deref()),
+            (500, Some("storage_error")),
+            "an unreadable registration was read as absent and overwritten"
+        );
+        assert_eq!(
+            handler
+                .location_index
+                .get(&format!("/{TEST_PID}/{pattern}")),
+            Some(bound),
+            "nothing is written on a failed read"
+        );
+
+        // And `unregister` of it is not `404 not_registered`.
+        let r3 = handler
+            .handle(&ctx_with_params(empty_params(), "unregister", pattern))
+            .await
+            .unwrap();
+        let data = decode_data(&r3.result).unwrap();
+        assert_eq!(
+            (r3.status, data_str(&data, "code").as_deref()),
+            (500, Some("storage_error")),
+            "an unreadable registration was answered as not registered"
+        );
     }
 
     /// ⛔ **S-15 RULE 3 MOVED THIS GRANT'S `parent` FROM THE HANDLERS HANDLER'S

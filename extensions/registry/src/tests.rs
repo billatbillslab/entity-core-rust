@@ -1,5 +1,8 @@
 //! EXTENSION-REGISTRY v1.0 unit + integration tests.
 
+// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+#![allow(clippy::disallowed_methods)]
+
 use std::sync::Arc;
 
 use entity_ecf::{text, to_ecf, Value};
@@ -1217,6 +1220,27 @@ fn a_peer_issued_binding_verifies_only_under_the_issuers_key() {
 // ===========================================================================
 
 use crate::peer_issued;
+
+/// A future that is already answered, driven to its answer: every store and
+/// index these rows build answers without waiting.
+fn ready<F: std::future::Future>(f: F) -> F::Output {
+    let mut f = std::pin::pin!(f);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match f.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(out) => out,
+        std::task::Poll::Pending => panic!("a test store pended"),
+    }
+}
+
+/// [`peer_issued::resolve_one`] over a store that reads.
+fn resolve_now(
+    cs: &Arc<dyn ContentStore>,
+    li: &Arc<dyn LocationIndex>,
+    entry: &crate::ResolverChainEntry,
+    name: &str,
+) -> Option<ResolutionResult> {
+    ready(peer_issued::resolve_one(cs, li, entry, name)).expect("the test store reads")
+}
 use crate::{
     by_name_pointer_path, revocation_prefix, signature_pointer_path, BACKEND_KIND_PEER_ISSUED,
 };
@@ -1311,7 +1335,7 @@ fn peer_issued_resolve_happy_path() {
         Some(LIVE_TTL_MS),
     );
 
-    let r = peer_issued::resolve_one(&cs, &li, &pi_entry(&rid, None), "billslab.com")
+    let r = resolve_now(&cs, &li, &pi_entry(&rid, None), "billslab.com")
         .expect("backend returned a result");
     assert!(r.is_resolved(), "expected resolved, got {}", r.status);
     assert_eq!(r.peer_id.as_deref(), Some(target.as_str()));
@@ -1345,7 +1369,7 @@ fn peer_issued_verify_fail_rejected() {
         Some(LIVE_TTL_MS),
     );
 
-    let r = peer_issued::resolve_one(&cs, &li, &pi_entry(&rid, None), "billslab.com");
+    let r = resolve_now(&cs, &li, &pi_entry(&rid, None), "billslab.com");
     assert!(
         r.is_none(),
         "non-pinned signer must reject (chain advances), got {r:?}"
@@ -1390,7 +1414,7 @@ fn peer_issued_revoked_excluded() {
     // pointer is invisible to a conformant resolver.
     li.set(&crate::revocation_by_target_path(&rid, &bh), rev_hash);
     assert!(
-        peer_issued::resolve_one(&cs, &li, &pi_entry(&rid, None), "billslab.com")
+        resolve_now(&cs, &li, &pi_entry(&rid, None), "billslab.com")
             .map(|r| r.is_resolved())
             .unwrap_or(false),
         "unsigned revocation must NOT exclude"
@@ -1398,7 +1422,7 @@ fn peer_issued_revoked_excluded() {
 
     // Registry-signed revocation → excluded, chain advances.
     sign_into(&cs, &li, &rid, &registry, &rev_hash);
-    let r = peer_issued::resolve_one(&cs, &li, &pi_entry(&rid, None), "billslab.com");
+    let r = resolve_now(&cs, &li, &pi_entry(&rid, None), "billslab.com");
     assert!(r.is_none(), "verifying revocation must exclude, got {r:?}");
 }
 
@@ -1436,7 +1460,7 @@ fn peer_issued_name_substitution_refused() {
     // No forgery: same entity, same registry signature, different pointer.
     li.set(&by_name_pointer_path(&rid, "evil.example"), bh);
 
-    let r = peer_issued::resolve_one(&cs, &li, &pi_entry(&rid, None), "evil.example");
+    let r = resolve_now(&cs, &li, &pi_entry(&rid, None), "evil.example");
     assert!(
         r.is_none(),
         "a binding whose signed name is `honest.example` MUST NOT answer a query \
@@ -1446,7 +1470,7 @@ fn peer_issued_name_substitution_refused() {
     // The honest name still resolves, so the check is a comparison and not a
     // blanket refusal.
     assert!(
-        peer_issued::resolve_one(&cs, &li, &pi_entry(&rid, None), "honest.example")
+        resolve_now(&cs, &li, &pi_entry(&rid, None), "honest.example")
             .map(|r| r.is_resolved())
             .unwrap_or(false),
         "the legitimately-bound name must still resolve"
@@ -1480,7 +1504,7 @@ fn peer_issued_null_ttl_refused() {
         None, // null ttl — permanently unrevokable against a withholding origin
     );
 
-    let r = peer_issued::resolve_one(&cs, &li, &pi_entry(&rid, None), "billslab.com");
+    let r = resolve_now(&cs, &li, &pi_entry(&rid, None), "billslab.com");
     assert!(
         r.is_none(),
         "a peer-issued binding with null ttl MUST be refused (D3), got {r:?}"
@@ -1529,7 +1553,7 @@ fn peer_issued_revocation_is_found_by_target_index_not_by_scan() {
     sign_into(&cs, &li, &rid, &registry, &rev_hash);
 
     assert!(
-        peer_issued::resolve_one(&cs, &li, &pi_entry(&rid, None), "billslab.com")
+        resolve_now(&cs, &li, &pi_entry(&rid, None), "billslab.com")
             .map(|r| r.is_resolved())
             .unwrap_or(false),
         "an unindexed revocation must not exclude — a §6a.6 resolver reads the \
@@ -1539,7 +1563,7 @@ fn peer_issued_revocation_is_found_by_target_index_not_by_scan() {
     // Filed in the index → excluded.
     li.set(&crate::revocation_by_target_path(&rid, &bh), rev_hash);
     assert!(
-        peer_issued::resolve_one(&cs, &li, &pi_entry(&rid, None), "billslab.com").is_none(),
+        resolve_now(&cs, &li, &pi_entry(&rid, None), "billslab.com").is_none(),
         "an indexed, registry-signed revocation MUST exclude"
     );
 }
@@ -1589,7 +1613,7 @@ fn peer_issued_misfiled_revocation_does_not_revoke_the_wrong_binding() {
     li.set(&crate::revocation_by_target_path(&rid, &victim), rev_hash);
 
     assert!(
-        peer_issued::resolve_one(&cs, &li, &pi_entry(&rid, None), "victim.example")
+        resolve_now(&cs, &li, &pi_entry(&rid, None), "victim.example")
             .map(|r| r.is_resolved())
             .unwrap_or(false),
         "a revocation whose signed `revokes` names another binding must not \
@@ -1616,7 +1640,7 @@ fn peer_issued_expired_excluded() {
         Some(1),
     );
 
-    let r = peer_issued::resolve_one(&cs, &li, &pi_entry(&rid, None), "billslab.com");
+    let r = resolve_now(&cs, &li, &pi_entry(&rid, None), "billslab.com");
     assert!(r.is_none(), "expired binding must be excluded, got {r:?}");
 }
 
@@ -1641,7 +1665,7 @@ fn peer_issued_precede_identical_to_live() {
         Some(LIVE_TTL_MS),
     );
 
-    let r = peer_issued::resolve_one(&cs, &li, &pi_entry(&rid, None), "billslab.com").unwrap();
+    let r = resolve_now(&cs, &li, &pi_entry(&rid, None), "billslab.com").unwrap();
     assert!(r.is_resolved());
     assert_eq!(
         r.trust_anchor.as_deref(),
@@ -1659,7 +1683,7 @@ fn peer_issued_offline_not_found() {
     cs.put(registry.peer_entity().unwrap()).unwrap();
     let hints = Value::Map(vec![(text("neg_ttl"), entity_ecf::integer(5000))]);
 
-    let r = peer_issued::resolve_one(&cs, &li, &pi_entry(&rid, Some(hints)), "absent.com")
+    let r = resolve_now(&cs, &li, &pi_entry(&rid, Some(hints)), "absent.com")
         .expect("backend returns a not_found result");
     assert_eq!(r.status, STATUS_NOT_FOUND);
     assert_eq!(r.neg_ttl, Some(5000));
@@ -1963,8 +1987,8 @@ async fn register_policy_allowlist() {
     );
     let bh = binding_hash_of(&ok);
 
-    let resolved = peer_issued::resolve_one(&cs, &li, &pi_entry(&rid, None), "billslab.com")
-        .expect("resolvable");
+    let resolved =
+        resolve_now(&cs, &li, &pi_entry(&rid, None), "billslab.com").expect("resolvable");
     assert!(resolved.is_resolved());
     assert_eq!(resolved.binding, Some(bh));
     assert_eq!(
@@ -2295,8 +2319,8 @@ async fn approve_issues_the_binding_and_leaves_an_approved_head() {
     let binding_hash = binding_hash_of(&res);
 
     // The binding resolves by name end-to-end.
-    let resolved = peer_issued::resolve_one(&cs, &li, &pi_entry(&rid, None), "billslab.com")
-        .expect("resolvable");
+    let resolved =
+        resolve_now(&cs, &li, &pi_entry(&rid, None), "billslab.com").expect("resolvable");
     assert!(resolved.is_resolved());
     assert_eq!(resolved.binding, Some(binding_hash));
 
@@ -2339,7 +2363,7 @@ async fn deny_leaves_a_denied_head_and_publishes_nothing() {
     assert!(li
         .get(&crate::by_name_pointer_path(&rid, "billslab.com"))
         .is_none());
-    let resolved = peer_issued::resolve_one(&cs, &li, &pi_entry(&rid, None), "billslab.com");
+    let resolved = resolve_now(&cs, &li, &pi_entry(&rid, None), "billslab.com");
     assert!(resolved.is_none_or(|r| !r.is_resolved()));
 
     // Deny is NOT a delete: the head persists, or a requester polling a vanished
@@ -2694,11 +2718,9 @@ async fn register_then_revoke_excludes() {
         .await
         .unwrap();
     let bh = binding_hash_of(&issued);
-    assert!(
-        peer_issued::resolve_one(&cs, &li, &pi_entry(&rid, None), "billslab.com")
-            .map(|r| r.is_resolved())
-            .unwrap_or(false)
-    );
+    assert!(resolve_now(&cs, &li, &pi_entry(&rid, None), "billslab.com")
+        .map(|r| r.is_resolved())
+        .unwrap_or(false));
 
     // Revoke it, signed by the binding's target → resolve dead-ends (fail-closed).
     let revoked = handler
@@ -2711,7 +2733,7 @@ async fn register_then_revoke_excludes() {
         .await
         .unwrap();
     assert_eq!(revoked.status, 200);
-    assert!(peer_issued::resolve_one(&cs, &li, &pi_entry(&rid, None), "billslab.com").is_none());
+    assert!(resolve_now(&cs, &li, &pi_entry(&rid, None), "billslab.com").is_none());
 }
 
 // :renew-request issues a successor binding (supersedes-chain) the by-name
@@ -2756,8 +2778,7 @@ async fn register_then_renew_supersedes() {
     assert_ne!(old, new, "renew issues a fresh successor binding");
 
     // The by-name pointer + resolve now follow the successor.
-    let resolved =
-        peer_issued::resolve_one(&cs, &li, &pi_entry(&rid, None), "billslab.com").unwrap();
+    let resolved = resolve_now(&cs, &li, &pi_entry(&rid, None), "billslab.com").unwrap();
     assert_eq!(resolved.binding, Some(new));
     let body = cs.get(&new).unwrap();
     let binding = BindingData::from_entity(&body).unwrap();
@@ -2840,7 +2861,7 @@ async fn revoke_proof_unsigned_rejected_and_publishes_nothing() {
     );
     // And the name still resolves — the actual harm this prevents.
     assert!(
-        peer_issued::resolve_one(&cs, &li, &pi_entry(&rid, None), "billslab.com")
+        resolve_now(&cs, &li, &pi_entry(&rid, None), "billslab.com")
             .map(|r| r.is_resolved())
             .unwrap_or(false),
         "a refused revoke still killed the name"
@@ -2876,11 +2897,9 @@ async fn revoke_proof_wrong_signer_rejected_and_publishes_nothing() {
             .is_none(),
         "a stranger's signature revoked someone else's binding"
     );
-    assert!(
-        peer_issued::resolve_one(&cs, &li, &pi_entry(&rid, None), "billslab.com")
-            .map(|r| r.is_resolved())
-            .unwrap_or(false)
-    );
+    assert!(resolve_now(&cs, &li, &pi_entry(&rid, None), "billslab.com")
+        .map(|r| r.is_resolved())
+        .unwrap_or(false));
 }
 
 // REG-RENEW-PROOF-1, negative half — an unsigned renew is refused and issues
@@ -2906,8 +2925,7 @@ async fn renew_proof_unsigned_rejected_and_publishes_nothing() {
         Some("signature_invalid")
     );
     // No successor was published — the by-name pointer still names the original.
-    let resolved =
-        peer_issued::resolve_one(&cs, &li, &pi_entry(&rid, None), "billslab.com").unwrap();
+    let resolved = resolve_now(&cs, &li, &pi_entry(&rid, None), "billslab.com").unwrap();
     assert_eq!(
         resolved.binding,
         Some(bh),
@@ -2944,8 +2962,7 @@ async fn renew_proof_wrong_signer_rejected_and_publishes_nothing() {
         .unwrap();
 
     assert_eq!(refused.status, 401);
-    let resolved =
-        peer_issued::resolve_one(&cs, &li, &pi_entry(&rid, None), "billslab.com").unwrap();
+    let resolved = resolve_now(&cs, &li, &pi_entry(&rid, None), "billslab.com").unwrap();
     assert_eq!(resolved.binding, Some(bh));
 }
 
@@ -4008,7 +4025,7 @@ async fn reg_ttl_resolver_ceiling_1() {
     };
     let resolve = |entry: &ResolverChainEntry| {
         crate::resolver::apply_resolver_ceiling(
-            crate::peer_issued::resolve_one(&cs, &li, entry, "billslab.com").expect("resolves"),
+            resolve_now(&cs, &li, entry, "billslab.com").expect("resolves"),
             entry,
         )
     };
@@ -4118,15 +4135,13 @@ fn resolver_ceiling_does_not_move_the_binding_hash() {
         Some(86_400_000), // 1 day, issued
     );
 
-    let unclamped =
-        crate::peer_issued::resolve_one(&cs, &li, &pi_entry(&rid, None), "billslab.com")
-            .expect("resolves");
+    let unclamped = resolve_now(&cs, &li, &pi_entry(&rid, None), "billslab.com").expect("resolves");
     assert_eq!(unclamped.ttl, Some(86_400_000));
 
     let hints = Value::Map(vec![(text("max_ttl"), entity_ecf::integer(3_600_000))]);
     let entry = pi_entry(&rid, Some(hints));
     let clamped = crate::resolver::apply_resolver_ceiling(
-        crate::peer_issued::resolve_one(&cs, &li, &entry, "billslab.com").expect("resolves"),
+        resolve_now(&cs, &li, &entry, "billslab.com").expect("resolves"),
         &entry,
     );
 
@@ -4154,7 +4169,7 @@ fn resolver_ceiling_does_not_move_the_binding_hash() {
         )])),
     );
     let r = crate::resolver::apply_resolver_ceiling(
-        crate::peer_issued::resolve_one(&cs, &li, &generous, "billslab.com").expect("resolves"),
+        resolve_now(&cs, &li, &generous, "billslab.com").expect("resolves"),
         &generous,
     );
     assert_eq!(r.ttl, Some(86_400_000));
@@ -4167,7 +4182,7 @@ fn resolver_ceiling_does_not_move_the_binding_hash() {
         Some(Value::Map(vec![(text("max_ttl"), entity_ecf::integer(0))])),
     );
     let r = crate::resolver::apply_resolver_ceiling(
-        crate::peer_issued::resolve_one(&cs, &li, &zero, "billslab.com").expect("resolves"),
+        resolve_now(&cs, &li, &zero, "billslab.com").expect("resolves"),
         &zero,
     );
     assert_eq!(r.ttl, Some(86_400_000), "a zero ceiling is dropped");
@@ -5548,5 +5563,147 @@ fn binding_transports_is_an_array_of_bare_hashes_and_refuses_an_inline_profile()
     assert!(
         format!("{err}").contains("transports"),
         "the refusal must name the field it is about, got: {err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PLAN-2026-11-18-a step 3: a read that fails is never answered as absent
+// ---------------------------------------------------------------------------
+
+fn cold_stores() -> (
+    Arc<entity_store::testing::ColdBodiesStore>,
+    Arc<dyn ContentStore>,
+    Arc<dyn LocationIndex>,
+) {
+    let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    let cs: Arc<dyn ContentStore> = cold.clone();
+    (cold, cs, Arc::new(MemoryLocationIndex::new()))
+}
+
+fn status_and_code(r: &entity_handler::HandlerResult) -> (u32, Option<String>) {
+    (
+        r.status,
+        entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c),
+    )
+}
+
+/// ⛔ **A revocation that is held and cannot be read is not an absent one**
+/// (§3.1, through `:resolve`). Read with `get`, the revocation was skipped and
+/// the binding it revokes RESOLVED. Now `(500, storage_error)`.
+#[tokio::test]
+async fn resolve_over_an_unreadable_revocation_is_a_storage_error_not_a_resolved_binding() {
+    let (cold, cs, li) = cold_stores();
+    let pet = LocalNameHandler::new(cs.clone(), li.clone(), PEER.into());
+    let h = pet
+        .handle(&ctx(
+            "bind",
+            vec![
+                (text("name"), text("dave")),
+                (text("target_peer_id"), text("z6MkDave")),
+            ],
+        ))
+        .await
+        .unwrap();
+    let binding_hash = binding_hash_of(&h);
+    let rev = RevocationData {
+        revokes: binding_hash,
+        revoked_at: 1,
+        reason: None,
+    };
+    let rev_hash = cs.put(rev.to_entity().unwrap()).unwrap();
+    li.set(
+        &format!("/{}/system/registry/revocation/{}", PEER, rev_hash.to_hex()),
+        rev_hash,
+    );
+    let reg = registry(&cs, &li);
+    let resolve = || ctx("resolve", vec![(text("name"), text("dave"))]);
+    // Control: readable, the revocation excludes.
+    let r = reg.handle(&resolve()).await.unwrap();
+    assert_eq!(
+        result_field(&decode_result(&r), "status").and_then(|v| v.as_text()),
+        Some("chain_exhausted"),
+        "control: the revocation excludes"
+    );
+    cold.make_unreadable(rev_hash);
+    let r = reg.handle(&resolve()).await.unwrap();
+    assert_eq!(
+        status_and_code(&r),
+        (500, Some("storage_error".to_string())),
+        "an unreadable revocation was skipped and the revoked binding resolved"
+    );
+}
+
+/// ⛔ **A peer-issued revocation that is held and cannot be read is `Err`,
+/// never *not revoked*** (§6a.6). The meta-resolver propagates it (`?`), and
+/// the row above witnesses that call site's answer.
+#[tokio::test]
+async fn a_peer_issued_resolve_over_an_unreadable_revocation_is_an_error_not_resolved() {
+    let (cold, cs, li) = cold_stores();
+    let registry = Keypair::generate();
+    let rid = registry.peer_id().as_str().to_string();
+    let target = Keypair::generate().peer_id().as_str().to_string();
+    let bh = publish_binding(
+        &cs,
+        &li,
+        &rid,
+        &registry,
+        "billslab.com",
+        &target,
+        crate::log::now_ms(),
+        Some(LIVE_TTL_MS),
+    );
+    let rev = RevocationData {
+        revokes: bh,
+        revoked_at: crate::log::now_ms(),
+        reason: None,
+    };
+    let rev_entity = rev.to_entity().unwrap();
+    let rev_hash = rev_entity.content_hash;
+    cs.put(rev_entity).unwrap();
+    li.set(&crate::revocation_by_target_path(&rid, &bh), rev_hash);
+    sign_into(&cs, &li, &rid, &registry, &rev_hash);
+    assert!(
+        resolve_now(&cs, &li, &pi_entry(&rid, None), "billslab.com").is_none(),
+        "control: the revocation excludes"
+    );
+    cold.make_unreadable(rev_hash);
+    let r = peer_issued::resolve_one(&cs, &li, &pi_entry(&rid, None), "billslab.com").await;
+    assert!(
+        r.is_err(),
+        "an unreadable revocation was answered as not revoked: {r:?}"
+    );
+}
+
+/// ⛔ **An issuer-policy that is held and cannot be read is `500`, not
+/// `404` "curated-only"** — that answer tells the requester this registry
+/// does not run live registration at all.
+#[tokio::test]
+async fn register_over_an_unreadable_issuer_policy_is_a_storage_error_not_curated_only() {
+    let (cold, cs, li) = cold_stores();
+    let registry = IdentityKeypair::Ed25519(Keypair::generate());
+    let rid = registry.peer_id().as_str().to_string();
+    install_policy(
+        &cs,
+        &li,
+        &rid,
+        &IssuerPolicyData {
+            mode: MODE_OPEN.into(),
+            default_ttl: Some(86_400_000),
+            ..Default::default()
+        },
+    );
+    cold.make_unreadable(li.get(&issuer_policy_path(&rid)).unwrap());
+    let owner = Keypair::generate();
+    let r = reg_handler(&cs, &li, &registry)
+        .handle(&register_ctx(
+            mk_request("billslab.com", owner.peer_id().as_str(), b"n-cold"),
+            &owner,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        status_and_code(&r),
+        (500, Some("storage_error".to_string())),
+        "an unreadable issuer-policy was answered as unarmed"
     );
 }

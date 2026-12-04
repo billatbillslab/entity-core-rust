@@ -18,7 +18,7 @@ use entity_store::{
 
 pub struct HistoryEngine {
     content_store: Arc<dyn ContentStore>,
-    location_index: Arc<dyn LocationIndex>,
+    location_index: Arc<dyn entity_store::WritePipeline>,
     local_peer_id_str: String,
     /// Content hash of the peer's identity entity — used as author fallback
     /// for engine-initiated writes (when EmitContext has no author).
@@ -37,7 +37,7 @@ pub struct HistoryEngine {
 impl HistoryEngine {
     pub fn new(
         content_store: Arc<dyn ContentStore>,
-        location_index: Arc<dyn LocationIndex>,
+        location_index: Arc<dyn entity_store::WritePipeline>,
         local_peer_id: String,
         local_identity_hash: Hash,
     ) -> Self {
@@ -55,6 +55,11 @@ impl HistoryEngine {
     }
 
     /// Load+decode every history config from the location index.
+    // step 4: reached from `SyncTreeHook::on_tree_change` (and the sync
+    // `process_event`), which cannot wait until the write path can. An
+    // unreadable config is skipped here, and skipping can change which
+    // config wins: the step-4 form must propagate it.
+    #[allow(clippy::disallowed_methods)]
     fn load_all_configs(&self) -> Vec<HistoryConfig> {
         let entries = self.location_index.list(&self.config_path_prefix);
         entries
@@ -603,24 +608,30 @@ fn matches_history_pattern(path: &str, pattern: &str) -> bool {
 }
 
 /// Find the most specific history configuration matching a path.
-pub fn find_history_config(
+///
+/// ⛔ **`Err` when a config cannot be READ** (index or body), never skipped:
+/// skipping one changes which config is the most specific, so a failed read
+/// became a different config's policy (K-41).
+pub async fn find_history_config(
     path: &str,
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
     local_peer_id: &str,
-) -> Option<HistoryConfig> {
+) -> Result<Option<HistoryConfig>, entity_store::StoreError> {
     let config_prefix = format!("/{}/system/history/config/", local_peer_id);
-    let entries = location_index.list(&config_prefix);
+    let entries = entity_store::scan_all(location_index, &config_prefix).await?;
 
-    let configs: Vec<HistoryConfig> = entries
-        .into_iter()
-        .filter_map(|e| {
-            let entity = content_store.get(&e.hash)?;
-            decode_history_config(&entity, config_name_of(&e.path))
-        })
-        .collect();
+    let mut configs: Vec<HistoryConfig> = Vec::with_capacity(entries.len());
+    for e in entries {
+        let Some(entity) = content_store.load(&e.hash).await? else {
+            continue;
+        };
+        if let Some(cfg) = decode_history_config(&entity, config_name_of(&e.path)) {
+            configs.push(cfg);
+        }
+    }
 
-    select_matching_config(&configs, path, local_peer_id)
+    Ok(select_matching_config(&configs, path, local_peer_id))
 }
 
 /// Pick the most-specific matching config from an already-decoded list.
@@ -725,6 +736,8 @@ fn config_name_of(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_store::{EmitContext, MemoryContentStore, MemoryLocationIndex};
 
@@ -749,7 +762,7 @@ mod tests {
     ) -> Arc<HistoryEngine> {
         Arc::new(HistoryEngine::new(
             store,
-            li,
+            entity_store::Unhooked::over(li),
             test_peer_id(),
             test_identity_hash(),
         ))

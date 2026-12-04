@@ -1881,6 +1881,9 @@ impl ContentStore for IdbContentStore {
         Ok(hash)
     }
 
+    // step 5 deletes: this store's own synchronous `get`; its in-memory tier
+    // is a `MemoryContentStore`, whose `get` is a map read.
+    #[allow(clippy::disallowed_methods)]
     fn get(&self, hash: &Hash) -> Option<Entity> {
         if let Some(mine) = self.scoped(hash) {
             return mine;
@@ -1938,6 +1941,9 @@ impl ContentStore for IdbContentStore {
             .or_else(|| self.flusher.0.borrow().large.headers.get(hash).cloned())
     }
 
+    // step 5: the in-memory tier is a `MemoryContentStore`, whose `get` is a
+    // map read that neither waits nor fails; a body off memory is read below.
+    #[allow(clippy::disallowed_methods)]
     fn load<'a>(&'a self, hash: &'a Hash) -> LoadFuture<'a> {
         if let Some(mine) = self.scoped(hash) {
             return Box::pin(std::future::ready(Ok(mine)));
@@ -2013,16 +2019,7 @@ fn quarantined(hash: &Hash) -> StoreError {
     ))
 }
 
-/// `entity` re-hashes to its key (`DESIGN-2026-11-16-b` §1: content addressing
-/// is the checksum).
-pub(crate) fn rehashes(entity: &Entity) -> bool {
-    Hash::compute_format(
-        &entity.entity_type,
-        &entity.data,
-        entity.content_hash.format_code(),
-    )
-    .is_ok_and(|h| h == entity.content_hash)
-}
+pub(crate) use crate::rehashes;
 
 /// The cold half of `load`: one read from `entities`, **re-hashed**, into the
 /// cache if the entity is still held when it lands.
@@ -2283,6 +2280,25 @@ impl LocationIndex for IdbLocationIndex {
         self.flusher
             .enqueue_location_put(path.to_string(), new_hash.to_bytes().to_vec());
         Ok(())
+    }
+
+    // ⚠ Through this index's own reads, not `memory`'s: the open write scope
+    // overlays the map, and a waiting read answers what `get` answers.
+    fn lookup<'a>(&'a self, path: &'a str) -> crate::IndexFuture<'a, Option<Hash>> {
+        crate::index_ready(Ok(self.get(path)))
+    }
+
+    fn probe<'a>(&'a self, path: &'a str) -> crate::IndexFuture<'a, bool> {
+        crate::index_ready(Ok(self.has(path)))
+    }
+
+    fn scan<'a>(
+        &'a self,
+        prefix: &'a str,
+        after: Option<&'a str>,
+        limit: usize,
+    ) -> crate::IndexFuture<'a, crate::ScanPage> {
+        crate::index_ready(Ok(crate::page_of(self.list(prefix), after, limit)))
     }
 }
 
@@ -2557,6 +2573,23 @@ mod tests {
 
     fn rig() -> Rig {
         Rig::open(Rc::new(FakeBackend::default()), 1024, 1 << 20)
+    }
+
+    // --- The shared read contract, on the core (K-54 (d)) ---
+
+    #[test]
+    fn the_shared_suite_load_answers_what_was_put() {
+        let r = Rig::open(Rc::new(FakeBackend::default()), 1024, 0);
+        let pool = std::cell::RefCell::new(r.pool);
+        crate::test_suite::test_content_store_load_answers_what_was_put(&*r.content, &|f| {
+            pool.borrow_mut().run_until(f)
+        });
+    }
+
+    #[test]
+    fn the_shared_suite_header_answers_for_every_held_body() {
+        let r = Rig::open(Rc::new(FakeBackend::default()), 1024, 0);
+        crate::test_suite::test_content_store_header_answers_for_every_held_body(&*r.content);
     }
 
     #[test]
@@ -3295,6 +3328,8 @@ mod unsaved_bound_tests {
 /// and a failed batch lands none of them.
 #[cfg(test)]
 mod scope_tests {
+    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    #![allow(clippy::disallowed_methods)]
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -3789,6 +3824,41 @@ mod scope_tests {
             locations.compare_and_swap("/p/a", h, h)
         }));
         assert!(res.is_ok(), "{res:?}");
+    }
+
+    /// ⛔ K-56, witnessed at the store: a record written OUTSIDE any scope and
+    /// still queued is not waited for by a scope that never reads it — which is
+    /// K-49, correct here. So a token minted unscoped and then sent from a
+    /// scope (`commit_now`, then the frame) leaves before its record is kept:
+    /// the fix belongs at the mint, never in this commit.
+    #[test]
+    fn a_scope_that_never_reads_an_unscoped_record_answers_kept_before_it_is() {
+        let mut r = rig();
+        let token = small(1);
+        let path = "/p/system/capability/issued/t";
+        // The mint, unscoped: the body and its record, the batch refused.
+        r.backend
+            .batch_faults
+            .borrow_mut()
+            .push_back(fail("UnknownError: stuck"));
+        r.content.put(token.clone()).unwrap();
+        r.locations.set(path, token.content_hash);
+        r.pool.run_until_stalled();
+        assert!(r.flusher.0.borrow().retry_pending, "the record is queued");
+        // The send: a scope with a write of its own, then `commit_now`, as
+        // `dispatch_raw` does before the frame. It touches neither.
+        let locations = r.locations.clone();
+        let ((), res) = r.pool.run_until(scope::run(async {
+            locations.set("/p/request/state", small(2).content_hash);
+            scope::commit_now().await.unwrap();
+        }));
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(
+            on_disk(&r, path),
+            None,
+            "K-56: the scope answered kept, and its frame would have left, with \
+             the record the token needs still queued"
+        );
     }
 
     /// ⛔ K-51: what a scope holds is counted in `health()` and against the

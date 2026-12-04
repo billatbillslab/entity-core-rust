@@ -4,6 +4,9 @@
 //! entity → identity-hash, then the path segment is `hex(hash)` per
 //! SI-1. Tokens have `grantee = identity_hash` (raw bytes) per SI-8.
 
+// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+#![allow(clippy::disallowed_methods)]
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -3058,4 +3061,195 @@ async fn two_roles_with_equal_grants_assigned_in_one_millisecond_are_two_tokens(
             "seed {seed:#x}: unassigning R1 revoked R2"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// PLAN-2026-11-18-a step 3: a read that fails is never answered as absent
+// ---------------------------------------------------------------------------
+
+/// [`fixture`] over a store whose bodies a row can make unreadable.
+#[allow(clippy::type_complexity)] // test fixture tuple; naming it adds nothing
+fn cold_fixture() -> (
+    Arc<RoleHandler>,
+    Arc<entity_store::testing::ColdBodiesStore>,
+    Arc<dyn ContentStore>,
+    Arc<dyn LocationIndex>,
+    String,
+    Hash,
+) {
+    let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    let cs: Arc<dyn ContentStore> = cold.clone();
+    let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+    let kp = Keypair::from_seed(TEST_SEED);
+    let pid = kp.peer_id().as_str().to_string();
+    let identity_entity = kp.peer_entity().unwrap();
+    let identity_hash = identity_entity.content_hash;
+    cs.put(identity_entity).unwrap();
+    let handler = Arc::new(RoleHandler::new(
+        cs.clone(),
+        li.clone(),
+        pid.clone(),
+        identity_hash,
+        entity_crypto::IdentityKeypair::Ed25519(Keypair::from_seed(TEST_SEED)),
+    ));
+    (handler, cold, cs, li, pid, identity_hash)
+}
+
+fn status_and_code(r: &entity_handler::HandlerResult) -> (u32, Option<String>) {
+    (
+        r.status,
+        entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c),
+    )
+}
+
+/// ⛔ **A T_old link that is bound and cannot be read is not "no T_old"**
+/// (K-46, PLAN-2026-11-18-a step 3). B holds R1; B's link is made unreadable;
+/// R1 is re-derived. Read with `get`, the link was `None`, so T_new was issued
+/// and linked and T_old — which may be WIDER — stayed live with no marker and
+/// nothing left that names it. Now `(500, storage_error)`, T_new is not
+/// issued, and the link still names T_old.
+#[tokio::test]
+async fn re_derive_over_an_unreadable_t_old_link_is_a_storage_error_not_a_t_new_beside_a_live_t_old(
+) {
+    let (handler, cold, cs, li, pid, identity_hash) = cold_fixture();
+    let ctxn = "admin";
+    put_role_definition(&cs, &li, &pid, ctxn, "r1", vec![shared_template_grant()]);
+    let (_, b_seg) = make_assignee(&cs, 0xB7);
+    let r = handler
+        .handle(&build_ctx(
+            "assign",
+            &format!("/{}/{}", pid, path_role_assignment(ctxn, &b_seg, "r1")),
+            assign_params("r1"),
+            Some(wildcard_cap(identity_hash)),
+            &pid,
+            identity_hash,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status, STATUS_OK);
+    let link_path = format!("/{}/{}", pid, path_role_derived_link(ctxn, &b_seg, "r1"));
+    let link_hash = li.get(&link_path).expect("the link is bound");
+    let t_old = linked_token(&cs, &li, &pid, ctxn, &b_seg, "r1").unwrap();
+    cold.make_unreadable(link_hash);
+
+    tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+    let r = handler
+        .handle(&build_ctx(
+            "re-derive",
+            &format!("/{}/{}", pid, path_role_definition(ctxn, "r1")),
+            empty_params(),
+            Some(wildcard_cap(identity_hash)),
+            &pid,
+            identity_hash,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        status_and_code(&r),
+        (500, Some("storage_error".to_string())),
+        "an unreadable T_old link was answered as no T_old"
+    );
+    assert_eq!(
+        li.get(&link_path),
+        Some(link_hash),
+        "no T_new was linked on a failed read"
+    );
+    assert!(
+        !marked(&li, &pid, &t_old),
+        "T_old is untouched, for a retry"
+    );
+}
+
+/// ⛔ **A delegator's role-derived cap that is held and cannot be read is
+/// `500`, not `403 no_parent_cap`** — that code names a cause (*no parent*)
+/// that is not this one, and sends the caller to re-assign a role it holds.
+#[tokio::test]
+async fn delegate_over_an_unreadable_parent_cap_is_a_storage_error_not_no_parent_cap() {
+    let (handler, cold, cs, li, pid, identity_hash) = cold_fixture();
+    let ctxn = "group/team-alpha";
+    put_role_definition(
+        &cs,
+        &li,
+        &pid,
+        ctxn,
+        "member",
+        vec![shared_template_grant()],
+    );
+    let local_seg = peer_segment_from_hash(&identity_hash);
+    let r = handler
+        .handle(&build_ctx(
+            "assign",
+            &format!(
+                "/{}/{}",
+                pid,
+                path_role_assignment(ctxn, &local_seg, "member")
+            ),
+            assign_params("member"),
+            Some(wildcard_cap(identity_hash)),
+            &pid,
+            identity_hash,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status, STATUS_OK);
+    let parent = linked_token(&cs, &li, &pid, ctxn, &local_seg, "member").unwrap();
+    cold.make_unreadable(parent);
+    let (carol_hash, _) = make_assignee(&cs, 0xC7);
+    let scope = vec![GrantEntry {
+        readable: true,
+        handlers: PathScope::new(vec!["system/tree".into()]),
+        resources: PathScope::new(vec!["shared/group/team-alpha/*".into()]),
+        operations: IdScope::new(vec!["get".into()]),
+        peers: None,
+        constraints: None,
+        allowances: None,
+    }];
+    let r = handler
+        .handle(&build_ctx(
+            "delegate",
+            "ignored",
+            delegate_params(carol_hash, ctxn, "member", &scope, None),
+            Some(wildcard_cap(identity_hash)),
+            &pid,
+            identity_hash,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        status_and_code(&r),
+        (500, Some("storage_error".to_string())),
+        "an unreadable parent cap was answered as no parent"
+    );
+}
+
+/// ⛔ **A role definition that is held and cannot be read is `500`, not
+/// `404 role_not_found`.**
+#[tokio::test]
+async fn assign_over_an_unreadable_role_definition_is_a_storage_error_not_role_not_found() {
+    let (handler, cold, cs, li, pid, identity_hash) = cold_fixture();
+    let ctxn = "admin";
+    put_role_definition(&cs, &li, &pid, ctxn, "r1", vec![shared_template_grant()]);
+    let def = li
+        .get(&format!("/{}/{}", pid, path_role_definition(ctxn, "r1")))
+        .unwrap();
+    cold.make_unreadable(def);
+    let (_, b_seg) = make_assignee(&cs, 0xB8);
+    let assignment = format!("/{}/{}", pid, path_role_assignment(ctxn, &b_seg, "r1"));
+    let r = handler
+        .handle(&build_ctx(
+            "assign",
+            &assignment,
+            assign_params("r1"),
+            Some(wildcard_cap(identity_hash)),
+            &pid,
+            identity_hash,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        status_and_code(&r),
+        (500, Some("storage_error".to_string())),
+        "an unreadable role definition was answered as no role"
+    );
+    assert_eq!(li.get(&assignment), None, "nothing is assigned");
 }

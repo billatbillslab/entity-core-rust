@@ -55,7 +55,7 @@ use entity_handler::{
     STATUS_BAD_REQUEST, STATUS_INTERNAL_ERROR, STATUS_NOT_FOUND, STATUS_NOT_SUPPORTED, STATUS_OK,
 };
 use entity_hash::Hash;
-use entity_store::{ContentStore, ExecutionContext, LocationIndex};
+use entity_store::{ContentStore, ExecutionContext, StoreError};
 
 /// The handler's registration pattern (§3.1).
 pub const HANDLER_PATTERN: &str = "system/network";
@@ -613,7 +613,7 @@ struct Session {
 /// The `system/network` handler (§3.1).
 pub struct NetworkHandler {
     content_store: Arc<dyn ContentStore>,
-    location_index: Arc<dyn LocationIndex>,
+    location_index: Arc<dyn entity_store::WritePipeline>,
     local_peer_id: String,
     qualified_pattern: String,
     link: RwLock<Option<Arc<dyn PeerLink>>>,
@@ -674,7 +674,7 @@ impl ReflectLimiter {
 impl NetworkHandler {
     pub fn new(
         content_store: Arc<dyn ContentStore>,
-        location_index: Arc<dyn LocationIndex>,
+        location_index: Arc<dyn entity_store::WritePipeline>,
         local_peer_id: String,
     ) -> Self {
         let qualified_pattern = format!("/{}/{}", local_peer_id, HANDLER_PATTERN);
@@ -804,19 +804,45 @@ impl NetworkHandler {
     }
 
     /// Current §3.13 status value for a maintained peer, if recorded.
-    fn read_peer_status(&self, session: &Session) -> Option<String> {
-        let remote_hash = session.state.lock().unwrap().remote_hash?;
-        let hash = self.location_index.get(&self.status_path(&remote_hash))?;
-        let entity = self.content_store.get(&hash)?;
-        decode_text_field(&entity.data, "status")
+    /// ⛔ `Err` when the status could not be read — never *not connected*.
+    async fn read_peer_status(&self, session: &Session) -> Result<Option<String>, StoreError> {
+        let Some(remote_hash) = session.state.lock().unwrap().remote_hash else {
+            return Ok(None);
+        };
+        let Some(hash) = self
+            .location_index
+            .lookup(&self.status_path(&remote_hash))
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .content_store
+            .load(&hash)
+            .await?
+            .and_then(|entity| decode_text_field(&entity.data, "status")))
     }
 
     /// The §3.13 status entity's `failing_since` for a maintained peer —
     /// the authoritative, restart-surviving episode start.
-    fn read_failing_since(&self, session: &Session) -> Option<u64> {
+    async fn read_failing_since(&self, session: &Session) -> Option<u64> {
         let remote_hash = session.state.lock().unwrap().remote_hash?;
-        let hash = self.location_index.get(&self.status_path(&remote_hash))?;
-        let entity = self.content_store.get(&hash)?;
+        // The index read waits and fails as the body read does: a failed
+        // one is the same absence (Decided below).
+        let hash = self
+            .location_index
+            .lookup(&self.status_path(&remote_hash))
+            .await
+            .unwrap_or_else(|e| {
+                tracing::error!(error = %e, "network: the peer status index read failed — paced as no durable episode");
+                None
+            })?;
+        // Decided (K-41): `failing_since` only PACES a retry the caller is
+        // scheduling either way. A stamp that will not read is answered as no
+        // durable episode (logged): the session's stamp, or a fresh episode,
+        // paces it. Refusing would stop maintaining the peer — the opposite of
+        // `maintain-peer`'s contract — for a pacing input.
+        let entity = entity_store::error_as_absent(self.content_store.load(&hash).await, &hash)?;
         decode_uint_field(&entity.data, "failing_since")
     }
 
@@ -833,10 +859,11 @@ impl NetworkHandler {
     /// Returns `None` for the episode start when no episode is on record
     /// anywhere — a caller that has just observed a failure and finds
     /// none is starting one.
-    fn retry_state(&self, session: &Session, now_ms: u64) -> (RetryState, Option<u64>) {
-        let failing_since = self
-            .read_failing_since(session)
-            .or_else(|| session.state.lock().unwrap().failing_since);
+    async fn retry_state(&self, session: &Session, now_ms: u64) -> (RetryState, Option<u64>) {
+        let failing_since = match self.read_failing_since(session).await {
+            Some(fs) => Some(fs),
+            None => session.state.lock().unwrap().failing_since,
+        };
         let cfg = session.state.lock().unwrap().params.backoff.clone();
         (
             derive_retry_state(&cfg, failing_since, now_ms),
@@ -1111,7 +1138,7 @@ impl NetworkHandler {
                     // Re-entry from the backoff continuation: keep the
                     // retry loop alive — re-arm the standing resident and
                     // schedule the next derived advance.
-                    if let Err(arm_err) = self.arm_backoff_retry(ctx, &session, &link) {
+                    if let Err(arm_err) = self.arm_backoff_retry(ctx, &session, &link).await {
                         tracing::warn!(
                             peer = %peer_id,
                             error = %arm_err,
@@ -1279,8 +1306,17 @@ impl NetworkHandler {
             ));
         };
 
-        if self.read_peer_status(&session).as_deref() == Some("connected") {
-            return outcome_result("already-connected");
+        match self.read_peer_status(&session).await {
+            Ok(status) if status.as_deref() == Some("connected") => {
+                return outcome_result("already-connected");
+            }
+            Ok(_) => {}
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "network:reconnect: the peer status",
+                ))
+            }
         }
 
         let (address, reconnect_enabled) = {
@@ -1300,7 +1336,7 @@ impl NetworkHandler {
                 // the §3.10 lost-error marker (reason `connection_failed`,
                 // keyed by RequestID) as the observability record.
                 if reconnect_enabled {
-                    if let Err(arm_err) = self.arm_backoff_retry(ctx, &session, &link) {
+                    if let Err(arm_err) = self.arm_backoff_retry(ctx, &session, &link).await {
                         tracing::warn!(
                             peer = %peer_id,
                             error = %arm_err,
@@ -1355,17 +1391,34 @@ impl NetworkHandler {
                 &format!("no maintain session for peer {}", peer_id),
             ));
         };
-        if self.read_peer_status(&session).as_deref() != Some("connected") {
-            return restore_result(0, 0, "not-connected");
+        // ⛔ A status, subscription or token this peer could not READ is `500
+        // storage_error` / `507`: an unreadable token read as *expired* and
+        // the live subscription was DROPPED.
+        let refused = |e: StoreError| {
+            Ok(entity_handler::store_refusal_result(
+                &e,
+                "network:restore-subscriptions: the stored subscriptions",
+            ))
+        };
+        match self.read_peer_status(&session).await {
+            Ok(status) if status.as_deref() == Some("connected") => {}
+            Ok(_) => return restore_result(0, 0, "not-connected"),
+            Err(e) => return refused(e),
         }
 
         let now_ms = now_ms();
         let mut retained: u64 = 0;
         let mut dropped: u64 = 0;
         let sub_prefix = format!("/{}/system/subscription/", self.local_peer_id);
-        for entry in self.location_index.list(&sub_prefix) {
-            let Some(sub_entity) = self.content_store.get(&entry.hash) else {
-                continue;
+        let listed = match entity_store::scan_all(self.location_index.as_ref(), &sub_prefix).await {
+            Ok(l) => l,
+            Err(e) => return refused(e),
+        };
+        for entry in listed {
+            let sub_entity = match self.content_store.load(&entry.hash).await {
+                Ok(Some(s)) => s,
+                Ok(None) => continue,
+                Err(e) => return refused(e),
             };
             if sub_entity.entity_type != "system/subscription" {
                 continue;
@@ -1376,8 +1429,14 @@ impl NetworkHandler {
             if !delivery_targets_peer(&deliver_uri, &peer_id) {
                 continue;
             }
-            let token_alive = decode_hash_field(&sub_entity.data, "deliver_token")
-                .and_then(|h| self.content_store.get(&h))
+            let token = match decode_hash_field(&sub_entity.data, "deliver_token") {
+                Some(h) => match self.content_store.load(&h).await {
+                    Ok(token) => token,
+                    Err(e) => return refused(e),
+                },
+                None => None,
+            };
+            let token_alive = token
                 .map(|token| {
                     // Expired-during-disconnect check (§7.2): absent
                     // expires_at = non-expiring.
@@ -1668,7 +1727,7 @@ impl NetworkHandler {
     /// Re-installs the standing backoff continuation (idempotent — the
     /// advance no longer consumes it, ruling 1) and schedules its delayed
     /// advance per the session's §2.2 backoff config.
-    fn arm_backoff_retry(
+    async fn arm_backoff_retry(
         &self,
         ctx: &HandlerContext,
         session: &Arc<Session>,
@@ -1690,7 +1749,7 @@ impl NetworkHandler {
             None,
             grant_hash,
         )?;
-        self.schedule_backoff_advance(session, link);
+        self.schedule_backoff_advance(session, link).await;
         Ok(())
     }
 
@@ -1741,9 +1800,9 @@ impl NetworkHandler {
     /// now), so nothing here increments and nothing is written per
     /// attempt. Opening an episode stamps `failing_since` once, which is
     /// what a later restart re-reads.
-    fn schedule_backoff_advance(&self, session: &Arc<Session>, link: &Arc<dyn PeerLink>) {
+    async fn schedule_backoff_advance(&self, session: &Arc<Session>, link: &Arc<dyn PeerLink>) {
         let now = now_ms();
-        let (mut state, failing_since) = self.retry_state(session, now);
+        let (mut state, failing_since) = self.retry_state(session, now).await;
         let failing_since = match failing_since {
             Some(fs) => fs,
             None => {
@@ -1752,7 +1811,7 @@ impl NetworkHandler {
                 // the delay grow across attempts — every later attempt
                 // re-derives from this instant.
                 session.state.lock().unwrap().failing_since = Some(now);
-                state = self.retry_state(session, now).0;
+                state = self.retry_state(session, now).await.0;
                 now
             }
         };
@@ -2116,11 +2175,25 @@ impl NetworkHandler {
         let _ = ctx;
         // Subscription counts per delivery peer, one scan (§2.8: active
         // subscriptions delivering TO that peer).
+        // ⛔ A subscription or status this peer could not READ is `500`, never
+        // left out of the report.
+        let refused = |e: StoreError| {
+            Ok(entity_handler::store_refusal_result(
+                &e,
+                "network:status: the peer status",
+            ))
+        };
         let mut sub_counts: HashMap<String, u64> = HashMap::new();
         let sub_prefix = format!("/{}/system/subscription/", self.local_peer_id);
-        for entry in self.location_index.list(&sub_prefix) {
-            let Some(sub_entity) = self.content_store.get(&entry.hash) else {
-                continue;
+        let listed = match entity_store::scan_all(self.location_index.as_ref(), &sub_prefix).await {
+            Ok(l) => l,
+            Err(e) => return refused(e),
+        };
+        for entry in listed {
+            let sub_entity = match self.content_store.load(&entry.hash).await {
+                Ok(Some(s)) => s,
+                Ok(None) => continue,
+                Err(e) => return refused(e),
             };
             if sub_entity.entity_type != "system/subscription" {
                 continue;
@@ -2134,9 +2207,16 @@ impl NetworkHandler {
 
         let mut peers: Vec<entity_ecf::Value> = Vec::new();
         let status_prefix = format!("/{}/system/peer/status/", self.local_peer_id);
-        for entry in self.location_index.list(&status_prefix) {
-            let Some(status_entity) = self.content_store.get(&entry.hash) else {
-                continue;
+        let listed =
+            match entity_store::scan_all(self.location_index.as_ref(), &status_prefix).await {
+                Ok(l) => l,
+                Err(e) => return refused(e),
+            };
+        for entry in listed {
+            let status_entity = match self.content_store.load(&entry.hash).await {
+                Ok(Some(s)) => s,
+                Ok(None) => continue,
+                Err(e) => return refused(e),
             };
             if status_entity.entity_type != "system/peer/status" {
                 continue;
@@ -2444,6 +2524,7 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use entity_store::LocationIndex;
 
     // -----------------------------------------------------------------
     // §6.7.1 observe-address — the responder half.
@@ -2458,7 +2539,11 @@ mod tests {
     fn reflect_handler() -> NetworkHandler {
         let store = Arc::new(entity_store::MemoryContentStore::new());
         let index = Arc::new(entity_store::MemoryLocationIndex::new());
-        NetworkHandler::new(store, index, "TestPeer".to_string())
+        NetworkHandler::new(
+            store,
+            entity_store::Unhooked::over(index),
+            "TestPeer".to_string(),
+        )
     }
 
     fn observe_ctx(params: Entity) -> HandlerContext {
@@ -2559,7 +2644,11 @@ mod tests {
     fn dialback_handler(spy: Arc<ProbeSpy>) -> Arc<NetworkHandler> {
         let store = Arc::new(entity_store::MemoryContentStore::new());
         let index = Arc::new(entity_store::MemoryLocationIndex::new());
-        let h = Arc::new(NetworkHandler::new(store, index, "TestPeer".to_string()));
+        let h = Arc::new(NetworkHandler::new(
+            store,
+            entity_store::Unhooked::over(index),
+            "TestPeer".to_string(),
+        ));
         h.bind(spy);
         h
     }
@@ -2814,7 +2903,11 @@ mod tests {
     async fn the_observation_is_never_written_to_the_tree() {
         let store = Arc::new(entity_store::MemoryContentStore::new());
         let index = Arc::new(entity_store::MemoryLocationIndex::new());
-        let h = NetworkHandler::new(store.clone(), index.clone(), "TestPeer".to_string());
+        let h = NetworkHandler::new(
+            store.clone(),
+            entity_store::Unhooked::over(index.clone()),
+            "TestPeer".to_string(),
+        );
         let before = index.list("/").len();
 
         let out = accept_source::scope("203.0.113.7:51820".to_string(), async {
@@ -3411,8 +3504,8 @@ mod tests {
     /// Without the durable read this returns `attempt = 0` and a
     /// `min_ms` delay — a fresh process redialing a month-dead peer
     /// every second, forever.
-    #[test]
-    fn a12_retry_pacing_resumes_from_the_trees_stamp_after_a_restart() {
+    #[tokio::test]
+    async fn a12_retry_pacing_resumes_from_the_trees_stamp_after_a_restart() {
         let content_store: Arc<dyn ContentStore> =
             Arc::new(entity_store::MemoryContentStore::new());
         let location_index: Arc<dyn LocationIndex> =
@@ -3423,7 +3516,7 @@ mod tests {
 
         let handler = NetworkHandler::new(
             content_store.clone(),
-            location_index.clone(),
+            entity_store::Unhooked::over(location_index.clone()),
             local.peer_id().as_str().to_string(),
         );
 
@@ -3461,7 +3554,7 @@ mod tests {
             "precondition: no in-memory episode survived the restart"
         );
 
-        let (state, used) = handler.retry_state(&session, now);
+        let (state, used) = handler.retry_state(&session, now).await;
         assert_eq!(
             used,
             Some(failing_since),
@@ -3488,8 +3581,8 @@ mod tests {
     /// The tree wins over the session's fallback stamp. The fallback
     /// exists only for a peer that never connected (no demotion
     /// transition to stamp); it must never shadow the durable copy.
-    #[test]
-    fn a12_tree_stamp_wins_over_the_session_fallback() {
+    #[tokio::test]
+    async fn a12_tree_stamp_wins_over_the_session_fallback() {
         let content_store: Arc<dyn ContentStore> =
             Arc::new(entity_store::MemoryContentStore::new());
         let location_index: Arc<dyn LocationIndex> =
@@ -3499,7 +3592,7 @@ mod tests {
         let remote_pid = remote.peer_id().as_str().to_string();
         let handler = NetworkHandler::new(
             content_store.clone(),
-            location_index.clone(),
+            entity_store::Unhooked::over(location_index.clone()),
             local.peer_id().as_str().to_string(),
         );
 
@@ -3530,7 +3623,7 @@ mod tests {
         // A younger in-memory fallback that would restart the curve.
         session.state.lock().unwrap().failing_since = Some(now);
 
-        let (state, used) = handler.retry_state(&session, now);
+        let (state, used) = handler.retry_state(&session, now).await;
         assert_eq!(used, Some(tree_stamp), "the durable stamp must win");
         assert_eq!(state.attempt, 6);
     }
@@ -3622,5 +3715,49 @@ mod tests {
             Some("abc")
         );
         assert_eq!(peer_from_deliver_uri("/abc/x"), None);
+    }
+
+    /// ⛔ **A subscription that is held and cannot be read is `500`, never
+    /// left out of `status`** (PLAN-2026-11-18-a step 3). Read with `get`, it
+    /// was skipped and the per-peer subscription count under-reported with
+    /// `200`. The readable control reports `200`.
+    #[tokio::test]
+    async fn status_over_an_unreadable_subscription_is_a_storage_error_not_a_short_count() {
+        let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let store: Arc<dyn ContentStore> = cold.clone();
+        let index = Arc::new(entity_store::MemoryLocationIndex::new());
+        let h = NetworkHandler::new(
+            store.clone(),
+            entity_store::Unhooked::over(index.clone()),
+            "TestPeer".to_string(),
+        );
+        let sub = Entity::new(
+            "system/subscription",
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
+                entity_ecf::text("deliver_uri"),
+                entity_ecf::text("/RemotePeer/system/inbox/x"),
+            )])),
+        )
+        .unwrap();
+        let sub_hash = store.put(sub).unwrap();
+        index.set("/TestPeer/system/subscription/s1", sub_hash);
+        let ctx = || {
+            let execute = Entity::new("system/protocol/execute", vec![0xa0]).unwrap();
+            let params = Entity::new("primitive/any", vec![0xa0]).unwrap();
+            entity_handler::HandlerContext::builder(execute, params)
+                .pattern(HANDLER_PATTERN)
+                .operation("status")
+                .build()
+        };
+        let r = h.handle(&ctx()).await.unwrap();
+        assert_eq!(r.status, STATUS_OK, "control: status reads");
+        cold.make_unreadable(sub_hash);
+        let r = h.handle(&ctx()).await.unwrap();
+        let code = entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c);
+        assert_eq!(
+            (r.status, code.as_deref()),
+            (500, Some("storage_error")),
+            "an unreadable subscription was left out of the report"
+        );
     }
 }

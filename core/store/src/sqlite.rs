@@ -11,7 +11,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 use entity_entity::Entity;
 use entity_hash::Hash;
 
-use crate::{CasError, ContentStore, LocationEntry, LocationIndex, StoreError};
+use crate::{
+    rehashes, CasError, ContentStore, Header, LoadFuture, LoadResult, LocationEntry, LocationIndex,
+    StoreError,
+};
 
 // ---------------------------------------------------------------------------
 // SqliteStore — factory holding a shared connection
@@ -102,25 +105,11 @@ impl ContentStore for SqliteContentStore {
         Ok(entity.content_hash)
     }
 
+    /// ⚠ No error channel: a failed read panics here, as it always has. A caller
+    /// that can await reads through [`ContentStore::load`], where it is `Err`.
     fn get(&self, hash: &Hash) -> Option<Entity> {
-        let hash_bytes = hash.to_bytes();
-        let conn = self.conn.lock().unwrap();
-        conn.query_row(
-            "SELECT entity_type, data FROM entities WHERE hash = ?1",
-            params![hash_bytes.as_slice()],
-            |row| {
-                let entity_type: String = row.get(0)?;
-                let data: Vec<u8> = row.get(1)?;
-                Ok((entity_type, data))
-            },
-        )
-        .optional()
-        .expect("sqlite get query failed")
-        .map(|(entity_type, data)| Entity {
-            entity_type,
-            data,
-            content_hash: *hash,
-        })
+        self.read_body(hash)
+            .unwrap_or_else(|e| panic!("sqlite get failed: {e}"))
     }
 
     fn has(&self, hash: &Hash) -> bool {
@@ -154,6 +143,62 @@ impl ContentStore for SqliteContentStore {
             row.get::<_, i64>(0)
         })
         .expect("sqlite len failed") as usize
+    }
+
+    /// From the row's columns, never its body: `length()` of a blob is read
+    /// from the record header, so a large body is not paged in to answer it.
+    fn header(&self, hash: &Hash) -> Option<Header> {
+        let hash_bytes = hash.to_bytes();
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT entity_type, length(data) FROM entities WHERE hash = ?1",
+            params![hash_bytes.as_slice()],
+            |row| {
+                Ok(Header {
+                    entity_type: row.get(0)?,
+                    size: row.get::<_, i64>(1)? as u64,
+                })
+            },
+        )
+        .optional()
+        .expect("sqlite header query failed")
+    }
+
+    /// **A failed read is `Err`, never a panic and never absence**, and bytes
+    /// that do not re-hash to their key are `Err` too ([`LoadResult`]).
+    fn load<'a>(&'a self, hash: &'a Hash) -> LoadFuture<'a> {
+        Box::pin(std::future::ready(self.read_body(hash)))
+    }
+}
+
+impl SqliteContentStore {
+    fn read_body(&self, hash: &Hash) -> LoadResult {
+        let hash_bytes = hash.to_bytes();
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT entity_type, data FROM entities WHERE hash = ?1",
+                params![hash_bytes.as_slice()],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()
+            .map_err(|e| {
+                StoreError::Internal(format!("storage_error: sqlite read of {hash}: {e}"))
+            })?;
+        let Some((entity_type, data)) = row else {
+            return Ok(None);
+        };
+        let entity = Entity {
+            entity_type,
+            data,
+            content_hash: *hash,
+        };
+        if !rehashes(&entity) {
+            return Err(StoreError::Internal(format!(
+                "storage_error: the stored bytes of {hash} do not match its hash"
+            )));
+        }
+        Ok(Some(entity))
     }
 }
 
@@ -370,57 +415,64 @@ impl LocationIndex for SqliteLocationIndex {
             return entries;
         }
 
-        // Compute exclusive upper bound for prefix range scan.
-        // Increment last byte of prefix to form the upper bound.
-        let mut upper = prefix.as_bytes().to_vec();
-        // Find the last byte that can be incremented without overflow
-        while let Some(last) = upper.last_mut() {
-            if *last < 0xFF {
-                *last += 1;
-                break;
-            } else {
-                upper.pop();
-            }
-        }
-
-        if upper.is_empty() {
-            // prefix is all 0xFF bytes — scan to end
+        let upper = prefix_upper_bound(prefix);
+        let Some(upper_str) = upper else {
+            // Every character is `char::MAX`: nothing sorts above the range.
             let mut stmt = conn
                 .prepare("SELECT path, hash FROM locations WHERE path >= ?1 ORDER BY path")
                 .expect("sqlite list prepare failed");
-            stmt.query_map(params![prefix], |row| {
-                let path: String = row.get(0)?;
-                let hash_bytes: Vec<u8> = row.get(1)?;
-                Ok((path, hash_bytes))
-            })
-            .expect("sqlite list query failed")
-            .filter_map(|r| {
-                let (path, hash_bytes) = r.ok()?;
-                let hash = Hash::from_bytes(&hash_bytes).ok()?;
-                Some(LocationEntry { path, hash })
-            })
-            .collect()
-        } else {
-            let upper_str =
-                String::from_utf8(upper).expect("prefix upper bound is not valid UTF-8");
-            let mut stmt = conn
-                .prepare(
-                    "SELECT path, hash FROM locations WHERE path >= ?1 AND path < ?2 ORDER BY path",
-                )
-                .expect("sqlite list prepare failed");
-            stmt.query_map(params![prefix, upper_str], |row| {
-                let path: String = row.get(0)?;
-                let hash_bytes: Vec<u8> = row.get(1)?;
-                Ok((path, hash_bytes))
-            })
-            .expect("sqlite list query failed")
-            .filter_map(|r| {
-                let (path, hash_bytes) = r.ok()?;
-                let hash = Hash::from_bytes(&hash_bytes).ok()?;
-                Some(LocationEntry { path, hash })
-            })
-            .collect()
-        }
+            return stmt
+                .query_map(params![prefix], |row| {
+                    let path: String = row.get(0)?;
+                    let hash_bytes: Vec<u8> = row.get(1)?;
+                    Ok((path, hash_bytes))
+                })
+                .expect("sqlite list query failed")
+                .filter_map(|r| {
+                    let (path, hash_bytes) = r.ok()?;
+                    let hash = Hash::from_bytes(&hash_bytes).ok()?;
+                    Some(LocationEntry { path, hash })
+                })
+                .collect();
+        };
+        let mut stmt = conn
+            .prepare(
+                "SELECT path, hash FROM locations WHERE path >= ?1 AND path < ?2 ORDER BY path",
+            )
+            .expect("sqlite list prepare failed");
+        stmt.query_map(params![prefix, upper_str], |row| {
+            let path: String = row.get(0)?;
+            let hash_bytes: Vec<u8> = row.get(1)?;
+            Ok((path, hash_bytes))
+        })
+        .expect("sqlite list query failed")
+        .filter_map(|r| {
+            let (path, hash_bytes) = r.ok()?;
+            let hash = Hash::from_bytes(&hash_bytes).ok()?;
+            Some(LocationEntry { path, hash })
+        })
+        .collect()
+    }
+
+    /// ⛔ **A failed read or an undecodable record is `Err`** — the sync
+    /// `get` answers the second as unbound and panics on the first.
+    fn lookup<'a>(&'a self, path: &'a str) -> crate::IndexFuture<'a, Option<Hash>> {
+        crate::index_ready(self.read_binding(path))
+    }
+
+    fn probe<'a>(&'a self, path: &'a str) -> crate::IndexFuture<'a, bool> {
+        crate::index_ready(self.read_binding(path).map(|h| h.is_some()))
+    }
+
+    /// One `LIMIT`ed range query per page: never more than `limit + 1` rows
+    /// read, whatever the prefix holds.
+    fn scan<'a>(
+        &'a self,
+        prefix: &'a str,
+        after: Option<&'a str>,
+        limit: usize,
+    ) -> crate::IndexFuture<'a, crate::ScanPage> {
+        crate::index_ready(self.read_page(prefix, after, limit))
     }
 
     fn len_prefix(&self, prefix: &str) -> usize {
@@ -435,37 +487,112 @@ impl LocationIndex for SqliteLocationIndex {
                 .unwrap_or(0);
         }
 
-        // Same prefix-upper-bound trick as `list`.
-        let mut upper = prefix.as_bytes().to_vec();
-        while let Some(last) = upper.last_mut() {
-            if *last < 0xFF {
-                *last += 1;
-                break;
-            } else {
-                upper.pop();
-            }
-        }
+        let upper = prefix_upper_bound(prefix);
+        let Some(upper_str) = upper else {
+            return conn
+                .query_row(
+                    "SELECT COUNT(*) FROM locations WHERE path >= ?1",
+                    params![prefix],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map(|n| n as usize)
+                .unwrap_or(0);
+        };
+        conn.query_row(
+            "SELECT COUNT(*) FROM locations WHERE path >= ?1 AND path < ?2",
+            params![prefix, upper_str],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|n| n as usize)
+        .unwrap_or(0)
+    }
+}
 
-        if upper.is_empty() {
-            conn.query_row(
-                "SELECT COUNT(*) FROM locations WHERE path >= ?1",
-                params![prefix],
-                |row| row.get::<_, i64>(0),
-            )
-            .map(|n| n as usize)
-            .unwrap_or(0)
-        } else {
-            let upper_str =
-                String::from_utf8(upper).expect("prefix upper bound is not valid UTF-8");
-            conn.query_row(
-                "SELECT COUNT(*) FROM locations WHERE path >= ?1 AND path < ?2",
-                params![prefix, upper_str],
-                |row| row.get::<_, i64>(0),
-            )
-            .map(|n| n as usize)
-            .unwrap_or(0)
+fn index_read_error(what: &str, e: impl std::fmt::Display) -> StoreError {
+    StoreError::Internal(format!("storage_error: sqlite index {what}: {e}"))
+}
+
+fn decode_binding(path: &str, bytes: &[u8]) -> Result<Hash, StoreError> {
+    Hash::from_bytes(bytes)
+        .map_err(|e| index_read_error(&format!("record at {path:?} does not decode"), e))
+}
+
+impl SqliteLocationIndex {
+    fn read_binding(&self, path: &str) -> crate::IndexResult<Option<Hash>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT hash FROM locations WHERE path = ?1",
+            params![path],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .optional()
+        .map_err(|e| index_read_error("read", e))?
+        .map(|bytes| decode_binding(path, &bytes))
+        .transpose()
+    }
+
+    fn read_page(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> crate::IndexResult<crate::ScanPage> {
+        // The range starts after the cursor when it is inside the prefix.
+        let start = match after {
+            Some(a) if a >= prefix => a,
+            _ => prefix,
+        };
+        let exclusive = matches!(after, Some(a) if a >= prefix);
+        let upper = prefix_upper_bound(prefix);
+        let lower = if exclusive { "path > ?1" } else { "path >= ?1" };
+        let sql = match upper {
+            Some(_) => format!("SELECT path, hash FROM locations WHERE {lower} AND path < ?2 ORDER BY path LIMIT ?3"),
+            None => format!("SELECT path, hash FROM locations WHERE {lower} AND ?2 IS NULL ORDER BY path LIMIT ?3"),
+        };
+        let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| index_read_error("scan", e))?;
+        let rows = stmt
+            .query_map(params![start, upper, fetch], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(|e| index_read_error("scan", e))?;
+        let mut entries = Vec::new();
+        for row in rows {
+            let (path, bytes) = row.map_err(|e| index_read_error("scan", e))?;
+            let hash = decode_binding(&path, &bytes)?;
+            entries.push(LocationEntry { path, hash });
+        }
+        Ok(crate::page_of(entries, after, limit))
+    }
+}
+
+/// The least string above every string that starts with `prefix`, or `None`
+/// when none exists (every character is `char::MAX`). SQLite's `BINARY`
+/// collation is byte order, and UTF-8 preserves code-point order, so the
+/// half-open range `[prefix, upper)` is exactly the paths under `prefix`.
+///
+/// ⛔ **Incremented by CHARACTER, never by byte.** The byte form produced
+/// invalid UTF-8 for any prefix ending in a continuation byte `0xBF` (`¿` is
+/// `C2 BF` → `C2 C0`), and its `String::from_utf8(..).expect(..)` panicked
+/// with the connection lock held, poisoning it for every later read. A store
+/// boundary MUST NOT assert (§5.4). Row:
+/// `a_prefix_ending_in_a_continuation_byte_lists_and_counts_without_panicking`.
+fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(last) = chars.pop() {
+        let next = match last as u32 {
+            0xD7FF => Some('\u{E000}'),
+            n => char::from_u32(n + 1),
+        };
+        if let Some(c) = next {
+            chars.push(c);
+            return Some(chars.into_iter().collect());
         }
     }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -474,6 +601,8 @@ impl LocationIndex for SqliteLocationIndex {
 
 #[cfg(test)]
 mod tests {
+    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::test_suite;
 
@@ -491,6 +620,99 @@ mod tests {
     #[test]
     fn test_content_store_put_get() {
         test_suite::test_content_store_put_get(&test_store().content_store());
+    }
+    #[test]
+    fn test_content_store_load_answers_what_was_put() {
+        test_suite::test_content_store_load_answers_what_was_put(
+            &test_store().content_store(),
+            &test_suite::ready_now,
+        );
+    }
+    #[test]
+    fn test_content_store_header_answers_for_every_held_body() {
+        test_suite::test_content_store_header_answers_for_every_held_body(
+            &test_store().content_store(),
+        );
+    }
+
+    // --- The read contract's failure half, on SQLite's own medium (K-54 (c)) ---
+
+    #[test]
+    fn a_failed_read_is_err_never_a_panic() {
+        let store = test_store();
+        let cs = store.content_store();
+        let h = cs.put(make_entity("test/type", "held")).unwrap();
+        store
+            .connection()
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TABLE entities")
+            .unwrap();
+        assert!(
+            test_suite::ready_now(cs.load(&h)).is_err(),
+            "a read the medium failed is Err, not absence and not a panic"
+        );
+    }
+
+    #[test]
+    fn bytes_that_do_not_rehash_are_err_while_the_index_still_answers() {
+        let store = test_store();
+        let cs = store.content_store();
+        let h = cs.put(make_entity("test/type", "held")).unwrap();
+        store
+            .connection()
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE entities SET data = zeroblob(5) WHERE hash = ?1",
+                params![h.to_bytes().as_slice()],
+            )
+            .unwrap();
+        assert!(cs.has(&h));
+        assert_eq!(
+            cs.header(&h),
+            Some(Header {
+                entity_type: "test/type".into(),
+                size: 5
+            }),
+            "header answers from the row's columns, without reading the body"
+        );
+        assert!(
+            test_suite::ready_now(cs.load(&h)).is_err(),
+            "bytes that do not re-hash to their key are never the entity"
+        );
+    }
+
+    #[test]
+    fn an_answered_write_survives_a_reopen() {
+        let path = std::env::temp_dir().join(format!(
+            "entity-store-sqlite-reopen-{}-{:?}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+        ));
+        let small = make_entity("test/type", "small");
+        let large = test_suite::make_large_entity();
+        {
+            let store = SqliteStore::open(&path).unwrap();
+            store.content_store().put(small.clone()).unwrap();
+            store.content_store().put(large.clone()).unwrap();
+            store.location_index().set("/p/a", small.content_hash);
+        }
+        let store = SqliteStore::open(&path).unwrap();
+        let cs = store.content_store();
+        assert_eq!(
+            test_suite::ready_now(cs.load(&small.content_hash)).unwrap(),
+            Some(small.clone())
+        );
+        assert_eq!(
+            test_suite::ready_now(cs.load(&large.content_hash)).unwrap(),
+            Some(large)
+        );
+        assert_eq!(store.location_index().get("/p/a"), Some(small.content_hash));
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
     #[test]
     fn test_content_store_has() {
@@ -573,6 +795,52 @@ mod tests {
     #[test]
     fn test_location_index_len_prefix() {
         test_suite::test_location_index_len_prefix(&test_store().location_index());
+    }
+
+    /// ⛔ A record that does not decode is `Err` on every waiting read; the
+    /// sync `get` answered it as unbound (absence for an error), which is why
+    /// the waiting forms do not go through it.
+    #[test]
+    fn an_undecodable_index_record_is_an_error_not_an_unbound_path() {
+        fn now<T>(mut f: crate::IndexFuture<'_, T>) -> crate::IndexResult<T> {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            match f.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(v) => v,
+                std::task::Poll::Pending => panic!("sqlite answers at once"),
+            }
+        }
+        let store = test_store();
+        let li = store.location_index();
+        li.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO locations (path, hash) VALUES (?1, ?2)",
+                params!["a/bad", &[0u8, 1, 2][..]],
+            )
+            .unwrap();
+        assert_eq!(
+            li.get("a/bad"),
+            None,
+            "CONTROL: the sync read answers it as unbound"
+        );
+        assert!(now(li.lookup("a/bad")).is_err());
+        assert!(now(li.probe("a/bad")).is_err());
+        assert!(now(li.scan("a/", None, 10)).is_err());
+    }
+
+    #[test]
+    fn the_waiting_index_reads_agree_with_the_sync_reads() {
+        test_suite::test_location_index_waiting_reads_agree_with_the_sync_reads(
+            &test_store().location_index(),
+        );
+    }
+
+    #[test]
+    fn a_prefix_ending_in_a_continuation_byte_lists_and_counts_without_panicking() {
+        test_suite::test_location_index_prefix_at_character_boundaries(
+            &test_store().location_index(),
+        );
     }
 
     // --- CAS tests (sqlite) ---

@@ -242,6 +242,9 @@ impl QueryIndexStore for QueryIndexes {
             .unwrap_or_default()
     }
 
+    // step 4: `QueryIndexes::rebuild` is a synchronous trait method, run
+    // at index construction. A body that fails to read is left unindexed.
+    #[allow(clippy::disallowed_methods)]
     fn rebuild(&self, location_index: &dyn LocationIndex, content_store: &dyn ContentStore) {
         self.clear();
         for entry in location_index.list("") {

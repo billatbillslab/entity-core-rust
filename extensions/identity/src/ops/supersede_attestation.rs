@@ -178,9 +178,9 @@ impl IdentityHandler {
         {
             return Ok(e);
         }
-        let hash = match self.persist_kept(ctx, &path, att.clone()) {
+        let hash = match self.persist_kept(ctx, &path, att.clone()).await {
             Ok(h) => h,
-            Err(e) => return Ok(error(STATUS_BAD_REQUEST, "invalid_request", &e.to_string())),
+            Err(refused) => return Ok(*refused),
         };
         // §6.3 phase 1 on a local create (companion DRAFT 15 item 52), then
         // phase 2 (go `-09-k` §4).

@@ -36,7 +36,8 @@ use entity_entity::Entity;
 use entity_hash::Hash;
 
 use crate::{
-    CascadeHalt, ContentStore, ExecutionContext, LocationIndex, SyncTreeHook, TreeChangeEvent,
+    CascadeHalt, ContentStore, ExecutionContext, LocationIndex, StoreError, SyncTreeHook,
+    TreeChangeEvent,
 };
 
 /// Names the stored authority an entity binds — `None` for an entity that
@@ -325,6 +326,10 @@ impl BoundRetention<'_> {
         }
     }
 
+    // step 5 deletes: `settle` / `abandon` are synchronous `pub` and their
+    // callers are other crates' handlers (identity, compute, handler-ops,
+    // capability); `settle_loaded` / `abandon_loaded` are the waiting forms.
+    #[allow(clippy::disallowed_methods)]
     fn binds_this(
         &self,
         location_index: &dyn LocationIndex,
@@ -335,6 +340,70 @@ impl BoundRetention<'_> {
             .and_then(|h| content_store.get(&h))
             .and_then(|e| self.retentions.authority_of(&e))
             .is_some_and(|a| bound_effect(&self.path, &a) == self.effect)
+    }
+
+    /// [`Self::binds_this`] as reads that may wait and fail: `Err` when the
+    /// binding or the bound body could not be read, never *does not bind*.
+    async fn binds_this_loaded(
+        &self,
+        location_index: &dyn LocationIndex,
+        content_store: &dyn ContentStore,
+    ) -> Result<bool, StoreError> {
+        let Some(h) = location_index.lookup(&self.path).await? else {
+            return Ok(false);
+        };
+        let Some(e) = content_store.load(&h).await? else {
+            return Ok(false);
+        };
+        Ok(self
+            .retentions
+            .authority_of(&e)
+            .is_some_and(|a| bound_effect(&self.path, &a) == self.effect))
+    }
+
+    /// [`Self::settle`] through reads that may wait and fail. ⛔ **A failed
+    /// read ends nothing**: on `Err` this generation stays held and no other
+    /// generation at the path is released — a retention left held is storage
+    /// kept until the path's own end event, where a release on a failed read
+    /// could drop a signature the path still binds. The caller answers the
+    /// `Err` (`500 storage_error`).
+    pub async fn settle_loaded(
+        self,
+        location_index: &dyn LocationIndex,
+        content_store: &dyn ContentStore,
+    ) -> Result<(), StoreError> {
+        if self
+            .binds_this_loaded(location_index, content_store)
+            .await?
+        {
+            self.bound();
+        } else {
+            self.retentions.release(&self.effect);
+        }
+        Ok(())
+    }
+
+    /// [`Self::abandon`] through reads that may wait and fail. On `Err` the
+    /// generation stays held, as [`Self::settle_loaded`] says why.
+    pub async fn abandon_loaded(
+        self,
+        location_index: &dyn LocationIndex,
+        content_store: &dyn ContentStore,
+    ) -> Result<(), StoreError> {
+        if self
+            .binds_this_loaded(location_index, content_store)
+            .await?
+        {
+            self.retentions
+                .inner
+                .write()
+                .unwrap()
+                .pending
+                .remove(&self.effect);
+        } else {
+            self.retentions.release(&self.effect);
+        }
+        Ok(())
     }
 
     /// The binding did not happen. This generation ends — unless the path
@@ -387,6 +456,9 @@ impl RetentionEndHook {
 }
 
 impl SyncTreeHook for RetentionEndHook {
+    // step 4: a `SyncTreeHook` runs inside the synchronous write; its read
+    // waits when the write path can (PLAN-2026-11-18-a step 4).
+    #[allow(clippy::disallowed_methods)]
     fn on_tree_change(
         &self,
         event: &TreeChangeEvent,
@@ -559,6 +631,51 @@ mod tests {
         g.settle(&li, &cs); // nothing was bound at `p`
         assert!(!r.retains(&h("M")), "no leak: nothing bound, nothing held");
         assert!(!r.has_bound_at(p));
+    }
+
+    /// Poll a ready future once: the stores these rows build never wait.
+    fn now<F: std::future::Future>(f: F) -> F::Output {
+        let mut f = std::pin::pin!(f);
+        match f
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        {
+            std::task::Poll::Ready(v) => v,
+            std::task::Poll::Pending => panic!("a memory store's read pended"),
+        }
+    }
+
+    /// ⛔ K-41: **a bound authority that is held and unreadable ends nothing.**
+    /// Read as absent, `settle` saw *does not bind this* and RELEASED the
+    /// generation — dropping what a bound authority still relies on.
+    /// `settle_loaded` answers `Err` and the generation stays held.
+    #[test]
+    fn an_unreadable_binding_settles_nothing_rather_than_releasing() {
+        let li = MemoryLocationIndex::new();
+        let cs = crate::testing::ColdBodiesStore::new();
+        let r = Retentions::new();
+        r.register_authority("t", Arc::new(authority_by_data));
+        let p = "/12D3KooWExampleExampleExampleExampleExampleExa/x";
+        let a = cs.put(authority("a", "")).unwrap();
+        li.set(p, a);
+
+        // Control: readable, the generation binds and holds.
+        let g = r.begin_bound(p, "a");
+        r.retain(g.effect(), h("C"));
+        now(g.settle_loaded(&li, &cs)).expect("control: the binding reads");
+        assert!(r.retains(&h("C")), "control: bound, it holds");
+
+        cs.make_unreadable(a);
+        let g = r.begin_bound(p, "a");
+        r.retain(g.effect(), h("L"));
+        assert!(
+            now(g.settle_loaded(&li, &cs)).is_err(),
+            "a binding that could not be read settled as if it were absent"
+        );
+        assert!(
+            r.retains(&h("L")),
+            "a failed read released a generation its authority still relies on"
+        );
     }
 
     #[test]

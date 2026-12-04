@@ -2,12 +2,18 @@
 //!
 //! Pure functions on ContentStore — no mutation, highly testable.
 //! Implements EXTENSION-REVISION v2.1 §3.
+//!
+//! ⛔ **Every walk reads through `load` and answers `Err` when a version this
+//! peer holds cannot be read** (PLAN-2026-11-18-a step 3, K-41). Skipping one
+//! changes the answer: a shorter history, a different merge base, *diverged*
+//! where the truth is *behind*, an oscillation not seen. A version that is not
+//! held is skipped, as before.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use entity_entity::Entity;
 use entity_hash::Hash;
-use entity_store::ContentStore;
+use entity_store::{ContentStore, StoreError};
 
 // ---------------------------------------------------------------------------
 // Revision entry data (structural version entry)
@@ -125,12 +131,12 @@ pub fn build_revision_entry(data: &RevisionEntryData) -> Result<Entity, String> 
 ///
 /// If `stop_at` is provided, the walk stops when that hash is encountered (exclusive —
 /// the stop_at version itself is NOT included in the result).
-pub fn walk_history(
+pub async fn walk_history(
     store: &dyn ContentStore,
     head: Hash,
     limit: usize,
     stop_at: Option<Hash>,
-) -> Vec<Hash> {
+) -> Result<Vec<Hash>, StoreError> {
     let mut result = Vec::new();
     let mut queue = VecDeque::new();
     let mut visited = HashSet::new();
@@ -148,7 +154,7 @@ pub fn walk_history(
             break;
         }
 
-        let entity = match store.get(&current) {
+        let entity = match store.load(&current).await? {
             Some(e) => e,
             None => continue,
         };
@@ -166,7 +172,7 @@ pub fn walk_history(
         }
     }
 
-    result
+    Ok(result)
 }
 
 // ---------------------------------------------------------------------------
@@ -174,7 +180,11 @@ pub fn walk_history(
 // ---------------------------------------------------------------------------
 
 /// Find the lowest common ancestor of two versions via alternating BFS.
-pub fn find_common_ancestor(store: &dyn ContentStore, a: Hash, b: Hash) -> Option<Hash> {
+pub async fn find_common_ancestor(
+    store: &dyn ContentStore,
+    a: Hash,
+    b: Hash,
+) -> Result<Option<Hash>, StoreError> {
     let mut ancestors_a: HashMap<Hash, usize> = HashMap::new();
     let mut ancestors_b: HashMap<Hash, usize> = HashMap::new();
 
@@ -188,11 +198,11 @@ pub fn find_common_ancestor(store: &dyn ContentStore, a: Hash, b: Hash) -> Optio
         // Expand A
         if let Some((current, depth)) = queue_a.pop_front() {
             if ancestors_b.contains_key(&current) {
-                return Some(current);
+                return Ok(Some(current));
             }
             if let std::collections::hash_map::Entry::Vacant(e) = ancestors_a.entry(current) {
                 e.insert(depth);
-                if let Some(entity) = store.get(&current) {
+                if let Some(entity) = store.load(&current).await? {
                     if let Some(entry) = decode_revision_entry(&entity) {
                         for parent in &entry.parents {
                             queue_a.push_back((*parent, depth + 1));
@@ -205,11 +215,11 @@ pub fn find_common_ancestor(store: &dyn ContentStore, a: Hash, b: Hash) -> Optio
         // Expand B
         if let Some((current, depth)) = queue_b.pop_front() {
             if ancestors_a.contains_key(&current) {
-                return Some(current);
+                return Ok(Some(current));
             }
             if let std::collections::hash_map::Entry::Vacant(e) = ancestors_b.entry(current) {
                 e.insert(depth);
-                if let Some(entity) = store.get(&current) {
+                if let Some(entity) = store.load(&current).await? {
                     if let Some(entry) = decode_revision_entry(&entity) {
                         for parent in &entry.parents {
                             queue_b.push_back((*parent, depth + 1));
@@ -220,7 +230,7 @@ pub fn find_common_ancestor(store: &dyn ContentStore, a: Hash, b: Hash) -> Optio
         }
     }
 
-    None
+    Ok(None)
 }
 
 // ---------------------------------------------------------------------------
@@ -228,19 +238,23 @@ pub fn find_common_ancestor(store: &dyn ContentStore, a: Hash, b: Hash) -> Optio
 // ---------------------------------------------------------------------------
 
 /// Check if `potential_ancestor` is an ancestor of `descendant` via BFS.
-pub fn is_ancestor(store: &dyn ContentStore, potential_ancestor: Hash, descendant: Hash) -> bool {
+pub async fn is_ancestor(
+    store: &dyn ContentStore,
+    potential_ancestor: Hash,
+    descendant: Hash,
+) -> Result<bool, StoreError> {
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
     queue.push_back(descendant);
 
     while let Some(current) = queue.pop_front() {
         if current == potential_ancestor {
-            return true;
+            return Ok(true);
         }
         if !visited.insert(current) {
             continue;
         }
-        if let Some(entity) = store.get(&current) {
+        if let Some(entity) = store.load(&current).await? {
             if let Some(entry) = decode_revision_entry(&entity) {
                 for parent in &entry.parents {
                     queue.push_back(*parent);
@@ -249,7 +263,7 @@ pub fn is_ancestor(store: &dyn ContentStore, potential_ancestor: Hash, descendan
         }
     }
 
-    false
+    Ok(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -277,17 +291,21 @@ impl Relationship {
 }
 
 /// Check the relationship between local and remote heads.
-pub fn check_relationship(store: &dyn ContentStore, local: Hash, remote: Hash) -> Relationship {
+pub async fn check_relationship(
+    store: &dyn ContentStore,
+    local: Hash,
+    remote: Hash,
+) -> Result<Relationship, StoreError> {
     if local == remote {
-        return Relationship::InSync;
+        return Ok(Relationship::InSync);
     }
-    if is_ancestor(store, local, remote) {
-        return Relationship::Behind;
+    if is_ancestor(store, local, remote).await? {
+        return Ok(Relationship::Behind);
     }
-    if is_ancestor(store, remote, local) {
-        return Relationship::Ahead;
+    if is_ancestor(store, remote, local).await? {
+        return Ok(Relationship::Ahead);
     }
-    Relationship::Diverged
+    Ok(Relationship::Diverged)
 }
 
 // ---------------------------------------------------------------------------
@@ -309,19 +327,19 @@ pub fn check_relationship(store: &dyn ContentStore, local: Hash, remote: Hash) -
 /// The root-only comparison in §4.4.4's `detect_oscillation` pseudocode is
 /// narrower than the invariant it sits beside; the normative MUST governs.
 /// Logged as SPEC-AMBIGUITIES R-OSC-1.
-pub fn detect_oscillation(
+pub async fn detect_oscillation(
     store: &dyn ContentStore,
     proposed_root: Hash,
     proposed_parents: &[Hash],
     head: Hash,
     depth_limit: usize,
-) -> bool {
+) -> Result<bool, StoreError> {
     let mut proposed = proposed_parents.to_vec();
     entity_tree::trie::sorted_parents(&mut proposed);
 
-    let versions = walk_history(store, head, depth_limit, None);
+    let versions = walk_history(store, head, depth_limit, None).await?;
     for version_hash in &versions {
-        if let Some(entity) = store.get(version_hash) {
+        if let Some(entity) = store.load(version_hash).await? {
             if let Some(entry) = decode_revision_entry(&entity) {
                 if entry.root != proposed_root {
                     continue;
@@ -329,16 +347,28 @@ pub fn detect_oscillation(
                 let mut ancestor_parents = entry.parents.clone();
                 entity_tree::trie::sorted_parents(&mut ancestor_parents);
                 if ancestor_parents == proposed {
-                    return true;
+                    return Ok(true);
                 }
             }
         }
     }
-    false
+    Ok(false)
 }
 
 #[cfg(test)]
 mod tests {
+    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    #![allow(clippy::disallowed_methods)]
+
+    /// The walks wait now (PLAN-2026-11-18-a step 3); a test drives one to
+    /// completion and expects no failed read.
+    fn run<T>(f: impl std::future::Future<Output = Result<T, entity_store::StoreError>>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(f)
+            .expect("no read fails here")
+    }
 
     /// B-5: an entity of another type with a version's shape is not a version.
     #[test]
@@ -430,7 +460,7 @@ mod tests {
         let v2 = make_version(&store, vec![v1]);
         let v3 = make_version(&store, vec![v2]);
 
-        let history = walk_history(&store, v3, 10, None);
+        let history = run(walk_history(&store, v3, 10, None));
         assert_eq!(history.len(), 3);
         assert_eq!(history[0], v3);
         assert_eq!(history[1], v2);
@@ -444,7 +474,7 @@ mod tests {
         let v2 = make_version(&store, vec![v1]);
         let v3 = make_version(&store, vec![v2]);
 
-        let history = walk_history(&store, v3, 2, None);
+        let history = run(walk_history(&store, v3, 2, None));
         assert_eq!(history.len(), 2);
     }
 
@@ -456,7 +486,7 @@ mod tests {
         let right = make_version(&store, vec![root]);
         let merge = make_version(&store, vec![left, right]);
 
-        let history = walk_history(&store, merge, 10, None);
+        let history = run(walk_history(&store, merge, 10, None));
         assert_eq!(history.len(), 4);
     }
 
@@ -468,7 +498,7 @@ mod tests {
         let v3 = make_version(&store, vec![v2]);
 
         // Stop at v1 — should return only v3 and v2
-        let history = walk_history(&store, v3, 10, Some(v1));
+        let history = run(walk_history(&store, v3, 10, Some(v1)));
         assert_eq!(history.len(), 2);
         assert_eq!(history[0], v3);
         assert_eq!(history[1], v2);
@@ -481,7 +511,7 @@ mod tests {
         let v2 = make_version(&store, vec![v1]);
         let v3 = make_version(&store, vec![v2]);
 
-        let ancestor = find_common_ancestor(&store, v2, v3);
+        let ancestor = run(find_common_ancestor(&store, v2, v3));
         assert_eq!(ancestor, Some(v2));
     }
 
@@ -492,7 +522,7 @@ mod tests {
         let left = make_version(&store, vec![root]);
         let right = make_version(&store, vec![root]);
 
-        let ancestor = find_common_ancestor(&store, left, right);
+        let ancestor = run(find_common_ancestor(&store, left, right));
         assert_eq!(ancestor, Some(root));
     }
 
@@ -502,7 +532,7 @@ mod tests {
         let a = make_version(&store, vec![]);
         let b = make_version(&store, vec![]);
 
-        let ancestor = find_common_ancestor(&store, a, b);
+        let ancestor = run(find_common_ancestor(&store, a, b));
         assert_eq!(ancestor, None);
     }
 
@@ -513,9 +543,9 @@ mod tests {
         let v2 = make_version(&store, vec![v1]);
         let v3 = make_version(&store, vec![v2]);
 
-        assert!(is_ancestor(&store, v1, v3));
-        assert!(is_ancestor(&store, v2, v3));
-        assert!(!is_ancestor(&store, v3, v1));
+        assert!(run(is_ancestor(&store, v1, v3)));
+        assert!(run(is_ancestor(&store, v2, v3)));
+        assert!(!run(is_ancestor(&store, v3, v1)));
     }
 
     #[test]
@@ -525,11 +555,20 @@ mod tests {
         let left = make_version(&store, vec![root]);
         let right = make_version(&store, vec![root]);
 
-        assert_eq!(check_relationship(&store, root, root), Relationship::InSync);
-        assert_eq!(check_relationship(&store, root, left), Relationship::Behind);
-        assert_eq!(check_relationship(&store, left, root), Relationship::Ahead);
         assert_eq!(
-            check_relationship(&store, left, right),
+            run(check_relationship(&store, root, root)),
+            Relationship::InSync
+        );
+        assert_eq!(
+            run(check_relationship(&store, root, left)),
+            Relationship::Behind
+        );
+        assert_eq!(
+            run(check_relationship(&store, left, root)),
+            Relationship::Ahead
+        );
+        assert_eq!(
+            run(check_relationship(&store, left, right)),
             Relationship::Diverged
         );
     }
@@ -551,12 +590,12 @@ mod tests {
 
         // Re-proposing v1's full identity — same root AND same parents — is
         // the cycle the check exists to stop.
-        assert!(detect_oscillation(&store, root_a, &[], v2, 4));
+        assert!(run(detect_oscillation(&store, root_a, &[], v2, 4)));
         // Proposing a novel root should not
         let mut bindings3 = BTreeMap::new();
         bindings3.insert("c".to_string(), Hash::zero());
         let root_c = trie::build_trie(&store, &bindings3).unwrap();
-        assert!(!detect_oscillation(&store, root_c, &[], v2, 4));
+        assert!(!run(detect_oscillation(&store, root_c, &[], v2, 4)));
     }
 
     /// §4.4.4 version-transcription invariant (3): same root, different
@@ -580,16 +619,16 @@ mod tests {
         // lineage no ancestor has. Committing it is what converges the DAG.
         let mut merge_parents = vec![local, remote];
         trie::sorted_parents(&mut merge_parents);
-        assert!(!detect_oscillation(
+        assert!(!run(detect_oscillation(
             &store,
             root_a,
             &merge_parents,
             local,
             8
-        ));
+        )));
 
         // The same root re-proposed under the local head's OWN parent set is
         // still a cycle, and still caught.
-        assert!(detect_oscillation(&store, root_a, &[base], local, 8));
+        assert!(run(detect_oscillation(&store, root_a, &[base], local, 8)));
     }
 }

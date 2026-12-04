@@ -6,6 +6,9 @@
 //! committed corpus moved on every regeneration. `publish_root_with_prefix_at`
 //! takes the instant; this pins that it is the only input that was moving.
 
+// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+#![allow(clippy::disallowed_methods)]
+
 use entity_crypto::Keypair;
 use entity_entity::Entity;
 use entity_peer::PeerBuilder;

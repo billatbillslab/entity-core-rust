@@ -73,6 +73,10 @@ fn qualified(ctx: &IdentityCtx, bare: &str) -> String {
 
 /// An attestation found as any entity is found: held, or carried with the
 /// request (item 55, *"carried with the event, held, or fetched"*).
+// step 4: kept for the synchronous verification stack (`identity_verify_cert`
+// and the lifecycle walks the sync hooks reach); a failed read is *not
+// found*, which fails closed. The invoked road uses [`load_attestation`].
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn find_attestation(h: &Hash, ctx: &IdentityCtx) -> Option<AttestationData> {
     ctx.attestation_index.get(h).or_else(|| {
         let e = ctx
@@ -84,6 +88,28 @@ pub(crate) fn find_attestation(h: &Hash, ctx: &IdentityCtx) -> Option<Attestatio
             .then(|| AttestationData::from_entity(&e).ok())
             .flatten()
     })
+}
+
+/// [`find_attestation`] as a read that may wait and fail: the same order —
+/// the index, then `included`, then the store — and **`Err` when the store
+/// could not read it**, never *not an attestation*.
+pub(crate) async fn load_attestation(
+    h: &Hash,
+    ctx: &IdentityCtx<'_>,
+) -> Result<Option<AttestationData>, entity_store::StoreError> {
+    if let Some(a) = ctx.attestation_index.get(h) {
+        return Ok(Some(a));
+    }
+    let e = match ctx.included.get(h).cloned() {
+        Some(e) => e,
+        None => match ctx.content_store.load(h).await? {
+            Some(e) => e,
+            None => return Ok(None),
+        },
+    };
+    Ok((e.entity_type == entity_types::TYPE_ATTESTATION)
+        .then(|| AttestationData::from_entity(&e).ok())
+        .flatten())
 }
 
 fn is_lifecycle(att: &AttestationData) -> bool {
@@ -149,6 +175,11 @@ pub(crate) fn lifecycle_bindings(
 
 /// The reader's anchor as one of the identity's agents: `peer-config`'s
 /// `trusts_quorum`, the anchor `resolve_controller_for_grants` already uses.
+// step 4: read by the §6.3 phase-2 cap effects and the lifecycle walks, which
+// the arrival pass and the sync hooks run synchronously. ⚠ A `peer-config`
+// that fails to read is no anchor here: the cap effects that need one do not
+// run, so a revocation cascade waits for step 4 to refuse instead.
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn agent_anchor(ctx: &IdentityCtx) -> Option<Hash> {
     let pc_hash = ctx.location_index.get(&qualified(ctx, PATH_PEER_CONFIG))?;
     let pc = PeerConfigData::from_entity(&ctx.content_store.get(&pc_hash)?).ok()?;

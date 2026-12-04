@@ -256,56 +256,70 @@ impl ChainConsultHook {
     /// Enumerate + filter + priority-sort the chain candidates for a
     /// single source peer. Exposed publicly for the §3-RES.7 informative
     /// meta path and for impl-side observability.
-    pub fn candidates_for(&self, source_peer_id: &Hash) -> Vec<CandidateEntry> {
+    ///
+    /// ⛔ **`Err` when an entry, its source's identity or its signature could
+    /// not be READ** — never a dropped entry: skipping one changes which
+    /// source is consulted first, or empties the chain.
+    pub async fn candidates_for(
+        &self,
+        source_peer_id: &Hash,
+    ) -> Result<Vec<CandidateEntry>, entity_store::StoreError> {
         let qualified_prefix =
             format!("/{}/{}", self.local_peer_id, PATH_PREFIX_SUBSTITUTE_SOURCES);
         let now = now_epoch_ms();
-        let mut candidates: Vec<CandidateEntry> = self
-            .location_index
-            .list(&qualified_prefix)
-            .into_iter()
-            .filter_map(|entry| {
-                let body = self.content_store.get(&entry.hash)?;
-                if body.entity_type != TYPE_SUBSTITUTE_SOURCE {
-                    return None;
+        let listed =
+            entity_store::scan_all(self.location_index.as_ref(), &qualified_prefix).await?;
+        let mut candidates: Vec<CandidateEntry> = Vec::new();
+        for entry in listed {
+            let Some(body) = self.content_store.load(&entry.hash).await? else {
+                continue;
+            };
+            if body.entity_type != TYPE_SUBSTITUTE_SOURCE {
+                continue;
+            }
+            let Ok(data) = decode_substitute_source(&body) else {
+                continue;
+            };
+            if !data.enabled {
+                continue;
+            }
+            if data.source_peer_id != *source_peer_id {
+                continue;
+            }
+            if let Some(expires_at) = data.expires_at {
+                if expires_at <= now {
+                    continue;
                 }
-                let data = decode_substitute_source(&body).ok()?;
-                if !data.enabled {
-                    return None;
-                }
-                if data.source_peer_id != *source_peer_id {
-                    return None;
-                }
-                if let Some(expires_at) = data.expires_at {
-                    if expires_at <= now {
-                        return None;
-                    }
-                }
-                if !self.verify_entry_signature(&entry.hash, &data) {
-                    tracing::debug!(
-                        path = %entry.path,
-                        "substitute_consult: dropping entry — invalid or missing signature"
-                    );
-                    return None;
-                }
-                Some(CandidateEntry {
-                    entry_hash: entry.hash,
-                    entity: body,
-                    data,
-                })
-            })
-            .collect();
+            }
+            if !self.verify_entry_signature(&entry.hash, &data).await? {
+                tracing::debug!(
+                    path = %entry.path,
+                    "substitute_consult: dropping entry — invalid or missing signature"
+                );
+                continue;
+            }
+            candidates.push(CandidateEntry {
+                entry_hash: entry.hash,
+                entity: body,
+                data,
+            });
+        }
         candidates.sort_by_key(|c| c.data.priority);
-        candidates
+        Ok(candidates)
     }
 
-    fn verify_entry_signature(&self, entry_hash: &Hash, data: &SubstituteSourceData) -> bool {
+    async fn verify_entry_signature(
+        &self,
+        entry_hash: &Hash,
+        data: &SubstituteSourceData,
+    ) -> Result<bool, entity_store::StoreError> {
         verify::verify_entry_signature_against(
             entry_hash,
             &data.source_peer_id,
             self.content_store.as_ref(),
             self.location_index.as_ref(),
         )
+        .await
     }
 }
 
@@ -411,7 +425,18 @@ impl SubstituteConsultHook for ChainConsultHook {
             None => return Err(ConsultMiss::NoClaimedSource),
         };
 
-        let candidates = self.candidates_for(source);
+        // ⛔ A chain this peer could not READ is a transient failure of the
+        // consult (503 `substitute_chain_pending`, retry), never `Disabled` or
+        // a chain consulted without the entry it could not read.
+        let candidates = match self.candidates_for(source).await {
+            Ok(c) => c,
+            Err(e) => {
+                return Err(ConsultMiss::Transient {
+                    last_error: format!("storage_error: the substitute chain: {e}"),
+                    attempted: 0,
+                })
+            }
+        };
         if candidates.is_empty() {
             return Err(ConsultMiss::Disabled);
         }

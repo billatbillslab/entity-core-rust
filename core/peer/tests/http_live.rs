@@ -2652,6 +2652,7 @@ async fn http_outbound_resolver_selects_http_profile_when_no_tcp() {
         shared_a.location_index.as_ref(),
         &pid_a,
     )
+    .await
     .expect("resolver should select HTTP-only profile, not error");
     assert_eq!(resolved, "http://127.0.0.1:9999/entity");
     // The returned URL starts with http:// so `get_or_connect`'s

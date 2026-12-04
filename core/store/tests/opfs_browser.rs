@@ -7,6 +7,8 @@
 //! "Reopen" is a restart: a second `OpfsStore::open` of the same root replays the
 //! journal from disk, as the next boot does.
 
+// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+#![allow(clippy::disallowed_methods)]
 #![cfg(all(target_arch = "wasm32", feature = "wasm-persist", feature = "testing"))]
 
 use entity_entity::Entity;

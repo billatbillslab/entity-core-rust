@@ -160,6 +160,10 @@ pub fn ingest_envelope_signatures(
 /// one up (`find_signature_by_signer`) still finds it, as landed §6.5
 /// promises — the context is *"a contract surface, not a binding shape"*
 /// (`EXTENSION-ATTESTATION` §4.0).
+// step 4: a synchronous ingest whose every other step is a write
+// (`keep_with_identity`); it waits when the write path can. An identity it
+// cannot read keeps no signature (a later verify refuses, never admits).
+#[allow(clippy::disallowed_methods)]
 pub fn ingest_envelope_signatures_scoped(
     root_content_hash: Option<Hash>,
     included: &BTreeMap<Hash, Entity>,

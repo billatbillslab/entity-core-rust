@@ -222,22 +222,45 @@ impl IdentityHandler {
     /// ⛔ **Retain, keep, bind** for a LOCAL create, supersede or revoke:
     /// the entitled signers' carried signatures are kept before `att` binds
     /// at `path` (item 22, [`Self::keep_entitled_carried`]). Returns the
-    /// attestation's hash.
-    pub(crate) fn persist_kept(
+    /// attestation's hash, or the refusal: `400 invalid_request` for an
+    /// attestation that does not encode or persist, and ⛔ **`500
+    /// storage_error` / `507` when an entitled signer's identity could not be
+    /// READ** — never answered as *no identity*, which bound the attestation
+    /// with its signature silently not kept.
+    pub(crate) async fn persist_kept(
         &self,
         ctx: &HandlerContext,
         path: &str,
         att: AttestationData,
-    ) -> Result<Hash, entity_attestation::AttestationError> {
-        let hash = att.to_entity()?.content_hash;
+    ) -> Result<Hash, Box<HandlerResult>> {
+        let invalid = |e: entity_attestation::AttestationError| {
+            Box::new(error(STATUS_BAD_REQUEST, "invalid_request", &e.to_string()))
+        };
+        let hash = att.to_entity().map_err(invalid)?.content_hash;
         let window = entity_store::Retentions::new();
-        self.keep_entitled_carried(
+        let mut identities = Vec::new();
+        for signer in self.entitled_with_carried_signatures(
             &hash,
             &att,
             &ctx.included,
             &std::collections::HashSet::new(),
-            &window,
-        );
+        ) {
+            let identity = match ctx.included.get(&signer).cloned() {
+                Some(i) => i,
+                None => match self.content_store.load(&signer).await {
+                    Ok(Some(i)) => i,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        return Err(Box::new(entity_handler::store_refusal_result(
+                            &e,
+                            "identity: an entitled signer's identity",
+                        )))
+                    }
+                },
+            };
+            identities.push((signer, identity));
+        }
+        self.keep_entitled_carried(&hash, &identities, &ctx.included, &window);
         persist_attestation(
             &self.content_store,
             &self.location_index,
@@ -245,6 +268,7 @@ impl IdentityHandler {
             path,
             att,
         )
+        .map_err(invalid)
     }
 
     /// ⛔ **§6.3 phase 1 on a LOCAL create** — `create_attestation`,
@@ -523,6 +547,11 @@ impl IdentityHandler {
     ///
     /// Convergence framing: this is the local-peer ideal-state cleanup.
     /// Other peers cascade when the revocation arrives via sync.
+    // step 4: the §6.4 cascade is ONE statement for every road, and the
+    // arrival pass (a `PostMergeHook`) runs it inside the synchronous merge.
+    // ⚠ A slot whose cap fails to read is skipped here, so that cap is left
+    // unmarked until this read can wait and refuse (PLAN-2026-11-18-a step 4).
+    #[allow(clippy::disallowed_methods)]
     pub(crate) fn revoke_peer_to_controller_cap(&self, controller_attested: &Hash) {
         for g in self.granted_controller_caps() {
             if self.granted_cap_grantee(&g) == Some(*controller_attested) {

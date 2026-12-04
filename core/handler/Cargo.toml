@@ -19,3 +19,5 @@ tracing.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }
+# K-41 rows: `ColdBodiesStore::make_unreadable`.
+entity-store = { workspace = true, features = ["testing"] }

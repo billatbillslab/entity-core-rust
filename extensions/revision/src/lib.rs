@@ -27,6 +27,38 @@ use dag::{
 };
 use merge::{merge_snapshots, store_conflict};
 
+/// What an operation's body fails with: a handler error, or ⛔ **a read of
+/// something this peer holds that failed** (PLAN-2026-11-18-a step 3, K-41),
+/// which `handle` answers `500 storage_error` (or `507`) — never the answer
+/// its absence would have given (a shorter log, another merge base, a
+/// fast-forward that is not one).
+#[derive(Debug)]
+enum RevError {
+    Handler(HandlerError),
+    Store(entity_store::StoreError),
+}
+
+impl From<HandlerError> for RevError {
+    fn from(e: HandlerError) -> Self {
+        RevError::Handler(e)
+    }
+}
+
+impl From<entity_store::StoreError> for RevError {
+    fn from(e: entity_store::StoreError) -> Self {
+        RevError::Store(e)
+    }
+}
+
+impl std::fmt::Display for RevError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RevError::Handler(e) => e.fmt(f),
+            RevError::Store(e) => e.fmt(f),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Prefix hashing and path utilities (EXTENSION-REVISION v3.0 §3.1)
 // ---------------------------------------------------------------------------
@@ -181,7 +213,7 @@ fn encode_cascade_warnings(warnings: &[CascadeWarning]) -> Option<entity_ecf::Va
 /// The revision handler: system/revision with 16 operations.
 pub struct RevisionHandler {
     content_store: Arc<dyn ContentStore>,
-    location_index: Arc<dyn LocationIndex>,
+    location_index: Arc<dyn entity_store::WritePipeline>,
     /// Per-prefix mutex for serializing commits.
     prefix_locks: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     local_peer_id: String,
@@ -191,7 +223,7 @@ pub struct RevisionHandler {
 impl RevisionHandler {
     pub fn new(
         content_store: Arc<dyn ContentStore>,
-        location_index: Arc<dyn LocationIndex>,
+        location_index: Arc<dyn entity_store::WritePipeline>,
         local_peer_id: String,
     ) -> Self {
         let qualified_pattern = format!("/{}/system/revision", local_peer_id);
@@ -252,6 +284,14 @@ impl Handler for RevisionHandler {
                 "unsupported_operation",
                 &format!("unknown: {}", ctx.operation),
             )),
+        };
+        let result = match result {
+            Ok(r) => Ok(r),
+            Err(RevError::Store(e)) => Ok(entity_handler::store_refusal_result(
+                &e,
+                &format!("system/revision:{}", ctx.operation),
+            )),
+            Err(RevError::Handler(e)) => Err(e),
         };
         match &result {
             Ok(r) => tracing::debug!(
@@ -346,7 +386,7 @@ impl Handler for RevisionHandler {
 // ---------------------------------------------------------------------------
 
 impl RevisionHandler {
-    async fn handle_commit(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_commit(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
         let prefix = decode_commit_params(&ctx.params.data)?;
 
         let lock = self.get_prefix_lock(&prefix);
@@ -359,7 +399,7 @@ impl RevisionHandler {
                 &prefix,
                 &self.local_peer_id,
             )
-            .map_err(HandlerError::Internal)?;
+            .await?;
 
         // EXTENSION-REVISION §4.3.1 commit-result (authoritative handler wire
         // spec, line 699):
@@ -396,7 +436,7 @@ impl RevisionHandler {
 // ---------------------------------------------------------------------------
 
 impl RevisionHandler {
-    async fn handle_config(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_config(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
         let params = decode_config_params(&ctx.params.data)?;
 
         match params.action.as_str() {
@@ -417,7 +457,7 @@ impl RevisionHandler {
         &self,
         ctx: &HandlerContext,
         params: &ConfigParams,
-    ) -> Result<HandlerResult, HandlerError> {
+    ) -> Result<HandlerResult, RevError> {
         let config_data = params.config_data.as_ref().ok_or_else(|| {
             HandlerError::InvalidParams("config field required for action \"set\"".into())
         })?;
@@ -472,12 +512,14 @@ impl RevisionHandler {
             }
         }
 
-        let previous_hash = self.location_index.get(&config_path);
-        let was_auto_version = previous_hash
-            .and_then(|h| self.content_store.get(&h))
-            .and_then(|e| engine::decode_revision_config(&e.data))
-            .map(|c| c.auto_version)
-            .unwrap_or(false);
+        let previous_hash = self.location_index.lookup(&config_path).await?;
+        let was_auto_version = match previous_hash {
+            Some(h) => self.content_store.load(&h).await?,
+            None => None,
+        }
+        .and_then(|e| engine::decode_revision_config(&e.data))
+        .map(|c| c.auto_version)
+        .unwrap_or(false);
 
         let config_entity = Entity::new("system/revision/config", config_data)
             .map_err(|e| HandlerError::Internal(e.to_string()))?;
@@ -569,7 +611,7 @@ impl RevisionHandler {
         &self,
         ctx: &HandlerContext,
         params: &ConfigParams,
-    ) -> Result<HandlerResult, HandlerError> {
+    ) -> Result<HandlerResult, RevError> {
         // ⛔ H-2: the address is the request's `prefix`, never `name` (a label).
         // D1, then D2 on the prefix resolved to absolute (§3.1 `prefix_hash`).
         let prefix = match params.prefix.as_deref() {
@@ -594,7 +636,7 @@ impl RevisionHandler {
         let ph = prefix_hash(&abs_prefix);
         let config_path = rev_config_path(&self.local_peer_id, &ph);
 
-        let previous_hash = self.location_index.get(&config_path);
+        let previous_hash = self.location_index.lookup(&config_path).await?;
         let previous_hash = match previous_hash {
             Some(h) => h,
             None => {
@@ -621,7 +663,8 @@ impl RevisionHandler {
 
         let prev_config = self
             .content_store
-            .get(&previous_hash)
+            .load(&previous_hash)
+            .await?
             .and_then(|e| engine::decode_revision_config(&e.data));
         let was_auto_version = prev_config
             .as_ref()
@@ -678,10 +721,7 @@ impl RevisionHandler {
 // is the rejection point.
 
 impl RevisionHandler {
-    async fn handle_merge_config(
-        &self,
-        ctx: &HandlerContext,
-    ) -> Result<HandlerResult, HandlerError> {
+    async fn handle_merge_config(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
         let params = decode_merge_config_params(&ctx.params.data)?;
 
         // Validate scope.
@@ -1118,7 +1158,7 @@ fn build_config_result(
 // ---------------------------------------------------------------------------
 
 impl RevisionHandler {
-    async fn handle_log(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_log(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
         let (prefix, limit, start_at) = decode_log_params(&ctx.params.data)?;
         let effective_limit = limit.unwrap_or(50);
 
@@ -1155,7 +1195,8 @@ impl RevisionHandler {
             walk_root,
             effective_limit + 1,
             None,
-        );
+        )
+        .await?;
 
         let has_more = history.len() > effective_limit;
 
@@ -1164,7 +1205,7 @@ impl RevisionHandler {
         let mut version_hash_values = Vec::new();
         for h in history.iter().take(effective_limit) {
             version_hash_values.push(entity_ecf::Value::Bytes(h.to_bytes().to_vec()));
-            if let Some(entity) = self.content_store.get(h) {
+            if let Some(entity) = self.content_store.load(h).await? {
                 included.insert(*h, entity);
             }
         }
@@ -1189,7 +1230,7 @@ impl RevisionHandler {
 // ---------------------------------------------------------------------------
 
 impl RevisionHandler {
-    async fn handle_status(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_status(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
         let prefix = decode_prefix_only(&ctx.params.data)?;
 
         let abs_prefix = resolve_prefix(&prefix, &self.local_peer_id);
@@ -1232,7 +1273,7 @@ impl RevisionHandler {
         let pending_count = match head_hash {
             Some(h) => {
                 let current = self.compute_snapshot_bindings(&prefix);
-                match self.get_version_bindings(h) {
+                match self.get_version_bindings(h).await {
                     Ok(head_bindings) => {
                         let mut diff = 0usize;
                         for (p, hash) in &current {
@@ -1247,7 +1288,9 @@ impl RevisionHandler {
                         }
                         diff
                     }
-                    Err(_) => 0,
+                    // ⛔ A head this peer cannot READ is not an absent one (K-41).
+                    Err(RevError::Store(e)) => return Err(e.into()),
+                    Err(RevError::Handler(_)) => 0,
                 }
             }
             None => self.compute_snapshot_bindings(&prefix).len(),
@@ -1285,13 +1328,11 @@ impl RevisionHandler {
 // ---------------------------------------------------------------------------
 
 impl RevisionHandler {
-    async fn handle_find_ancestor(
-        &self,
-        ctx: &HandlerContext,
-    ) -> Result<HandlerResult, HandlerError> {
+    async fn handle_find_ancestor(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
         let (version_a, version_b) = decode_ancestor_params(&ctx.params.data)?;
 
-        let ancestor = find_common_ancestor(self.content_store.as_ref(), version_a, version_b);
+        let ancestor =
+            find_common_ancestor(self.content_store.as_ref(), version_a, version_b).await?;
 
         let mut fields = Vec::new();
         if let Some(a) = ancestor {
@@ -1317,7 +1358,7 @@ impl RevisionHandler {
 // ---------------------------------------------------------------------------
 
 impl RevisionHandler {
-    async fn handle_branch(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_branch(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
         let (prefix, action, name, from) = decode_branch_params(&ctx.params.data)?;
 
         let abs_prefix = resolve_prefix(&prefix, &self.local_peer_id);
@@ -1389,7 +1430,7 @@ impl RevisionHandler {
                     })
                     .collect();
 
-                let active_name = self.read_active_branch(&ph);
+                let active_name = self.read_active_branch(&ph).await?;
 
                 let mut fields = vec![];
                 if let Some(ref name) = active_name {
@@ -1417,7 +1458,7 @@ impl RevisionHandler {
                 })?;
 
                 // Cannot delete active branch
-                let active = self.read_active_branch(&ph);
+                let active = self.read_active_branch(&ph).await?;
                 if active.as_deref() == Some(branch_name.as_str()) {
                     return Ok(error_result(
                         STATUS_BAD_REQUEST,
@@ -1463,7 +1504,7 @@ impl RevisionHandler {
 // ---------------------------------------------------------------------------
 
 impl RevisionHandler {
-    async fn handle_tag(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_tag(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
         let (prefix, action, name, version) = decode_tag_params(&ctx.params.data)?;
 
         let abs_prefix = resolve_prefix(&prefix, &self.local_peer_id);
@@ -1577,7 +1618,7 @@ impl RevisionHandler {
 // ---------------------------------------------------------------------------
 
 impl RevisionHandler {
-    async fn handle_checkout(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_checkout(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
         let (prefix, branch, version_hash) = decode_checkout_params(&ctx.params.data)?;
 
         let abs_prefix = resolve_prefix(&prefix, &self.local_peer_id);
@@ -1596,16 +1637,16 @@ impl RevisionHandler {
         } else if let Some(vh) = version_hash {
             (vh, None) // detached HEAD
         } else {
-            return Err(HandlerError::InvalidParams(
-                "must specify branch or version".into(),
-            ));
+            return Err(
+                HandlerError::InvalidParams("must specify branch or version".into()).into(),
+            );
         };
 
         // checkout_under_auto_version policy (PROPOSAL-REVISION-AUTO-VERSION-FIX
         // §6A.4). If auto-version is ON for this prefix, checkout is a state-
         // restoration operation that generates intermediate versions. The policy
         // field lets operators choose allow/warn/deny.
-        let (auto_version_on, policy) = self.auto_version_policy_for(&prefix);
+        let (auto_version_on, policy) = self.auto_version_policy_for(&prefix).await?;
         if auto_version_on && policy == "deny" {
             return Ok(error_result(
                 STATUS_BAD_REQUEST,
@@ -1617,7 +1658,7 @@ impl RevisionHandler {
         }
 
         // Get target bindings via trie
-        let target_snap_bindings = self.get_version_bindings(target_version)?;
+        let target_snap_bindings = self.get_version_bindings(target_version).await?;
 
         // S1: check for uncommitted changes (advisory warning per §4.4.12)
         let head_path = rev_head_path(&self.local_peer_id, &ph);
@@ -1628,11 +1669,17 @@ impl RevisionHandler {
         // version (in-flight writes pending AV capture, untracked paths,
         // prior app state) MUST be preserved. Empty-trie fallback when
         // there is no committed head yet (first-ever sync).
-        let committed_head_bindings = self
-            .location_index
-            .get(&head_path)
-            .and_then(|h| self.get_version_bindings(h).ok())
-            .unwrap_or_default();
+        //
+        // ⛔ A head this peer cannot READ is `Err`, never the empty trie: read
+        // as empty, every live path counted as uncommitted (K-41).
+        let committed_head_bindings = match self.location_index.lookup(&head_path).await? {
+            Some(h) => match self.get_version_bindings(h).await {
+                Ok(b) => b,
+                Err(RevError::Store(e)) => return Err(e.into()),
+                Err(RevError::Handler(_)) => BTreeMap::new(),
+            },
+            None => BTreeMap::new(),
+        };
         let has_uncommitted = committed_head_bindings != live_tree_bindings;
 
         // Advance head and active-branch BEFORE applying bindings (§6A rule).
@@ -1725,7 +1772,7 @@ impl RevisionHandler {
 // ---------------------------------------------------------------------------
 
 impl RevisionHandler {
-    async fn handle_merge(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_merge(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
         let mp = decode_merge_params(&ctx.params.data)?;
         // H-7 (§3c.3 item 4): the per-call rule is validated when it is
         // written, which is now — before the head is read or anything merged.
@@ -1747,7 +1794,7 @@ impl RevisionHandler {
         let _guard = lock.lock().await;
 
         // W6/W7: load config for oscillation_depth and merge_order fallback
-        let prefix_config = self.load_prefix_config(&ph);
+        let prefix_config = self.load_prefix_config(&ph).await?;
         let merge_order = mp
             .merge_order
             .as_deref()
@@ -1768,7 +1815,8 @@ impl RevisionHandler {
         };
 
         // Check relationship
-        let rel = check_relationship(self.content_store.as_ref(), local_head, remote_version);
+        let rel =
+            check_relationship(self.content_store.as_ref(), local_head, remote_version).await?;
 
         match rel {
             Relationship::InSync => {
@@ -1794,16 +1842,16 @@ impl RevisionHandler {
                 // live-tree paths not in either version (in-flight writes
                 // pending AV capture, untracked paths, prior app state) are
                 // preserved. Captured BEFORE the head advance below.
-                let local_head_bindings = self.get_version_bindings(local_head)?;
+                let local_head_bindings = self.get_version_bindings(local_head).await?;
                 // Fast-forward: just move head to remote
                 self.location_index.set(&head_path, remote_version);
                 // Also advance active branch pointer
-                if let Some(branch_name) = self.read_active_branch(&ph) {
+                if let Some(branch_name) = self.read_active_branch(&ph).await? {
                     let branch_path = rev_branch_path(&self.local_peer_id, &ph, &branch_name);
                     self.location_index.set(&branch_path, remote_version);
                 }
                 // Apply remote bindings to tree
-                let remote_bindings = self.get_version_bindings(remote_version)?;
+                let remote_bindings = self.get_version_bindings(remote_version).await?;
                 let ff_warnings = self
                     .apply_snapshot_diff(&prefix, &local_head_bindings, &remote_bindings)
                     .map_err(|rejected| {
@@ -1830,11 +1878,13 @@ impl RevisionHandler {
         // Content-identity check: if local and remote have the same root trie, they're converged
         let local_entry = self
             .content_store
-            .get(&local_head)
+            .load(&local_head)
+            .await?
             .and_then(|e| decode_revision_entry(&e));
         let remote_entry = self
             .content_store
-            .get(&remote_version)
+            .load(&remote_version)
+            .await?
             .and_then(|e| decode_revision_entry(&e));
 
         if let (Some(ref le), Some(ref re)) = (&local_entry, &remote_entry) {
@@ -1852,13 +1902,13 @@ impl RevisionHandler {
 
         // Find common ancestor
         let ancestor_hash =
-            find_common_ancestor(self.content_store.as_ref(), local_head, remote_version);
+            find_common_ancestor(self.content_store.as_ref(), local_head, remote_version).await?;
 
         // Get bindings via trie
-        let local_bindings = self.get_version_bindings(local_head)?;
-        let remote_bindings = self.get_version_bindings(remote_version)?;
+        let local_bindings = self.get_version_bindings(local_head).await?;
+        let remote_bindings = self.get_version_bindings(remote_version).await?;
         let ancestor_bindings = match ancestor_hash {
-            Some(ah) => Some(self.get_version_bindings(ah)?),
+            Some(ah) => Some(self.get_version_bindings(ah).await?),
             None => None,
         };
 
@@ -1885,7 +1935,8 @@ impl RevisionHandler {
             norm_local_ver,
             norm_remote_ver,
             &self.local_peer_id,
-        );
+        )
+        .await?;
         // §5.3: delegate the paths whose strategy names a merge handler.
         self.delegate_to_merge_handlers(ctx, &mut merge_result)
             .await;
@@ -1944,7 +1995,9 @@ impl RevisionHandler {
             &parents,
             local_head,
             osc_depth,
-        ) {
+        )
+        .await?
+        {
             return Ok(merge_status_result(
                 "oscillation_detected",
                 None,
@@ -1971,7 +2024,7 @@ impl RevisionHandler {
         // pre-existing bug where merge left branches/{name} lagging head
         // (cherry-pick and revert already advanced it; merge did not).
         self.location_index.set(&head_path, version_hash);
-        if let Some(branch_name) = self.read_active_branch(&ph) {
+        if let Some(branch_name) = self.read_active_branch(&ph).await? {
             let branch_path = rev_branch_path(&self.local_peer_id, &ph, &branch_name);
             self.location_index.set(&branch_path, version_hash);
         }
@@ -2050,7 +2103,7 @@ impl RevisionHandler {
 // ---------------------------------------------------------------------------
 
 impl RevisionHandler {
-    async fn handle_resolve(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_resolve(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
         let (prefix, path, resolved_hash) = decode_resolve_params(&ctx.params.data)?;
 
         let abs_prefix = resolve_prefix(&prefix, &self.local_peer_id);
@@ -2138,13 +2191,13 @@ impl RevisionHandler {
 // ---------------------------------------------------------------------------
 
 impl RevisionHandler {
-    async fn handle_diff(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_diff(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
         let (prefix, base_version, target_version) = decode_diff_params(&ctx.params.data)?;
 
         let _ = prefix; // prefix kept for API consistency
 
-        let base_bindings = self.get_version_bindings(base_version)?;
-        let target_bindings = self.get_version_bindings(target_version)?;
+        let base_bindings = self.get_version_bindings(base_version).await?;
+        let target_bindings = self.get_version_bindings(target_version).await?;
 
         // Compute diff using added/changed/removed maps + unchanged count
         let mut added = Vec::new();
@@ -2231,10 +2284,7 @@ impl RevisionHandler {
 // ---------------------------------------------------------------------------
 
 impl RevisionHandler {
-    async fn handle_cherry_pick(
-        &self,
-        ctx: &HandlerContext,
-    ) -> Result<HandlerResult, HandlerError> {
+    async fn handle_cherry_pick(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
         let vop = decode_version_op_params(&ctx.params.data)?;
         let prefix = vop.prefix;
         let version_hash = vop.version;
@@ -2248,7 +2298,8 @@ impl RevisionHandler {
         // Get the version to cherry-pick
         let version_entity = self
             .content_store
-            .get(&version_hash)
+            .load(&version_hash)
+            .await?
             .ok_or_else(|| HandlerError::InvalidParams("version not found".into()))?;
         let entry = decode_revision_entry(&version_entity)
             .ok_or_else(|| HandlerError::InvalidParams("invalid revision entry".into()))?;
@@ -2292,9 +2343,9 @@ impl RevisionHandler {
             .ok_or_else(|| HandlerError::InvalidParams("no head for this prefix".into()))?;
 
         // Three-way merge: ancestor = version's parent bindings, local = current, remote = version's bindings
-        let ancestor_bindings = self.get_version_bindings(parent_hash)?;
-        let local_bindings = self.get_version_bindings(local_head)?;
-        let version_bindings = self.get_version_bindings(version_hash)?;
+        let ancestor_bindings = self.get_version_bindings(parent_hash).await?;
+        let local_bindings = self.get_version_bindings(local_head).await?;
+        let version_bindings = self.get_version_bindings(version_hash).await?;
 
         let mut merge_result = merge_snapshots(
             Some(&ancestor_bindings),
@@ -2307,7 +2358,8 @@ impl RevisionHandler {
             local_head,
             version_hash,
             &self.local_peer_id,
-        );
+        )
+        .await?;
         // §5.3: delegate the paths whose strategy names a merge handler.
         self.delegate_to_merge_handlers(ctx, &mut merge_result)
             .await;
@@ -2338,7 +2390,7 @@ impl RevisionHandler {
 
         // Advance head and active-branch BEFORE applying bindings (§6A rule).
         self.location_index.set(&head_path, new_vh);
-        if let Some(branch_name) = self.read_active_branch(&ph) {
+        if let Some(branch_name) = self.read_active_branch(&ph).await? {
             let branch_path = rev_branch_path(&self.local_peer_id, &ph, &branch_name);
             self.location_index.set(&branch_path, new_vh);
         }
@@ -2430,7 +2482,7 @@ impl RevisionHandler {
 // ---------------------------------------------------------------------------
 
 impl RevisionHandler {
-    async fn handle_revert(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_revert(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
         let vop = decode_version_op_params(&ctx.params.data)?;
         let prefix = vop.prefix;
         let version_hash = vop.version;
@@ -2443,7 +2495,8 @@ impl RevisionHandler {
 
         let version_entity = self
             .content_store
-            .get(&version_hash)
+            .load(&version_hash)
+            .await?
             .ok_or_else(|| HandlerError::InvalidParams("version not found".into()))?;
         let entry = decode_revision_entry(&version_entity)
             .ok_or_else(|| HandlerError::InvalidParams("invalid revision entry".into()))?;
@@ -2481,9 +2534,9 @@ impl RevisionHandler {
             .location_index
             .get(&head_path)
             .ok_or_else(|| HandlerError::InvalidParams("no head for this prefix".into()))?;
-        let ancestor_bindings = self.get_version_bindings(version_hash)?;
-        let local_bindings = self.get_version_bindings(local_head)?;
-        let parent_bindings_raw = self.get_version_bindings(parent_hash)?;
+        let ancestor_bindings = self.get_version_bindings(version_hash).await?;
+        let local_bindings = self.get_version_bindings(local_head).await?;
+        let parent_bindings_raw = self.get_version_bindings(parent_hash).await?;
 
         // EXTENSION-REVISION v3.1 §4.4.4 Amendment 3 + cross-impl
         // absorption (Rust SPEC-AMBIGUITIES Q2 → validator
@@ -2514,7 +2567,8 @@ impl RevisionHandler {
             local_head,
             version_hash,
             &self.local_peer_id,
-        );
+        )
+        .await?;
         // §5.3: delegate the paths whose strategy names a merge handler.
         self.delegate_to_merge_handlers(ctx, &mut merge_result)
             .await;
@@ -2545,7 +2599,7 @@ impl RevisionHandler {
 
         // Advance head and active-branch BEFORE applying bindings (§6A rule).
         self.location_index.set(&head_path, new_vh);
-        if let Some(branch_name) = self.read_active_branch(&ph) {
+        if let Some(branch_name) = self.read_active_branch(&ph).await? {
             let branch_path = rev_branch_path(&self.local_peer_id, &ph, &branch_name);
             self.location_index.set(&branch_path, new_vh);
         }
@@ -2637,7 +2691,7 @@ impl RevisionHandler {
 // ---------------------------------------------------------------------------
 
 impl RevisionHandler {
-    async fn handle_fetch(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_fetch(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
         let (prefix, depth, since) = decode_fetch_walk_params(&ctx.params.data)?;
         let effective_depth = depth.unwrap_or(50);
 
@@ -2668,7 +2722,8 @@ impl RevisionHandler {
             head_hash,
             effective_depth + 1,
             since,
-        );
+        )
+        .await?;
         let has_more = history.len() > effective_depth;
 
         // Collect version entities + root trie node entities in included
@@ -2676,10 +2731,10 @@ impl RevisionHandler {
         let mut version_hash_values = Vec::new();
         for h in history.iter().take(effective_depth) {
             version_hash_values.push(entity_ecf::Value::Bytes(h.to_bytes().to_vec()));
-            if let Some(entity) = self.content_store.get(h) {
+            if let Some(entity) = self.content_store.load(h).await? {
                 // Include the root trie node as well
                 if let Some(entry) = decode_revision_entry(&entity) {
-                    if let Some(root_entity) = self.content_store.get(&entry.root) {
+                    if let Some(root_entity) = self.content_store.load(&entry.root).await? {
                         included.insert(entry.root, root_entity);
                     }
                 }
@@ -2713,7 +2768,7 @@ impl RevisionHandler {
 // ---------------------------------------------------------------------------
 
 impl RevisionHandler {
-    async fn handle_push(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_push(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
         let (prefix, remote) = decode_push_params(&ctx.params.data)?;
 
         let abs_prefix = resolve_prefix(&prefix, &self.local_peer_id);
@@ -2732,7 +2787,7 @@ impl RevisionHandler {
         let remote_head = self.location_index.get(&remote_head_path);
 
         if let Some(rh) = remote_head {
-            let rel = check_relationship(self.content_store.as_ref(), rh, local_head);
+            let rel = check_relationship(self.content_store.as_ref(), rh, local_head).await?;
             match rel {
                 Relationship::InSync => {
                     return Ok(push_status_result("nothing_to_push", 0));
@@ -2752,10 +2807,11 @@ impl RevisionHandler {
 
         // Count versions to push
         let versions = if let Some(rh) = remote_head {
-            let history = walk_history(self.content_store.as_ref(), local_head, 1000, Some(rh));
+            let history =
+                walk_history(self.content_store.as_ref(), local_head, 1000, Some(rh)).await?;
             history.len()
         } else {
-            let history = walk_history(self.content_store.as_ref(), local_head, 1000, None);
+            let history = walk_history(self.content_store.as_ref(), local_head, 1000, None).await?;
             history.len()
         };
 
@@ -2771,10 +2827,7 @@ impl RevisionHandler {
 // ---------------------------------------------------------------------------
 
 impl RevisionHandler {
-    async fn handle_fetch_entities(
-        &self,
-        ctx: &HandlerContext,
-    ) -> Result<HandlerResult, HandlerError> {
+    async fn handle_fetch_entities(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
         let (prefix, snapshot_root, hashes) = decode_fetch_entities_params(&ctx.params.data)?;
 
         let abs_prefix = resolve_prefix(&prefix, &self.local_peer_id);
@@ -2783,14 +2836,20 @@ impl RevisionHandler {
         // I3: verify snapshot root is reachable from this prefix's head
         let head_path = rev_head_path(&self.local_peer_id, &ph);
         if let Some(head) = self.location_index.get(&head_path) {
-            let history = walk_history(self.content_store.as_ref(), head, 1000, None);
-            let root_valid = history.iter().any(|vh| {
-                self.content_store
-                    .get(vh)
+            let history = walk_history(self.content_store.as_ref(), head, 1000, None).await?;
+            let mut root_valid = false;
+            for vh in &history {
+                if self
+                    .content_store
+                    .load(vh)
+                    .await?
                     .and_then(|e| decode_revision_entry(&e))
-                    .map(|entry| entry.root == snapshot_root)
-                    .unwrap_or(false)
-            });
+                    .is_some_and(|entry| entry.root == snapshot_root)
+                {
+                    root_valid = true;
+                    break;
+                }
+            }
             if !root_valid {
                 return Ok(error_result(
                     STATUS_BAD_REQUEST,
@@ -2858,7 +2917,7 @@ impl RevisionHandler {
 // ---------------------------------------------------------------------------
 
 impl RevisionHandler {
-    async fn handle_fetch_diff(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_fetch_diff(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
         // EXTENSION-REVISION v3.6 §4.4.19: fetch-diff is unambiguously
         // executor-local under any dispatch shape — the implicit target is
         // the executor peer's current head, the base lookup is in the
@@ -2904,7 +2963,8 @@ impl RevisionHandler {
         };
         let target_root = match self
             .content_store
-            .get(&head_hash)
+            .load(&head_hash)
+            .await?
             .and_then(|e| decode_revision_entry(&e))
         {
             Some(entry) => entry.root,
@@ -2920,7 +2980,7 @@ impl RevisionHandler {
         // Resolve base. Zero/absent → full closure (empty skip set).
         let mut skip: std::collections::HashSet<Hash> = std::collections::HashSet::new();
         if let Some(base_hash) = base {
-            let base_entity = match self.content_store.get(&base_hash) {
+            let base_entity = match self.content_store.load(&base_hash).await? {
                 Some(e) => e,
                 None => {
                     return Ok(error_result(
@@ -3015,7 +3075,7 @@ fn decode_fetch_diff_params(data: &[u8]) -> Result<(String, Option<Hash>), Handl
 const PULL_MAX_ROUNDS: usize = 32;
 
 impl RevisionHandler {
-    async fn handle_pull(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_pull(&self, ctx: &HandlerContext) -> Result<HandlerResult, RevError> {
         let (params, strategy, deletion_resolution) = decode_pull_params(&ctx.params.data)?;
         if params.prefix.is_empty() {
             return Ok(error_result(
@@ -3155,7 +3215,7 @@ impl RevisionHandler {
 
         // 3. Walk the remote's trie locally; iteratively fetch-entities
         //    until the closure is complete or we hit the round cap.
-        let version_entity = match self.content_store.get(&head) {
+        let version_entity = match self.content_store.load(&head).await? {
             Some(e) => e,
             None => {
                 return Ok(error_result(
@@ -3177,7 +3237,7 @@ impl RevisionHandler {
         };
 
         for round in 0..PULL_MAX_ROUNDS {
-            let missing = collect_missing_pull_hashes(self.content_store.as_ref(), root);
+            let missing = collect_missing_pull_hashes(self.content_store.as_ref(), root).await?;
             if missing.is_empty() {
                 break;
             }
@@ -3400,58 +3460,73 @@ fn decode_fetch_result_head(data: &[u8]) -> Option<Hash> {
 /// Walk the trie at `root`, collecting trie-node hashes the local store
 /// doesn't have AND leaf binding hashes the local store doesn't have.
 /// Mirrors Go's `collectMissingPullHashes` (entity-core-go/ext/revision/pull.go).
-fn collect_missing_pull_hashes(store: &dyn ContentStore, root: Hash) -> Vec<Hash> {
+///
+/// ⛔ **A trie node this peer holds and cannot READ is `Err`**, never a node
+/// with nothing under it: skipping it requested none of its children, and the
+/// pull completed over a closure it never had (K-41). The walk is the same
+/// depth-first pre-order as before, kept on an explicit stack so it can wait.
+async fn collect_missing_pull_hashes(
+    store: &dyn ContentStore,
+    root: Hash,
+) -> Result<Vec<Hash>, entity_store::StoreError> {
     if root.is_zero() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut seen: std::collections::HashSet<Hash> = std::collections::HashSet::new();
     let mut missing: Vec<Hash> = Vec::new();
-    fn visit(
+    /// Enter node `h`: its entries to walk, or none (already seen, not held —
+    /// recorded missing —, a leaf, or not a node).
+    async fn enter(
         store: &dyn ContentStore,
         h: Hash,
         seen: &mut std::collections::HashSet<Hash>,
         missing: &mut Vec<Hash>,
-    ) {
+    ) -> Result<Option<Vec<trie::Entry>>, entity_store::StoreError> {
         if h.is_zero() || !seen.insert(h) {
-            return;
+            return Ok(None);
         }
         let Some(header) = store.header(&h) else {
             // Trie node not local yet — request it.
             missing.push(h);
-            return;
+            return Ok(None);
         };
         if header.entity_type != trie::TYPE_TREE_SNAPSHOT_NODE {
             // Leaf data entity already present; nothing to walk, and its body
             // (which may be large) is not read.
-            return;
+            return Ok(None);
         }
-        let Some(node_ent) = store.get(&h) else {
-            return;
+        let Some(node_ent) = store.load(&h).await? else {
+            return Ok(None);
         };
-        let nd = match trie::SnapshotNodeData::from_cbor(&node_ent.data) {
-            Some(d) => d,
-            None => return,
-        };
-        // HAMT v4.0 walk: each entry in `data` is either a bucket of
-        // [key, value_hash] tuples (leaf-level) or a link to a sub-node.
-        // Buckets contribute value-entity hashes; links recurse.
-        for entry in &nd.data {
-            match entry {
-                trie::Entry::Bucket(tuples) => {
-                    for (_, value_hash) in tuples {
-                        if !value_hash.is_zero() && !store.has(value_hash) {
-                            missing.push(*value_hash);
-                        }
+        Ok(trie::SnapshotNodeData::from_cbor(&node_ent.data).map(|nd| nd.data))
+    }
+    // HAMT v4.0 walk: each entry in `data` is either a bucket of
+    // [key, value_hash] tuples (leaf-level) or a link to a sub-node.
+    // Buckets contribute value-entity hashes; links descend.
+    let mut stack: Vec<std::vec::IntoIter<trie::Entry>> = Vec::new();
+    if let Some(entries) = enter(store, root, &mut seen, &mut missing).await? {
+        stack.push(entries.into_iter());
+    }
+    while let Some(top) = stack.last_mut() {
+        match top.next() {
+            None => {
+                stack.pop();
+            }
+            Some(trie::Entry::Bucket(tuples)) => {
+                for (_, value_hash) in tuples {
+                    if !value_hash.is_zero() && !store.has(&value_hash) {
+                        missing.push(value_hash);
                     }
                 }
-                trie::Entry::Link(child) => {
-                    visit(store, *child, seen, missing);
+            }
+            Some(trie::Entry::Link(child)) => {
+                if let Some(entries) = enter(store, child, &mut seen, &mut missing).await? {
+                    stack.push(entries.into_iter());
                 }
             }
         }
     }
-    visit(store, root, &mut seen, &mut missing);
-    missing
+    Ok(missing)
 }
 
 impl RevisionHandler {
@@ -3647,40 +3722,56 @@ fn clone_ctx_with(parent: &HandlerContext, params: Entity, operation: String) ->
 // ---------------------------------------------------------------------------
 
 impl RevisionHandler {
-    /// Read active branch name for a prefix hash.
-    fn read_active_branch(&self, ph: &str) -> Option<String> {
+    /// Read active branch name for a prefix hash. ⛔ `Err` when the pointer
+    /// cannot be READ: answered as none, a commit or merge left the branch
+    /// behind its head (K-41).
+    async fn read_active_branch(
+        &self,
+        ph: &str,
+    ) -> Result<Option<String>, entity_store::StoreError> {
         let ab_path = rev_active_branch_path(&self.local_peer_id, ph);
-        let hash = self.location_index.get(&ab_path)?;
-        let entity = self.content_store.get(&hash)?;
-        let val: ciborium::Value = ciborium::from_reader(entity.data.as_slice()).ok()?;
-        let map = val.as_map()?;
-        for (k, v) in map {
-            if k.as_text() == Some("name") {
-                return v.as_text().map(|s| s.to_string());
-            }
-        }
-        None
+        let Some(hash) = self.location_index.lookup(&ab_path).await? else {
+            return Ok(None);
+        };
+        let Some(entity) = self.content_store.load(&hash).await? else {
+            return Ok(None);
+        };
+        Ok(engine::decode_active_branch_name(&entity))
     }
 
     /// Look up the effective auto-version + checkout policy for a prefix.
     /// Direct O(1) lookup at `/{pid}/system/revision/{ph}/config`.
     ///
     /// `ph` is the prefix hash (call `prefix_hash(resolve_prefix(...))` first).
-    fn load_prefix_config(&self, ph: &str) -> Option<engine::RevisionConfig> {
+    ///
+    /// ⛔ `Err` when the config cannot be READ: answered as none, the prefix
+    /// read as not auto-versioned with the default policies (K-41).
+    async fn load_prefix_config(
+        &self,
+        ph: &str,
+    ) -> Result<Option<engine::RevisionConfig>, entity_store::StoreError> {
         let cfg_path = rev_config_path(&self.local_peer_id, ph);
-        let hash = self.location_index.get(&cfg_path)?;
-        let entity = self.content_store.get(&hash)?;
-        engine::decode_revision_config(&entity.data)
+        let Some(hash) = self.location_index.lookup(&cfg_path).await? else {
+            return Ok(None);
+        };
+        Ok(self
+            .content_store
+            .load(&hash)
+            .await?
+            .and_then(|entity| engine::decode_revision_config(&entity.data)))
     }
 
-    fn auto_version_policy_for(&self, prefix: &str) -> (bool, String) {
+    async fn auto_version_policy_for(
+        &self,
+        prefix: &str,
+    ) -> Result<(bool, String), entity_store::StoreError> {
         let abs_prefix = resolve_prefix(prefix, &self.local_peer_id);
         let ph = prefix_hash(&abs_prefix);
-        if let Some(cfg) = self.load_prefix_config(&ph) {
+        Ok(if let Some(cfg) = self.load_prefix_config(&ph).await? {
             (cfg.auto_version, cfg.checkout_under_auto_version)
         } else {
             (false, engine::DEFAULT_CHECKOUT_POLICY.to_string())
-        }
+        })
     }
 
     /// Set the active branch name for a prefix hash.
@@ -3706,13 +3797,20 @@ impl RevisionHandler {
     /// Get version's bindings from store via trie.
     ///
     /// Loads revision entry -> gets root hash -> flattens trie to bindings.
-    fn get_version_bindings(
+    ///
+    /// ⛔ `RevError::Store` when the version cannot be READ (K-41); not held is
+    /// the `HandlerError` it was.
+    async fn get_version_bindings(
         &self,
         version_hash: Hash,
-    ) -> Result<BTreeMap<String, Hash>, HandlerError> {
-        let version_entity = self.content_store.get(&version_hash).ok_or_else(|| {
-            HandlerError::Internal(format!("version entity not found: {}", version_hash))
-        })?;
+    ) -> Result<BTreeMap<String, Hash>, RevError> {
+        let version_entity = self
+            .content_store
+            .load(&version_hash)
+            .await?
+            .ok_or_else(|| {
+                HandlerError::Internal(format!("version entity not found: {}", version_hash))
+            })?;
         let entry = decode_revision_entry(&version_entity)
             .ok_or_else(|| HandlerError::Internal("failed to decode revision entry".into()))?;
 
@@ -3861,12 +3959,19 @@ pub(crate) mod commit_logic {
     /// HEAD of the returned version entry — `None` for first commit and
     /// for dedup short-circuits when the existing HEAD entry has no
     /// parents.
-    pub fn perform_commit(
+    ///
+    /// ⛔ **Every read is `load`, and a failed one is `RevError::Store`**
+    /// (PLAN-2026-11-18-a step 3, K-41) — each was a decision: an unreadable
+    /// config committed the paths it excludes, an unreadable parent dropped
+    /// its deletion markers, an unreadable head wrote a duplicate version, and
+    /// an unreadable active-branch pointer left the branch behind. The branch
+    /// pointer is read before anything is written, so a refusal writes nothing.
+    pub(crate) async fn perform_commit(
         content_store: &dyn ContentStore,
         location_index: &dyn LocationIndex,
         prefix: &str,
         local_peer_id: &str,
-    ) -> Result<(Hash, Hash, Option<Hash>), String> {
+    ) -> Result<(Hash, Hash, Option<Hash>), RevError> {
         let abs_prefix = crate::resolve_prefix(prefix, local_peer_id);
         let ph = crate::prefix_hash(&abs_prefix);
 
@@ -3875,10 +3980,13 @@ pub(crate) mod commit_logic {
         // S2: apply exclude/exclude_types filters from config
         let bindings = {
             let cfg_path = crate::rev_config_path(local_peer_id, &ph);
-            let config = location_index.get(&cfg_path).and_then(|hash| {
-                let entity = content_store.get(&hash)?;
-                crate::engine::decode_revision_config(&entity.data)
-            });
+            let config = match location_index.lookup(&cfg_path).await? {
+                Some(hash) => content_store
+                    .load(&hash)
+                    .await?
+                    .and_then(|entity| crate::engine::decode_revision_config(&entity.data)),
+                None => None,
+            };
             if let Some(ref cfg) = config {
                 let mut filtered = BTreeMap::new();
                 for (path, hash) in &raw_bindings {
@@ -3917,7 +4025,7 @@ pub(crate) mod commit_logic {
 
         // Get current head as parent
         let head_path = crate::rev_head_path(local_peer_id, &ph);
-        let current_head = location_index.get(&head_path);
+        let current_head = location_index.lookup(&head_path).await?;
 
         // EXTENSION-REVISION v3.1 §6.1 + v3.3 D3 deletion-marker emission.
         // Every path bound in the parent version's trie MUST have an
@@ -3930,7 +4038,8 @@ pub(crate) mod commit_logic {
         // the §6.2 dedup-against-prior-head check below.
         let bindings = if let Some(parent_hash) = current_head {
             let parent_root = content_store
-                .get(&parent_hash)
+                .load(&parent_hash)
+                .await?
                 .and_then(|e| decode_revision_entry(&e))
                 .map(|e| e.root);
             if let Some(root) = parent_root {
@@ -3944,13 +4053,15 @@ pub(crate) mod commit_logic {
         };
 
         // Build trie from bindings (replaces flat snapshot)
-        let root_hash = trie::build_trie(content_store, &bindings)?;
+        let root_hash =
+            trie::build_trie(content_store, &bindings).map_err(HandlerError::Internal)?;
 
         // §6.2 dedup (MUST per M4): if the current head already records this root,
         // return it without creating a redundant entry.
         if let Some(head_hash) = current_head {
             if let Some(head_entry) = content_store
-                .get(&head_hash)
+                .load(&head_hash)
+                .await?
                 .and_then(|e| decode_revision_entry(&e))
             {
                 if head_entry.root == root_hash {
@@ -3974,34 +4085,29 @@ pub(crate) mod commit_logic {
             root: root_hash,
             parents,
         };
-        let version_entity = build_revision_entry(&entry_data)?;
+        let version_entity = build_revision_entry(&entry_data).map_err(HandlerError::Internal)?;
+
+        // The active branch, read before anything is written.
+        let ab_path = crate::rev_active_branch_path(local_peer_id, &ph);
+        let active_branch = match location_index.lookup(&ab_path).await? {
+            Some(ab_hash) => content_store
+                .load(&ab_hash)
+                .await?
+                .and_then(|ab_entity| crate::engine::decode_active_branch_name(&ab_entity)),
+            None => None,
+        };
+
         let version_hash = content_store
             .put(version_entity)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| HandlerError::Internal(e.to_string()))?;
 
         // Update head
         location_index.set(&head_path, version_hash);
 
-        // Update active branch pointer if one exists
-        let ab_path = crate::rev_active_branch_path(local_peer_id, &ph);
-        if let Some(ab_hash) = location_index.get(&ab_path) {
-            if let Some(ab_entity) = content_store.get(&ab_hash) {
-                if let Ok(val) =
-                    ciborium::from_reader::<ciborium::Value, _>(ab_entity.data.as_slice())
-                {
-                    if let Some(map) = val.as_map() {
-                        for (k, v) in map {
-                            if k.as_text() == Some("name") {
-                                if let Some(branch_name) = v.as_text() {
-                                    let branch_path =
-                                        crate::rev_branch_path(local_peer_id, &ph, branch_name);
-                                    location_index.set(&branch_path, version_hash);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        // Update active branch pointer if one exists (read above).
+        if let Some(branch_name) = active_branch {
+            let branch_path = crate::rev_branch_path(local_peer_id, &ph, &branch_name);
+            location_index.set(&branch_path, version_hash);
         }
 
         Ok((version_hash, root_hash, current_head))
@@ -4827,6 +4933,8 @@ fn ecf_key_cmp(a: &entity_ecf::Value, b: &entity_ecf::Value) -> std::cmp::Orderi
 
 #[cfg(test)]
 mod tests {
+    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_handler::HandlerContext;
     use entity_store::{MemoryContentStore, MemoryLocationIndex};
@@ -4855,7 +4963,7 @@ mod tests {
         store: Arc<MemoryContentStore>,
         li: Arc<MemoryLocationIndex>,
     ) -> RevisionHandler {
-        RevisionHandler::new(store, li, test_peer_id())
+        RevisionHandler::new(store, entity_store::Unhooked::over(li), test_peer_id())
     }
 
     fn make_params(prefix: &str, extra_fields: Vec<(&str, entity_ecf::Value)>) -> Entity {
@@ -4982,7 +5090,7 @@ mod tests {
         let li = Arc::new(MemoryLocationIndex::new());
         let handler = RevisionHandler::new(
             cold.clone() as Arc<dyn ContentStore>,
-            li.clone() as Arc<dyn LocationIndex>,
+            entity_store::Unhooked::over(li.clone()),
             test_peer_id(),
         );
         let value = put_entity(cold.as_ref(), li.as_ref(), "data/foo", "unreadable");
@@ -5384,7 +5492,10 @@ mod tests {
         // The v2 trie MUST bind the unbound path to the canonical
         // deletion marker hash (relative paths; the trie is built from
         // bindings stripped of the prefix).
-        let v2_bindings = handler.get_version_bindings(v2_head).expect("v2 bindings");
+        let v2_bindings = handler
+            .get_version_bindings(v2_head)
+            .await
+            .expect("v2 bindings");
         let marker = entity_entity::canonical_deletion_marker_hash();
         assert_eq!(
             v2_bindings.get("foo").copied(),
@@ -6332,7 +6443,7 @@ mod tests {
         let li: Arc<dyn entity_store::LocationIndex> = spy.clone();
         let handler = Arc::new(RevisionHandler::new(
             store.clone(),
-            li.clone(),
+            entity_store::Unhooked::over(li.clone()),
             test_peer_id(),
         ));
 
@@ -6425,7 +6536,7 @@ mod tests {
         let li: Arc<dyn entity_store::LocationIndex> = spy.clone();
         let handler = Arc::new(RevisionHandler::new(
             store.clone(),
-            li.clone(),
+            entity_store::Unhooked::over(li.clone()),
             test_peer_id(),
         ));
 
@@ -6492,7 +6603,7 @@ mod tests {
         let li: Arc<dyn entity_store::LocationIndex> = spy.clone();
         let handler = Arc::new(RevisionHandler::new(
             store.clone(),
-            li.clone(),
+            entity_store::Unhooked::over(li.clone()),
             test_peer_id(),
         ));
 
@@ -7241,7 +7352,7 @@ mod tests {
         li.remove(&format!("/{}/data/f", test_peer_id()));
         let vl = h7_commit(handler).await;
         assert_eq!(
-            handler.get_version_bindings(vl).unwrap().get("f"),
+            handler.get_version_bindings(vl).await.unwrap().get("f"),
             Some(&entity_entity::canonical_deletion_marker_hash()),
             "setup: the local commit must bind f to the marker, or this is not a delete"
         );
@@ -7313,6 +7424,7 @@ mod tests {
             let merged = extract_version_hash(&r.result);
             let f = handler
                 .get_version_bindings(merged)
+                .await
                 .unwrap()
                 .get("f")
                 .copied();
@@ -7811,6 +7923,7 @@ mod tests {
             assert_eq!(h7_status(&r), "merged", "pull {rule:?}");
             let f = local
                 .get_version_bindings(h7_head(&ll).unwrap())
+                .await
                 .unwrap()
                 .get("f")
                 .copied();
@@ -7836,6 +7949,158 @@ mod tests {
                 "pull carrying {rule:?} under a *.md manual config — pull forwards \
                  strategy to its merge (§3c.3 item 1)"
             );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // PLAN-2026-11-18-a step 3 (K-41): a version, config or branch pointer this
+    // peer holds and cannot READ is `(500, storage_error)`, never the answer
+    // its absence gave. Every row drives `handler.handle`.
+    // -----------------------------------------------------------------------
+
+    fn cold_handler(
+        store: Arc<entity_store::testing::ColdBodiesStore>,
+        li: Arc<MemoryLocationIndex>,
+    ) -> RevisionHandler {
+        RevisionHandler::new(store, entity_store::Unhooked::over(li), test_peer_id())
+    }
+
+    fn storage_pair(r: &HandlerResult) -> (u32, Option<String>) {
+        (
+            r.status,
+            entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c),
+        )
+    }
+
+    /// `v0 ← v1 ← v2`, head at `v0`, merge `v2`: a fast-forward (the control).
+    /// With `v1` unreadable, the ancestor walk skipped it: `v0` read as no
+    /// ancestor of `v2`, the heads as diverged, the merge base as none — a
+    /// three-way merge of a fast-forward (`200`). Now `(500, storage_error)`.
+    #[tokio::test]
+    async fn an_unreadable_version_in_the_ancestry_is_a_storage_error_not_a_divergence() {
+        for unreadable in [false, true] {
+            let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
+            let li = Arc::new(MemoryLocationIndex::new());
+            let handler = cold_handler(store.clone(), li.clone());
+            put_entity(store.as_ref(), li.as_ref(), "data/f", "0");
+            let v0 = h7_commit(&handler).await;
+            put_entity(store.as_ref(), li.as_ref(), "data/f", "1");
+            let v1 = h7_commit(&handler).await;
+            put_entity(store.as_ref(), li.as_ref(), "data/f", "2");
+            let v2 = h7_commit(&handler).await;
+            li.set(&rev_head_path(&test_peer_id(), &test_ph("data/")), v0);
+            if unreadable {
+                store.make_unreadable(v1);
+            }
+            let r = handler.handle(&h7_merge_ctx(v2, &[])).await.unwrap();
+            if unreadable {
+                assert_eq!(
+                    storage_pair(&r),
+                    (500, Some("storage_error".into())),
+                    "an unreadable ancestor was skipped: status {:?}",
+                    h7_status(&r)
+                );
+            } else {
+                // Status and result literal asserted apart: a `(STATUS_X, "…")`
+                // tuple reads as an emitted code to `status_code_vocabulary.rs`.
+                assert_eq!(r.status, STATUS_OK);
+                assert_eq!(h7_status(&r), "fast_forward", "control");
+            }
+        }
+    }
+
+    /// `log` over `v0 ← v1 ← v2` with `v1` unreadable: the walk ended at it
+    /// and served `[v2]` as the whole history (`200`). Now `(500,
+    /// storage_error)`.
+    #[tokio::test]
+    async fn an_unreadable_version_in_the_log_is_a_storage_error_not_a_shorter_history() {
+        let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let li = Arc::new(MemoryLocationIndex::new());
+        let handler = cold_handler(store.clone(), li.clone());
+        put_entity(store.as_ref(), li.as_ref(), "data/f", "0");
+        h7_commit(&handler).await;
+        put_entity(store.as_ref(), li.as_ref(), "data/f", "1");
+        let v1 = h7_commit(&handler).await;
+        put_entity(store.as_ref(), li.as_ref(), "data/f", "2");
+        h7_commit(&handler).await;
+        store.make_unreadable(v1);
+        let r = handler
+            .handle(&make_ctx("log", make_params("data/", vec![])))
+            .await
+            .unwrap();
+        assert_eq!(storage_pair(&r), (500, Some("storage_error".into())));
+    }
+
+    /// `commit` after unbinding `f`, with the parent version unreadable: the
+    /// parent's bindings read as none, so `f` got no deletion marker and the
+    /// new version recorded its deletion as mere absence (`200`) — which a
+    /// merge preserves from the other side. Now `(500, storage_error)`, and
+    /// the head does not move.
+    #[tokio::test]
+    async fn an_unreadable_parent_at_commit_is_a_storage_error_not_a_lost_deletion() {
+        let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let li = Arc::new(MemoryLocationIndex::new());
+        let handler = cold_handler(store.clone(), li.clone());
+        put_entity(store.as_ref(), li.as_ref(), "data/f", "0");
+        put_entity(store.as_ref(), li.as_ref(), "data/s", "s");
+        let v0 = h7_commit(&handler).await;
+        li.remove(&format!("/{}/data/f", test_peer_id()));
+        store.make_unreadable(v0);
+        let r = handler
+            .handle(&make_ctx("commit", make_params("data/", vec![])))
+            .await
+            .unwrap();
+        assert_eq!(
+            storage_pair(&r),
+            (500, Some("storage_error".into())),
+            "an unreadable parent dropped the deletion marker"
+        );
+        assert_eq!(h7_head(&li), Some(v0), "the head does not move");
+    }
+
+    /// A `*.md` path config says `manual`, so an edit-apart merge has a
+    /// conflict at `a.md` (the control). With the config unreadable, the
+    /// cascade skipped it and the merge resolved `a.md` three-way, cleanly
+    /// (`merged`) — by a rule nobody set. Now `(500, storage_error)`.
+    #[tokio::test]
+    async fn an_unreadable_merge_config_is_a_storage_error_not_a_different_strategy() {
+        for unreadable in [false, true] {
+            let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
+            let li = Arc::new(MemoryLocationIndex::new());
+            let handler = cold_handler(store.clone(), li.clone());
+            h7_merge_config(&handler, "*.md", Some("manual"), None).await;
+            put_entity(store.as_ref(), li.as_ref(), "data/a.md", "base");
+            put_entity(store.as_ref(), li.as_ref(), "data/b", "b0");
+            let v0 = h7_commit(&handler).await;
+            put_entity(store.as_ref(), li.as_ref(), "data/a.md", "remote-edit");
+            let vr = h7_commit(&handler).await;
+            li.set(&rev_head_path(&test_peer_id(), &test_ph("data/")), v0);
+            put_entity(store.as_ref(), li.as_ref(), "data/a.md", "base");
+            put_entity(store.as_ref(), li.as_ref(), "data/b", "b-local");
+            h7_commit(&handler).await;
+            if unreadable {
+                let cfg = li
+                    .get(&format!(
+                        "/{}/system/revision/config/merge/path/h7",
+                        test_peer_id()
+                    ))
+                    .expect("the merge config is bound");
+                store.make_unreadable(cfg);
+            }
+            let r = handler.handle(&h7_merge_ctx(vr, &[])).await.unwrap();
+            if unreadable {
+                assert_eq!(
+                    storage_pair(&r),
+                    (500, Some("storage_error".into())),
+                    "an unreadable merge config was skipped: status {:?}",
+                    h7_status(&r)
+                );
+            } else {
+                // Status and result literal asserted apart: a `(STATUS_X, "…")`
+                // tuple reads as an emitted code to `status_code_vocabulary.rs`.
+                assert_eq!(r.status, STATUS_OK);
+                assert_eq!(h7_status(&r), "merged_with_conflicts", "control");
+            }
         }
     }
 }

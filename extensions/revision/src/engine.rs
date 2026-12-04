@@ -22,9 +22,7 @@ use std::sync::{Arc, RwLock};
 
 use entity_entity::Entity;
 use entity_hash::Hash;
-use entity_store::{
-    ChangeType, ContentStore, ExecutionContext, LocationIndex, SyncTreeHook, TreeChangeEvent,
-};
+use entity_store::{ChangeType, ContentStore, ExecutionContext, SyncTreeHook, TreeChangeEvent};
 
 use crate::dag::{build_revision_entry, decode_revision_entry, RevisionEntryData};
 use entity_tree::trie;
@@ -35,7 +33,7 @@ use entity_tree::trie;
 
 pub struct RevisionEngine {
     content_store: Arc<dyn ContentStore>,
-    location_index: Arc<dyn LocationIndex>,
+    location_index: Arc<dyn entity_store::WritePipeline>,
     local_peer_id_str: String,
     /// Pre-computed `/{peer_id}/system/revision/` prefix for reentrancy guard
     /// and config listing (hash-addressed subtrees live under this prefix).
@@ -53,7 +51,7 @@ pub struct RevisionEngine {
 impl RevisionEngine {
     pub fn new(
         content_store: Arc<dyn ContentStore>,
-        location_index: Arc<dyn LocationIndex>,
+        location_index: Arc<dyn entity_store::WritePipeline>,
         local_peer_id_str: String,
     ) -> Self {
         let revision_path_prefix = format!("/{}/system/revision/", &local_peer_id_str);
@@ -102,6 +100,8 @@ impl RevisionEngine {
     /// Load + decode every auto-version-enabled config from the location index.
     /// Used by `cached_auto_version_configs` on cache miss and by the bootstrap
     /// path; not called per put.
+    // step 4: reached from `SyncTreeHook::on_tree_change` (auto-version), which cannot wait.
+    #[allow(clippy::disallowed_methods)]
     fn load_auto_version_configs(&self) -> Vec<RevisionConfig> {
         let mut result = Vec::new();
         let entries = self.location_index.list(&self.revision_path_prefix);
@@ -259,6 +259,9 @@ impl RevisionEngine {
     /// `current_head` and `tracked_root` are the values the caller observed, in
     /// that order; a CAS miss means another cascade advanced the head underneath
     /// us and the caller must re-observe both.
+    // step 4: the auto-version commit runs inside `SyncTreeHook::on_tree_change`, which
+    // cannot wait. An unreadable parent, head or branch pointer must propagate once it can.
+    #[allow(clippy::disallowed_methods)]
     #[allow(clippy::too_many_arguments)]
     fn try_emit_once(
         &self,
@@ -564,7 +567,7 @@ fn hex_width_matches_its_format_byte(hex: &str) -> bool {
     }
 }
 
-fn decode_active_branch_name(entity: &Entity) -> Option<String> {
+pub(crate) fn decode_active_branch_name(entity: &Entity) -> Option<String> {
     let val: ciborium::Value = ciborium::from_reader(entity.data.as_slice()).ok()?;
     let map = val.as_map()?;
     for (k, v) in map {
@@ -940,7 +943,7 @@ pub struct ConfigValidationError {
 /// will be added with the auto-version hook in a later stage.
 pub struct ConfigCoordinationHook {
     content_store: Arc<dyn ContentStore>,
-    location_index: Arc<dyn LocationIndex>,
+    location_index: Arc<dyn entity_store::WritePipeline>,
     /// Pre-computed `/{peer_id}/system/revision/` for detecting config events
     /// at `/{pid}/system/revision/{66hex}/config`.
     revision_prefix: String,
@@ -950,7 +953,7 @@ pub struct ConfigCoordinationHook {
 impl ConfigCoordinationHook {
     pub fn new(
         content_store: Arc<dyn ContentStore>,
-        location_index: Arc<dyn LocationIndex>,
+        location_index: Arc<dyn entity_store::WritePipeline>,
         local_peer_id: String,
     ) -> Self {
         let revision_prefix = format!("/{}/system/revision/", &local_peer_id);
@@ -1007,6 +1010,8 @@ impl ConfigCoordinationHook {
         self.write_tracking_config(&config.prefix, config.auto_version, ctx);
     }
 
+    // step 4: reached from `ConfigCoordinationHook`'s `SyncTreeHook::on_tree_change`.
+    #[allow(clippy::disallowed_methods)]
     fn decode_config_at(&self, hash: &entity_hash::Hash) -> Option<RevisionConfig> {
         let entity = self.content_store.get(hash)?;
         // Only top-level config entities; skip sub-config types like
@@ -1128,7 +1133,7 @@ pub fn tracking_config_entity_for(
 /// keep tracking a prefix whose config is gone. A no-op when nothing is bound
 /// there, and for a foreign prefix (which had no key).
 pub(crate) fn remove_legacy_tracking_config(
-    location_index: &dyn LocationIndex,
+    location_index: &dyn entity_store::WritePipeline,
     local_peer_id: &str,
     prefix: &str,
     ctx: &ExecutionContext,
@@ -1157,8 +1162,11 @@ pub fn tracking_config_path(local_peer_id: &str, canonical: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    // Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use entity_hash::Hash;
+    use entity_store::LocationIndex;
     use entity_store::{ChangeType, MemoryContentStore, MemoryLocationIndex};
 
     fn make_stores() -> (Arc<MemoryContentStore>, Arc<MemoryLocationIndex>) {
@@ -1281,7 +1289,11 @@ mod tests {
     fn coordination_creates_tracking_config_on_auto_version_enable() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
-        let hook = ConfigCoordinationHook::new(store.clone(), li.clone(), peer_id.clone());
+        let hook = ConfigCoordinationHook::new(
+            store.clone(),
+            entity_store::Unhooked::over(li.clone()),
+            peer_id.clone(),
+        );
 
         let cfg = base_config("project/", true);
         let cfg_entity = make_config_entity(&cfg);
@@ -1312,7 +1324,11 @@ mod tests {
     fn coordination_disables_tracking_config_on_auto_version_false() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
-        let hook = ConfigCoordinationHook::new(store.clone(), li.clone(), peer_id.clone());
+        let hook = ConfigCoordinationHook::new(
+            store.clone(),
+            entity_store::Unhooked::over(li.clone()),
+            peer_id.clone(),
+        );
 
         let cfg = base_config("project/", false);
         let cfg_hash = store.put(make_config_entity(&cfg)).unwrap();
@@ -1338,7 +1354,11 @@ mod tests {
     fn coordination_disables_on_config_removal() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
-        let hook = ConfigCoordinationHook::new(store.clone(), li.clone(), peer_id.clone());
+        let hook = ConfigCoordinationHook::new(
+            store.clone(),
+            entity_store::Unhooked::over(li.clone()),
+            peer_id.clone(),
+        );
 
         let cfg = base_config("project/", true);
         let prev_hash = store.put(make_config_entity(&cfg)).unwrap();
@@ -1365,7 +1385,11 @@ mod tests {
     fn coordination_skips_invalid_configs() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
-        let hook = ConfigCoordinationHook::new(store.clone(), li.clone(), peer_id.clone());
+        let hook = ConfigCoordinationHook::new(
+            store.clone(),
+            entity_store::Unhooked::over(li.clone()),
+            peer_id.clone(),
+        );
 
         // Universal prefix with auto_version:true but no excludes → invalid.
         let cfg = base_config("/", true);
@@ -1394,7 +1418,11 @@ mod tests {
     fn coordination_universal_prefix_uses_root_segment() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
-        let hook = ConfigCoordinationHook::new(store.clone(), li.clone(), peer_id.clone());
+        let hook = ConfigCoordinationHook::new(
+            store.clone(),
+            entity_store::Unhooked::over(li.clone()),
+            peer_id.clone(),
+        );
 
         let mut cfg = base_config("/", true);
         cfg.exclude = vec![format!("{peer_id}/system/*")];
@@ -1422,7 +1450,11 @@ mod tests {
     fn coordination_ignores_unrelated_paths() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
-        let hook = ConfigCoordinationHook::new(store.clone(), li.clone(), peer_id.clone());
+        let hook = ConfigCoordinationHook::new(
+            store.clone(),
+            entity_store::Unhooked::over(li.clone()),
+            peer_id.clone(),
+        );
 
         let event = TreeChangeEvent {
             path: format!("/{}/project/foo", peer_id),
@@ -1443,7 +1475,11 @@ mod tests {
     fn test_skips_system_revision_paths() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
-        let engine = RevisionEngine::new(store.clone(), li.clone(), peer_id.clone());
+        let engine = RevisionEngine::new(
+            store.clone(),
+            entity_store::Unhooked::over(li.clone()),
+            peer_id.clone(),
+        );
         let ph = test_ph(&peer_id, "data/");
 
         let event = TreeChangeEvent {
@@ -1605,7 +1641,11 @@ mod tests {
     fn test_no_auto_version_without_config() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
-        let engine = RevisionEngine::new(store.clone(), li.clone(), peer_id.clone());
+        let engine = RevisionEngine::new(
+            store.clone(),
+            entity_store::Unhooked::over(li.clone()),
+            peer_id.clone(),
+        );
         let ph = test_ph(&peer_id, "data/");
 
         let event = TreeChangeEvent {
@@ -1668,7 +1708,11 @@ mod tests {
     fn auto_version_creates_entry_from_tracked_root() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
-        let engine = RevisionEngine::new(store.clone(), li.clone(), peer_id.clone());
+        let engine = RevisionEngine::new(
+            store.clone(),
+            entity_store::Unhooked::over(li.clone()),
+            peer_id.clone(),
+        );
 
         let cfg = base_config("project/", true);
         install_config(&store, &li, &peer_id, "main", &cfg);
@@ -1698,7 +1742,11 @@ mod tests {
     fn auto_version_records_an_unbind_as_a_deletion_marker() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
-        let engine = RevisionEngine::new(store.clone(), li.clone(), peer_id.clone());
+        let engine = RevisionEngine::new(
+            store.clone(),
+            entity_store::Unhooked::over(li.clone()),
+            peer_id.clone(),
+        );
         install_config(
             &store,
             &li,
@@ -1762,7 +1810,11 @@ mod tests {
     fn an_absolute_prefix_fires_exactly_as_its_relative_spelling() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
-        let engine = RevisionEngine::new(store.clone(), li.clone(), peer_id.clone());
+        let engine = RevisionEngine::new(
+            store.clone(),
+            entity_store::Unhooked::over(li.clone()),
+            peer_id.clone(),
+        );
 
         let absolute = format!("/{}/project/", peer_id);
         install_config(&store, &li, &peer_id, "main", &base_config(&absolute, true));
@@ -1796,7 +1848,11 @@ mod tests {
     fn a_foreign_namespace_prefix_matches_no_local_write() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
-        let engine = RevisionEngine::new(store.clone(), li.clone(), peer_id.clone());
+        let engine = RevisionEngine::new(
+            store.clone(),
+            entity_store::Unhooked::over(li.clone()),
+            peer_id.clone(),
+        );
         let foreign = "/peer-elsewhere/project/";
         install_config(&store, &li, &peer_id, "main", &base_config(foreign, true));
         seed_tracked_root(&li, &peer_id, "peer-elsewhere/project/", sample_hash(0x42));
@@ -1816,7 +1872,11 @@ mod tests {
     fn a_configured_foreign_prefix_fires_and_heads_locally() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
-        let engine = RevisionEngine::new(store.clone(), li.clone(), peer_id.clone());
+        let engine = RevisionEngine::new(
+            store.clone(),
+            entity_store::Unhooked::over(li.clone()),
+            peer_id.clone(),
+        );
         let foreign = "/peer-elsewhere/project/";
         install_config(&store, &li, &peer_id, "main", &base_config(foreign, true));
         seed_tracked_root(&li, &peer_id, foreign, sample_hash(0x42));
@@ -1908,7 +1968,7 @@ mod tests {
     fn h6_the_dispatch_matches_the_subject_the_validator_judged() {
         let (store, li) = make_stores();
         let me = test_peer_id();
-        let engine = RevisionEngine::new(store, li, me.clone());
+        let engine = RevisionEngine::new(store, entity_store::Unhooked::over(li), me.clone());
         let mut cfg = base_config("/", true);
         cfg.exclude = vec![format!("{me}/system/*")];
         assert!(validate_revision_config_for(&cfg, &me).is_ok());
@@ -2021,7 +2081,11 @@ mod tests {
     fn auto_version_dedups_when_root_unchanged() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
-        let engine = RevisionEngine::new(store.clone(), li.clone(), peer_id.clone());
+        let engine = RevisionEngine::new(
+            store.clone(),
+            entity_store::Unhooked::over(li.clone()),
+            peer_id.clone(),
+        );
 
         let cfg = base_config("project/", true);
         install_config(&store, &li, &peer_id, "main", &cfg);
@@ -2044,7 +2108,11 @@ mod tests {
     fn auto_version_chains_on_root_change() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
-        let engine = RevisionEngine::new(store.clone(), li.clone(), peer_id.clone());
+        let engine = RevisionEngine::new(
+            store.clone(),
+            entity_store::Unhooked::over(li.clone()),
+            peer_id.clone(),
+        );
 
         let cfg = base_config("project/", true);
         install_config(&store, &li, &peer_id, "main", &cfg);
@@ -2069,7 +2137,11 @@ mod tests {
     fn auto_version_errors_when_tracked_root_missing() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
-        let engine = RevisionEngine::new(store.clone(), li.clone(), peer_id.clone());
+        let engine = RevisionEngine::new(
+            store.clone(),
+            entity_store::Unhooked::over(li.clone()),
+            peer_id.clone(),
+        );
 
         let cfg = base_config("project/", true);
         install_config(&store, &li, &peer_id, "main", &cfg);
@@ -2086,7 +2158,11 @@ mod tests {
     fn auto_version_skips_own_path() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
-        let engine = RevisionEngine::new(store.clone(), li.clone(), peer_id.clone());
+        let engine = RevisionEngine::new(
+            store.clone(),
+            entity_store::Unhooked::over(li.clone()),
+            peer_id.clone(),
+        );
 
         // Config covers universal tree; reentrancy guard still excludes us.
         let mut cfg = base_config("/", true);
@@ -2109,7 +2185,11 @@ mod tests {
     fn auto_version_respects_exclude_patterns() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
-        let engine = RevisionEngine::new(store.clone(), li.clone(), peer_id.clone());
+        let engine = RevisionEngine::new(
+            store.clone(),
+            entity_store::Unhooked::over(li.clone()),
+            peer_id.clone(),
+        );
 
         let mut cfg = base_config("project/", true);
         cfg.exclude = vec!["build/*".to_string()];
@@ -2198,7 +2278,11 @@ mod tests {
     fn auto_version_overlapping_prefixes_each_get_version() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
-        let engine = RevisionEngine::new(store.clone(), li.clone(), peer_id.clone());
+        let engine = RevisionEngine::new(
+            store.clone(),
+            entity_store::Unhooked::over(li.clone()),
+            peer_id.clone(),
+        );
 
         let cfg_outer = base_config("project/", true);
         install_config(&store, &li, &peer_id, "outer", &cfg_outer);
@@ -2260,7 +2344,11 @@ mod tests {
     fn rev_autoversion_exclude_parity_1() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
-        let engine = RevisionEngine::new(store.clone(), li.clone(), peer_id.clone());
+        let engine = RevisionEngine::new(
+            store.clone(),
+            entity_store::Unhooked::over(li.clone()),
+            peer_id.clone(),
+        );
 
         let mut cfg = base_config("project/", true);
         cfg.exclude = vec!["build/*".to_string()];
@@ -2321,9 +2409,16 @@ mod tests {
         // The parity claim itself: the same live state and config through the
         // explicit `commit` path must produce the same root, because a version
         // entry's identity is its root.
-        let (_, commit_root, _) =
-            crate::commit_logic::perform_commit(store.as_ref(), li.as_ref(), "project/", &peer_id)
-                .unwrap();
+        let (_, commit_root, _) = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(crate::commit_logic::perform_commit(
+                store.as_ref(),
+                li.as_ref(),
+                "project/",
+                &peer_id,
+            ))
+            .unwrap();
         assert_eq!(
             emitted, commit_root,
             "auto-version and commit must agree on the root over identical state"
@@ -2334,7 +2429,11 @@ mod tests {
     fn autoversion_exclude_types_reaches_the_trie_too() {
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
-        let engine = RevisionEngine::new(store.clone(), li.clone(), peer_id.clone());
+        let engine = RevisionEngine::new(
+            store.clone(),
+            entity_store::Unhooked::over(li.clone()),
+            peer_id.clone(),
+        );
 
         let mut cfg = base_config("project/", true);
         // Form 3 — `app/*-draft` would be an infix `*` and is refused by V6.
@@ -2381,7 +2480,11 @@ mod tests {
         let store: Arc<dyn ContentStore> = cold.clone();
         let li = Arc::new(MemoryLocationIndex::new());
         let peer_id = test_peer_id();
-        let engine = RevisionEngine::new(store.clone(), li.clone(), peer_id.clone());
+        let engine = RevisionEngine::new(
+            store.clone(),
+            entity_store::Unhooked::over(li.clone()),
+            peer_id.clone(),
+        );
         let ph = test_ph(&peer_id, "project/");
 
         let mut cfg = base_config("project/", true);
@@ -2428,9 +2531,16 @@ mod tests {
             "auto-version: excluded by type, cold or not"
         );
 
-        let (_, commit_root, _) =
-            crate::commit_logic::perform_commit(store.as_ref(), li.as_ref(), "project/", &peer_id)
-                .unwrap();
+        let (_, commit_root, _) = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(crate::commit_logic::perform_commit(
+                store.as_ref(),
+                li.as_ref(),
+                "project/",
+                &peer_id,
+            ))
+            .unwrap();
         let committed = trie::collect_all_bindings(store.as_ref(), commit_root, "");
         assert!(committed.contains_key("a"));
         assert!(
@@ -2445,7 +2555,11 @@ mod tests {
         // O(1) per put for every config that does not filter.
         let (store, li) = make_stores();
         let peer_id = test_peer_id();
-        let engine = RevisionEngine::new(store.clone(), li.clone(), peer_id.clone());
+        let engine = RevisionEngine::new(
+            store.clone(),
+            entity_store::Unhooked::over(li.clone()),
+            peer_id.clone(),
+        );
 
         let cfg = base_config("project/", true);
         install_config(&store, &li, &peer_id, "main", &cfg);
@@ -2720,7 +2834,11 @@ mod tests {
             tracked_root,
         );
 
-        let engine = RevisionEngine::new(store.clone(), li.clone(), peer_id.clone());
+        let engine = RevisionEngine::new(
+            store.clone(),
+            entity_store::Unhooked::over(li.clone()),
+            peer_id.clone(),
+        );
 
         // The racing writer lands its own version at the head while we are
         // mid-emit, chained from nothing (it got there first).
@@ -2801,7 +2919,11 @@ mod tests {
             }));
         }
 
-        let engine = RevisionEngine::new(store.clone(), li.clone(), peer_id.clone());
+        let engine = RevisionEngine::new(
+            store.clone(),
+            entity_store::Unhooked::over(li.clone()),
+            peer_id.clone(),
+        );
         let evt = event_for(&peer_id, "project/file.rs", sample_hash(0x11));
         engine
             .on_tree_change(&evt, &mut ExecutionContext::default())

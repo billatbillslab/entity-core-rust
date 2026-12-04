@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use ciborium::Value;
 use entity_ecf::ValueExt;
-use entity_store::{ContentStore, LocationIndex};
+use entity_store::{ContentStore, LocationIndex, StoreError};
 
 use entity_types::{
     TYPE_CONSTRAINT_FORMAT, TYPE_CONSTRAINT_MAX, TYPE_CONSTRAINT_MAX_COUNT,
@@ -55,12 +55,16 @@ pub struct NarrowingViolation {
 ///
 /// Cycle detection (§1.5 invariant 3) is graph-level: a name already
 /// visited fails closed with a single synthetic "cycle" violation.
-pub fn verify_narrowing(
+///
+/// ⛔ **A parent that is held and cannot be READ is `Err`**, never *parent not
+/// resolved* (K-41): the walk stops at the parent it could not read, so the
+/// verdict would be about a chain this peer never saw.
+pub async fn verify_narrowing(
     child_def: &Value,
     local_peer_id: &str,
     content_store: &Arc<dyn ContentStore>,
     location_index: &Arc<dyn LocationIndex>,
-) -> Vec<NarrowingViolation> {
+) -> Result<Vec<NarrowingViolation>, StoreError> {
     let mut violations = Vec::new();
     let mut visited: HashSet<String> = HashSet::new();
     let child_name = child_def
@@ -86,7 +90,7 @@ pub fn verify_narrowing(
             break;
         }
         let parent_def =
-            match resolve_type(local_peer_id, &parent_name, content_store, location_index) {
+            match resolve_type(local_peer_id, &parent_name, content_store, location_index).await? {
                 Some(v) => v,
                 None => {
                     violations.push(NarrowingViolation {
@@ -101,22 +105,28 @@ pub fn verify_narrowing(
         verify_step(&current, &parent_def, &mut violations);
         current = parent_def;
     }
-    violations
+    Ok(violations)
 }
 
-fn resolve_type(
+/// `Ok(None)` when nothing usable is at the name's path; `Err` when a read
+/// failed (K-41).
+async fn resolve_type(
     local_peer_id: &str,
     name: &str,
     content_store: &Arc<dyn ContentStore>,
     location_index: &Arc<dyn LocationIndex>,
-) -> Option<Value> {
+) -> Result<Option<Value>, StoreError> {
     let path = format!("/{}/system/type/{}", local_peer_id, name);
-    let hash = location_index.get(&path)?;
-    let entity = content_store.get(&hash)?;
+    let Some(hash) = location_index.lookup(&path).await? else {
+        return Ok(None);
+    };
+    let Some(entity) = content_store.load(&hash).await? else {
+        return Ok(None);
+    };
     if entity.entity_type != "system/type" {
-        return None;
+        return Ok(None);
     }
-    ciborium::from_reader(entity.data.as_slice()).ok()
+    Ok(ciborium::from_reader(entity.data.as_slice()).ok())
 }
 
 fn verify_step(child: &Value, parent: &Value, out: &mut Vec<NarrowingViolation>) {

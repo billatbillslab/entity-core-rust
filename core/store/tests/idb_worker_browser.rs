@@ -3,6 +3,8 @@
 //! (`entity-browser-rust` `DESIGN-2026-11-16-b` §3, §8 q1). Same cases as
 //! `idb_browser.rs`, which runs them on a page.
 
+// Test code keeps `ContentStore::get` until step 5 deletes it (PLAN-2026-11-18-a step 3).
+#![allow(clippy::disallowed_methods)]
 #![cfg(all(
     target_arch = "wasm32",
     feature = "wasm-idb-persist",

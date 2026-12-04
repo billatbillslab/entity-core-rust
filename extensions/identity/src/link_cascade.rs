@@ -99,6 +99,11 @@ impl IdentityHandler {
     }
 
     /// The grantee of an indexed cap, read from the token.
+    // step 4: under the §6.4 / §7.6 item 4 cascade, which the arrival pass
+    // and `PeerConfigLinkCascade` (a `SyncTreeHook`) run synchronously.
+    // ⚠ A cap that fails to read has no grantee here and is not marked by the
+    // grantee walk until this read can wait and refuse.
+    #[allow(clippy::disallowed_methods)]
     pub(crate) fn granted_cap_grantee(&self, g: &GrantedCap) -> Option<Hash> {
         self.content_store
             .get(&g.cap)

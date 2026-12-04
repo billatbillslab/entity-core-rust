@@ -126,6 +126,10 @@ pub fn pointer_signature_verifies(at_pointer: &Entity, asked: &Hash, signer: &Pe
 
 /// The entity at `signer_pid`'s invariant pointer for `target`, if both the
 /// binding and its entity resolve.
+// step 5 deletes: kept for its synchronous callers (`store_kept`,
+// `pointer_signed_by_peer_id`, and other crates'); [`load_at_pointer`] is the
+// waiting form.
+#[allow(clippy::disallowed_methods)]
 pub fn entity_at_pointer(
     location_index: &dyn LocationIndex,
     content_store: &dyn ContentStore,
@@ -134,6 +138,24 @@ pub fn entity_at_pointer(
 ) -> Option<Entity> {
     let bound = location_index.get(&invariant_signature_path(signer_pid, target))?;
     content_store.get(&bound)
+}
+
+/// [`entity_at_pointer`] as a read that may wait and fail: `Ok(None)` when the
+/// pointer is unbound or its entity is not held, **`Err` when either read
+/// failed** — which a caller must not answer as *unsigned* (K-41). The same
+/// path; the sync form goes when `ContentStore::get` does (PLAN-2026-11-18-a
+/// step 5).
+pub async fn load_at_pointer(
+    location_index: &dyn LocationIndex,
+    content_store: &dyn ContentStore,
+    signer_pid: &str,
+    target: &Hash,
+) -> Result<Option<Entity>, entity_store::StoreError> {
+    let path = invariant_signature_path(signer_pid, target);
+    let Some(bound) = location_index.lookup(&path).await? else {
+        return Ok(None);
+    };
+    content_store.load(&bound).await
 }
 
 /// ⛔ **The whole §3.5 read recipe, for a reader that asks *"did B sign H"*.**
@@ -160,6 +182,9 @@ where
 /// `hint` resolves to — accepted only if it derives `peer_id`. `hint` is a
 /// LOOKUP aid (typically the `signer` member of the entity at the pointer):
 /// what decides is that the identity derives the peer the path names.
+// step 5 deletes: kept for `pointer_signed_by_peer_id` and other crates'
+// synchronous callers.
+#[allow(clippy::disallowed_methods)]
 pub fn identity_for_peer_id(
     peer_id: &str,
     content_store: &dyn ContentStore,
@@ -176,6 +201,37 @@ pub fn identity_for_peer_id(
     }
     let identity = PeerData::from_entity(&content_store.get(hint?)?).ok()?;
     (identity.canonical_peer_id().as_deref() == Some(peer_id)).then_some(identity)
+}
+
+/// [`identity_for_peer_id`] as a read that may wait and fail: `Ok(None)` where
+/// it answers `None`, **`Err` when the `hint`'s identity is held and could not
+/// be read** — never answered as *no identity* (K-41). The same path; the sync
+/// form goes when `ContentStore::get` does (PLAN-2026-11-18-a step 5).
+pub async fn load_identity_for_peer_id(
+    peer_id: &str,
+    content_store: &dyn ContentStore,
+    hint: Option<&Hash>,
+) -> Result<Option<PeerData>, entity_store::StoreError> {
+    if let Some((public_key, key_type_byte)) =
+        entity_crypto::PeerId::from(peer_id).derive_public_key()
+    {
+        let Ok(key_type) = entity_crypto::KeyType::from_byte(key_type_byte) else {
+            return Ok(None);
+        };
+        return Ok(Some(PeerData {
+            public_key,
+            key_type: key_type.label().to_string(),
+        }));
+    }
+    let Some(hint) = hint else {
+        return Ok(None);
+    };
+    let Some(entity) = content_store.load(hint).await? else {
+        return Ok(None);
+    };
+    Ok(PeerData::from_entity(&entity)
+        .ok()
+        .filter(|identity| identity.canonical_peer_id().as_deref() == Some(peer_id)))
 }
 
 /// Did the peer `peer_id` sign `target`, **by what its invariant pointer
@@ -197,6 +253,30 @@ pub fn pointer_signed_by_peer_id(
         .map(|s| s.signer);
     identity_for_peer_id(peer_id, content_store, hint.as_ref())
         .is_some_and(|identity| pointer_signature_verifies(&at_pointer, target, &identity))
+}
+
+/// [`pointer_signed_by_peer_id`] as a read that may wait and fail: **`Err`
+/// when the pointer, its entity or the hinted identity could not be read** —
+/// which a caller must not answer as *unsigned* (K-41). The same path; the
+/// sync form goes when `ContentStore::get` does (PLAN-2026-11-18-a step 5).
+pub async fn load_pointer_signed_by_peer_id(
+    location_index: &dyn LocationIndex,
+    content_store: &dyn ContentStore,
+    peer_id: &str,
+    target: &Hash,
+) -> Result<bool, entity_store::StoreError> {
+    let Some(at_pointer) = load_at_pointer(location_index, content_store, peer_id, target).await?
+    else {
+        return Ok(false);
+    };
+    let hint = SignatureData::from_entity(&at_pointer)
+        .ok()
+        .map(|s| s.signer);
+    Ok(
+        load_identity_for_peer_id(peer_id, content_store, hint.as_ref())
+            .await?
+            .is_some_and(|identity| pointer_signature_verifies(&at_pointer, target, &identity)),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -584,6 +664,9 @@ pub fn keep_ahead_via(
 /// retain, keep, bind, release), with `effect` the authority's generation
 /// from [`Retentions::begin_bound`] — so the binding's commit, and any later
 /// write that unbinds or replaces it, ends the retention.
+// step 5 deletes: synchronous `pub`, called only from other crates' handlers
+// (compute, identity, handler-ops, capability, subscription, continuation).
+#[allow(clippy::disallowed_methods)]
 pub fn keep_chain(
     chain: &[Entity],
     included: &std::collections::HashMap<Hash, Entity>,

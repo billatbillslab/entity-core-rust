@@ -212,6 +212,12 @@ impl AttestationIndex {
     /// Idempotent: re-inserting an already-known hash is a no-op (see
     /// `insert`). Backend-portable — uses only `ContentStore` and
     /// `LocationIndex` trait methods.
+    // step 4: called once from the synchronous peer builder
+    // (`core/peer`), before any handler dispatches. ⚠ An entry whose body
+    // fails to read is skipped, so a supersede or revocation that cannot be
+    // read leaves its target looking live until the write path can wait and
+    // this read can refuse the boot.
+    #[allow(clippy::disallowed_methods)]
     pub fn load(
         &self,
         content_store: &Arc<dyn ContentStore>,
