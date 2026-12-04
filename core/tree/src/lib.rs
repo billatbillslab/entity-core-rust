@@ -40,6 +40,9 @@ pub struct TreeHandler {
     location_index: Arc<dyn WritePipeline>,
     local_peer_id: String,
     qualified_pattern: String,
+    /// The roots this peer's tracker computed: the snapshot fast path answers
+    /// a bound root only if it is one (G-24a-2). `None` trusts the binding.
+    own_roots: Option<Arc<root_tracker::OwnRoots>>,
 }
 
 /// Runs a keeper's [`entity_store::PreBindRelease`]s when dropped — once the
@@ -66,11 +69,18 @@ impl TreeHandler {
             location_index,
             local_peer_id,
             qualified_pattern,
+            own_roots: None,
         }
     }
 
+    /// Answer a tracked root only when this peer's tracker computed it.
+    pub fn with_own_roots(mut self, own: Arc<root_tracker::OwnRoots>) -> Self {
+        self.own_roots = Some(own);
+        self
+    }
+
     /// Build an ExecutionContext from a HandlerContext (SYSTEM-COMPOSITION §1.4).
-    fn build_execution_context(ctx: &HandlerContext) -> ExecutionContext {
+    fn build_execution_context(&self, ctx: &HandlerContext) -> ExecutionContext {
         // Record bare handler pattern (e.g., "system/tree") not absolute
         // (e.g., "/{peerID}/system/tree") — matches manifest and interop convention (W7).
         let bare_pattern = entity_entity::EntityUri::strip_peer_prefix(&ctx.pattern);
@@ -90,6 +100,12 @@ impl TreeHandler {
             cascade_depth: 0,
             // Extension-contributed (set by clock hook)
             clock: None,
+            // ⛔ binding-admission §16.1: a consumer that turns this binding
+            // into bytes later (the LOCAL-FILES reverse write) judges THIS
+            // writer, resolved now.
+            writer: Some(entity_store::WriterAuthority::new(
+                entity_handler::WriterSnapshot::of(ctx, &self.local_peer_id),
+            )),
         }
     }
 
@@ -330,12 +346,14 @@ impl TreeHandler {
         // The tracker's own key (H-5 rule 3): the absolute prefix, so a root is
         // found for a foreign or universal prefix too, and the universal `/{local}/`
         // no longer reads `system/tree/root/` (a trailing `/` nobody writes).
-        self.location_index
-            .lookup(&root_tracker::root_storage_path(
-                qualified_prefix,
-                &self.local_peer_id,
-            ))
-            .await
+        let path = root_tracker::root_storage_path(qualified_prefix, &self.local_peer_id);
+        let bound = self.location_index.lookup(&path).await?;
+        // ⛔ A binding the tracker did not write is not this peer's root: the
+        // fast path falls through to the rebuild (G-24a-2).
+        Ok(match &self.own_roots {
+            Some(own) => own.own(&path, bound),
+            None => bound,
+        })
     }
 
     /// Get an entity by path, through reads that may wait and fail: `Ok(None)` when the
@@ -1476,7 +1494,7 @@ impl TreeHandler {
 
         if is_remove {
             tracing::debug!(path = %path, "tree put: removing binding");
-            let emit_ctx = Self::build_execution_context(ctx);
+            let emit_ctx = self.build_execution_context(ctx);
             // ⛔ **A removal answers for the binding it names** (post-`0.8.3.30`
             // D §2 item 2, F191): zero `expected_hash` is "expect absent", so
             // it never removes anything — `409` on a bound path and **`404
@@ -1714,7 +1732,7 @@ impl TreeHandler {
                     )
                 }
             };
-            let emit_ctx = Self::build_execution_context(ctx);
+            let emit_ctx = self.build_execution_context(ctx);
 
             // ⛔ **The put keeper, ruled *keep*** (arch `ROUTING-2026-11-06-a`
             // §3: A-G-05j-2 = A-K45-4 = A-R38-3; repair set §7.3). A `put`
@@ -2890,7 +2908,7 @@ impl TreeHandler {
         let mut applied: u64 = 0;
         let mut skipped: u64 = 0;
         let mut conflicts: BTreeMap<String, (Hash, Hash, String)> = BTreeMap::new();
-        let merge_emit_ctx = Self::build_execution_context(ctx);
+        let merge_emit_ctx = self.build_execution_context(ctx);
         // What this merge bound, in bind order — the arrival passes' input.
         let mut bound: Vec<(String, Hash)> = Vec::new();
 

@@ -44,6 +44,14 @@ Each line links to the area that describes it. Every item there carries **Breaki
 - **Authority:** a stored subscription is re-armed at start only from the capability it names, which must
   verify and grant `subscribe` over its pattern; `SubscriptionData` gains public fields.
   ([Authorization](#authorization-and-capabilities), [Upgrade notes](#upgrade-notes))
+- **Authority:** a peer signs, serves under closure and builds on only a tree root it computed;
+  `PublishRootHook::new` takes the tracker's record of those roots. ([Authorization](#authorization-and-capabilities))
+- **Authority:** a handshake token that a fresh mint replaces is revoked, at both ends of a handshake.
+  ([Authorization](#authorization-and-capabilities))
+- **Authority:** `subscribe` checks that the peer its delivery uri names minted the deliver token for this
+  peer, and no longer judges what the token covers. A delivery into an inbox on the publishing peer presents
+  the deliver token and is checked there like any arriving request; a refused delivery binds a `lost`
+  marker. ([Authorization](#authorization-and-capabilities), [SDK](#sdk-and-bindings))
 - **Wire:** a subscriber without tree `get` over its pattern is told only that something changed: its
   notifications carry `subscription_id` and `event`, with no `uri` and no hash, and `uri` is optional in
   the published descriptor. `L1SubscriptionEvent.path` is an `Option`.
@@ -79,6 +87,10 @@ Each line links to the area that describes it. Every item there carries **Breaki
   held is `404 dispatch_capability_not_found`. ([Authorization](#authorization-and-capabilities))
 - **Local files:** a content-mode `write` takes its blob only from the request's `included` or from
   `system/content` where the caller may `get` it; one merely held is `404 content_not_found`.
+  ([Authorization](#authorization-and-capabilities))
+- **Local files:** the reverse write puts a file on disk only when its blob was carried in the tree write
+  that placed it, or is in `system/content` where that write's caller may `get` it. A blob merely held
+  is not written. `ExecutionContext` gains the public field `writer`.
   ([Authorization](#authorization-and-capabilities))
 - **Revision:** prefixes are absolute everywhere, and `/` now means every namespace this peer holds.
   ([Revision](#revision-tree-and-history))
@@ -447,6 +459,62 @@ past `expires_at` plus its clock-skew allowance, at start and every ten minutes;
   and the Godot method `EntityPeer.is_operator_class_for`. `SubscriptionHandler::new` no longer takes the
   peer's identity hash. `entity_capability::patterns_overlap` is now public.
 
+- **A child capability is authored in its parent's format.** `CapabilityToken::to_entity` authored every
+  token under the peer's home format, so a delegation, re-attenuation or role-derived child of a parent
+  authored at another format (by another peer, or on a connection that negotiated a different one) mixed
+  two formats in one chain, and every verifier refused it. A child now takes the format its parent's
+  `content_hash` declares; a root still takes the home. `to_entity_with_format` refuses a child under any
+  other format, and `CapabilityToken::link_format` is added. **Breaking: yes** (behaviour).
+- **A peer signs, serves and builds on only a tree root it computed itself.** The tracked-root path
+  (`system/tree/root/{prefix}`) and the published-root head (`system/peer/published-root`) are tree paths
+  that anyone holding `put` over them can write. The publisher signed whatever root was bound at the
+  tracked path, the tracker built its next root on top of it, and closure serving (`--serve-closure-root`)
+  served every hash a bound head's root named, signed or not. So a principal with `put` there could have
+  this peer sign, and serve to unauthenticated readers, any content it holds. Now the tracker records the
+  roots it computes; it builds only on one of those (any other binding triggers a full rebuild from the
+  live tree) and replaces a foreign binding at once. The publisher signs only a recorded root, the next
+  head chains only from a head this peer signed, closure serving opens only a head this peer signed, and
+  revision auto-versioning and the snapshot fast path take only a recorded root.
+  `entity_tree::root_tracker::OwnRoots` is added, with `RootTrackerEngine::{with_own_roots, own_roots,
+  wrote, own_root_async}`, `TreeHandler::with_own_roots` and `RevisionEngine::with_own_roots`.
+  **Breaking: yes.** `PublishRootHook::new` takes the tracker's `OwnRoots`.
+- **A handshake token that a fresh mint replaces is revoked.** When this peer mints a new handshake token
+  for a remote it already gave an unexpired, unrevoked one (its policy entry changed, the old token passed
+  half its lifetime, or the connection's format differs), it now writes a revocation marker for the old
+  token as it records the new one. So there is at most one live handshake token per remote identity, and a
+  withdrawal that revokes the token a remote holds ends its access; the old token used to stay valid,
+  indefinitely when the entry set no `ttl_ms`. A replaced token presented later is refused `403
+  capability_revoked`. This holds at both ends of a handshake: the reciprocal grant a dialer gives the
+  peer it reached at a rendezvous key now uses the same per-remote record, reuses a token it may, and
+  revokes the one it replaces (it used to mint a new one on every such dial). A handshake whose marker or
+  per-remote record cannot be written delivers no token. **Breaking: yes** (behaviour).
+- **A deliver token is checked for where it came from at `subscribe`, and for what it covers where the
+  delivery arrives.** `subscribe` used to compare the token's `resources` with the delivery uri as written.
+  That refused a token naming the inbox in its own peer's frame (`/{peer}/system/inbox/…`), and accepted a
+  peer-relative one that, read in its granter's frame, names a different inbox. It also never checked who
+  minted the token, and a delivery into an inbox on this peer ran under this peer's own authority without
+  presenting the token at all. A remote subscriber could therefore name an inbox on this peer with a token
+  it minted itself, and every notification was written there, advancing whatever continuation was bound at
+  that inbox. Now:
+  - `subscribe` refuses `403 deliver_token_insufficient` unless the token's chain verifies, its root is a
+    single-signature root granted by the peer the delivery uri names, and its leaf is granted to this peer.
+    This runs before the check that the subscriber is in the token's chain.
+  - `subscribe` does not refuse a token on its `handlers`, `resources`, `operations`, expiry or revocation.
+  - A delivery into an inbox on this peer, by a subscription or by a request's `deliver_to`, is authored
+    under the deliver token and passes through this peer's full request verification: chain, root trust and
+    issuance record, scope against the resolved handler, expiry and revocation. A token's `handlers` must
+    name the handler this peer resolves the uri to; `system/inbox/*` does not cover `system/inbox`.
+  - A cross-peer delivery presents the deliver token rather than the connection grant.
+  - A delivery that is refused, locally or remotely, is a failed delivery: it binds the `lost` marker, whose
+    `{reason}` is the refusal's `code`. Refused deliveries used to be counted as delivered.
+  - The subscription engine's own `lost` markers notify no subscription. A subscription whose pattern
+    covered `system/runtime/chain-errors/lost/` was notified of each marker, and a failing delivery of that
+    notification bound another.
+
+  `SubscriptionHandler::with_local_identity` is added, and a handler built without it refuses every
+  `subscribe`. `entity_protocol::minted_for` is added: the provenance test, shared with the outbound
+  sub-dispatch gate. `entity_subscription::delivery_refused` is added. **Breaking: yes** (behaviour).
+
 #### Changed
 
 - **An outbound sub-dispatch no longer judges a target-minted credential's own scope or validity.** It
@@ -535,6 +603,21 @@ past `expires_at` plus its clock-skew allowance, at start and every ten minutes;
   (additive): `HandlerContext::check_caller_path_under`, `HandlerContext::supplied`,
   `ServeBound::declared`, and in `entity_content` the functions `admit_content_leaf`,
   `content_serve_bound` and `blob_entity_chunk_hashes` and the enum `Admission`.
+- **The `local/files` reverse write admits the blob a tree write names for the caller who made that write.**
+  Before this, a caller who could write a `local/files/file` entity into a mapped root through
+  `system/tree:put` could name any blob this peer held. The reverse write then put the bytes on disk at a path
+  the caller could read. The blob, and every chunk it lists, is now written only when it was carried in that
+  tree write's `included` (keyed by the hash the peer computes), or is bound at `system/content/{hex(H)}` and
+  that write's capability covers `get` on the leaf in `system/content`'s frame. These are the rules the
+  content-mode `write` uses. Otherwise the disk is left as it was, and the file waits for its bytes. A
+  binding that no request placed (bootstrap, an engine, a write-time consumer's own write) carries no
+  writer, so the reverse write writes nothing for it. **Breaking: yes** (behaviour): a file entity
+  written into a mapped root, or copied within one, whose blob is held but neither carried nor ingested into
+  `system/content` no longer reaches the disk. Neither does one bound by a REVISION operation. **Breaking:
+  yes** (API): `entity_store::ExecutionContext` gains the public field `writer:
+  Option<WriterAuthority>`. A struct literal that names every field must add `writer: None`. Added
+  (additive): `entity_store::WriterAuthority`, `entity_handler::WriterSnapshot` and
+  `entity_content::admit_content_leaf_for_writer`.
 
 ### Signatures, attestation, quorum and identity
 
@@ -925,6 +1008,13 @@ handler or installing a subgraph admits no node by itself.
 
 #### Changed
 
+- **COMPUTE uses the capability the caller presented, byte for byte.** `install` stored the decoded token
+  re-encoded under the peer's home format, and an evaluation presented that re-encoding when it dispatched
+  and bound it as `caller_capability`. A capability authored at another format was therefore kept and
+  presented under a hash that is not its own: its chain was not found and its signature did not verify,
+  so every `apply` and every later evaluation of an installed program was refused `capability_denied`.
+  The conformance scaffold's `dispatch-outbound` (`--validate`) keeps a presented capability's and its
+  signatures' own hashes the same way, and refuses `400` one whose hash does not bind.
 - `eval` and entity-native dispatch run under read-ahead; a dispatch is sent once, with its declared params.
   A body that cannot be read is `500 storage_error` (was `200` with `not_found`). A reactive re-evaluation
   over an unreadable body halts and keeps the result.
@@ -1092,6 +1182,11 @@ handler or installing a subgraph admits no node by itself.
 - **`PeerContext::bundle_cross_peer_chain` is `async`**, and refuses a held link it cannot read.
 - The SDK's owner self-capability revocation check and the subscribe's delivering-engine identity refuse
   an unreadable read instead of treating it as absent.
+- **The SDK's deliver tokens name the handler they deliver to, and travel with their signature.** A
+  subscription's token named `system/inbox`, while its delivery handler is `system/sdk/subs/{id}`; it was
+  delivered only because no arrival checked it. The token now names the handler the uri resolves to at the
+  subscribing peer, and the token's signature and its granter's identity ride with `subscribe`, so a
+  publisher can check where it came from.
 - **`L1SubscriptionEvent.path` is `Option<String>`.** It is `None` for a notification at the `event`
   disclosure level, which names no path. Such notifications used to be dropped. `new_hash` and
   `previous_hash` are `None` with it. A follow mirror skips them, and so does the Web Worker host, which

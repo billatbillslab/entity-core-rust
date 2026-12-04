@@ -98,6 +98,38 @@ pub struct ExecutionContext {
     /// by clock consumer at position 2, visible to subsequent consumers.
     /// None when clock extension is absent.
     pub clock: Option<ClockState>,
+
+    /// ⛔ **The authority of the write that placed THIS binding, for a
+    /// consumer that judges it later** (binding-admission Amendment 4 §16.1:
+    /// *"admitted for the principal whose tree write placed the binding"*).
+    /// A per-write field: the dispatcher clears it for every consumer, so a
+    /// hook's own write carries none. `None` admits nothing.
+    pub writer: Option<WriterAuthority>,
+}
+
+/// The opaque carrier of [`ExecutionContext::writer`]. The store cannot name
+/// a capability (it sits below `entity-capability`), so the writer's handler
+/// layer builds the value at the point of write and the consumer downcasts it.
+/// ⛔ **Resolved when the write is made, never re-resolved by the consumer**:
+/// a carried capability is persisted nowhere, so it cannot be looked up later.
+#[derive(Clone)]
+pub struct WriterAuthority(Arc<dyn std::any::Any + Send + Sync>);
+
+impl WriterAuthority {
+    pub fn new<T: std::any::Any + Send + Sync>(value: T) -> Self {
+        Self(Arc::new(value))
+    }
+
+    /// The value, when it is a `T`.
+    pub fn get<T: std::any::Any>(&self) -> Option<&T> {
+        self.0.downcast_ref::<T>()
+    }
+}
+
+impl std::fmt::Debug for WriterAuthority {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WriterAuthority(..)")
+    }
 }
 
 /// Backward-compatible alias. New code should use `ExecutionContext`.
@@ -519,6 +551,7 @@ struct Attribution {
     operation: Option<String>,
     capability: Option<Hash>,
     handler_grant: Option<Hash>,
+    writer: Option<WriterAuthority>,
 }
 
 impl Attribution {
@@ -528,6 +561,7 @@ impl Attribution {
             operation: ctx.operation.take(),
             capability: ctx.capability.take(),
             handler_grant: ctx.handler_grant.take(),
+            writer: ctx.writer.take(),
         };
         ctx.handler_pattern = Some(hook.handler_pattern().to_string());
         ctx.operation = Some(hook.name().to_string());
@@ -539,6 +573,7 @@ impl Attribution {
         ctx.operation = self.operation;
         ctx.capability = self.capability;
         ctx.handler_grant = self.handler_grant;
+        ctx.writer = self.writer;
     }
 }
 

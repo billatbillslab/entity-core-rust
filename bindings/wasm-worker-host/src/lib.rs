@@ -291,6 +291,12 @@ async fn dispatch(
             peer_id,
             path,
         } => handle_remove(state, request_id, peer_id, path).await,
+        Request::RemoveCas {
+            request_id,
+            peer_id,
+            path,
+            expected,
+        } => handle_remove_cas(state, request_id, peer_id, path, expected).await,
         Request::ContentGet {
             request_id,
             peer_id,
@@ -712,23 +718,19 @@ fn bind_xworker_listener(
     peer_id: &str,
     control: std::rc::Rc<entity_peer::transport::ControlPortClient>,
 ) {
-    let shared = match sdk.peer(peer_id).map(|ctx| ctx.peer_shared()) {
-        Some(s) => s,
-        None => {
-            web_sys::console::warn_1(&JsValue::from_str(&format!(
-                "wasm-worker-host: bind_xworker_listener: no peer {} in SDK",
-                peer_id
-            )));
-            return;
-        }
+    let Some(ctx) = sdk.peer(peer_id) else {
+        web_sys::console::warn_1(&JsValue::from_str(&format!(
+            "wasm-worker-host: bind_xworker_listener: no peer {} in SDK",
+            peer_id
+        )));
+        return;
     };
-    if let Some(ctx) = sdk.peer(peer_id) {
-        ctx.peer().start_engines(&shared);
-    }
+    ctx.start_engines();
     let listener = entity_peer::transport::MessagePortListener::bind(peer_id.to_string(), control);
+    let serve = ctx.serve(listener);
     let pid_for_log = peer_id.to_string();
     wasm_bindgen_futures::spawn_local(async move {
-        if let Err(e) = entity_peer::server::run(listener, shared).await {
+        if let Err(e) = serve.await {
             web_sys::console::error_1(&JsValue::from_str(&format!(
                 "wasm-worker-host: xworker accept loop for {} exited: {e}",
                 pid_for_log
@@ -1648,6 +1650,69 @@ fn handle_content_has(
     }
 }
 
+/// `RemoveCas`: the SDK's [`remove_cas`](entity_sdk::PeerContext::remove_cas),
+/// the kernel checking `expected_hash` under the removal. A refusal is
+/// `Ok(Some(CasFailure))`, its `actual` read after the refusal as
+/// [`handle_put_cas`] does: the re-read hint, not part of the check.
+async fn handle_remove_cas(
+    state: Rc<RefCell<WorkerState>>,
+    request_id: RequestId,
+    peer_id: String,
+    path: String,
+    expected: WireHash,
+) -> Response {
+    let fail = |e: WireError| Response::RemoveCas {
+        request_id,
+        result: Err(e),
+    };
+    let expected = match entity_hash::Hash::try_from(expected) {
+        Ok(h) => h,
+        Err(e) => return fail(conversion_error("remove_cas.expected", &e)),
+    };
+    let fut = {
+        let st = state.borrow();
+        let Some(sdk) = st.sdk.as_ref() else {
+            return fail(sdk_not_initialized());
+        };
+        let Some(peer_ctx) = sdk.peer(&peer_id) else {
+            return fail(peer_not_found(&peer_id));
+        };
+        peer_ctx.remove_cas(&path, expected)
+    };
+    match fut.await {
+        Ok(()) => Response::RemoveCas {
+            request_id,
+            result: Ok(None),
+        },
+        Err(entity_sdk::SdkError::Conflict { .. }) => {
+            let now = {
+                let st = state.borrow();
+                st.sdk
+                    .as_ref()
+                    .and_then(|s| s.peer(&peer_id))
+                    .map(|p| p.get(&path))
+            };
+            let actual = match now {
+                Some(get) => match get.await {
+                    Ok(e) => e.map(|e| WireHash::from(e.content_hash)),
+                    Err(e) => return fail(WireError::from(e)),
+                },
+                None => return fail(peer_not_found(&peer_id)),
+            };
+            let kind = if actual.is_some() {
+                CasFailureKind::Mismatch
+            } else {
+                CasFailureKind::NotFound
+            };
+            Response::RemoveCas {
+                request_id,
+                result: Ok(Some(CasFailure { kind, actual })),
+            }
+        }
+        Err(e) => fail(WireError::from(e)),
+    }
+}
+
 async fn handle_remove(
     state: Rc<RefCell<WorkerState>>,
     request_id: RequestId,
@@ -2248,12 +2313,15 @@ async fn handle_connect_peer(
     peer_id: String,
     address: String,
 ) -> Response {
-    // Get an owned `Arc<PeerShared>` so the borrow on WorkerState can
-    // drop before we await on the network. The shared handle carries
-    // everything `Peer::connect_to` needs (connector, keypair, remote
-    // pool). Inlined here rather than calling `Peer::connect_to(&self)`
-    // to avoid holding a `&Peer` borrow across the await.
-    let shared = {
+    // `PeerContext::connect_to` returns an owned future, so the borrow on
+    // WorkerState drops before we await on the network. It dials through the
+    // kernel's `remote::connect_and_pool`, the SAME primitive `Peer::connect_to`
+    // runs, so the four post-handshake writes land (most importantly the
+    // Amendment 12 §A3 `system/peer/status=connected` liveness surface and §5
+    // keepalive), the §6.11(b) reentry dispatch is kept, and the endpoint is
+    // rebound. (A hand-rolled `perform_connect_with_dispatch` + `remote.insert`
+    // here once dropped all four.)
+    let connect = {
         let st = state.borrow();
         let sdk = match st.sdk.as_ref() {
             Some(s) => s,
@@ -2273,22 +2341,10 @@ async fn handle_connect_peer(
                 };
             }
         };
-        peer_ctx.peer_shared()
+        peer_ctx.connect_to(&address)
     };
-
-    // Dial through the SAME primitive `Peer::connect_to` runs —
-    // `remote::connect_and_pool` — taking the owned `Arc<PeerShared>` we lifted
-    // out above (so there is no `&Peer`-across-await borrow to dodge, the reason
-    // this seat used to hand-roll). The hand-roll (bare
-    // `perform_connect_with_dispatch` + `remote.insert`) mirrored only the
-    // handshake and silently dropped the four post-handshake writes
-    // `connect_and_pool` does — most importantly the Amendment 12 §A3
-    // `system/peer/status=connected` write, so the Worker arm produced NO kernel
-    // liveness surface for connections it established, and §5 keepalive never
-    // started. It also keeps the §6.11(b) reentry dispatch (the reach-back MUST a
-    // listener-less browser peer depends on) and rebinds the endpoint.
-    let endpoint = match entity_peer::remote::connect_and_pool(&shared, &address).await {
-        Ok(e) => e,
+    let remote_peer_id = match connect.await {
+        Ok(id) => id,
         Err(e) => {
             return Response::ConnectPeer {
                 request_id,
@@ -2300,7 +2356,6 @@ async fn handle_connect_peer(
             };
         }
     };
-    let remote_peer_id = endpoint.remote_peer_id().to_string();
 
     Response::ConnectPeer {
         request_id,
@@ -2337,7 +2392,7 @@ fn handle_disconnect_peer(
             };
         }
     };
-    peer_ctx.peer_shared().remote.remove(&remote_peer_id);
+    peer_ctx.disconnect(&remote_peer_id);
     Response::DisconnectPeer {
         request_id,
         result: None,
@@ -2345,15 +2400,15 @@ fn handle_disconnect_peer(
 }
 
 /// `connect:renew` over the pooled connection `peer_id → remote_peer_id` — the
-/// Worker twin of `PeerContext::renew`. The owned `Arc<PeerShared>` is lifted
-/// out before the await, as `handle_connect_peer` does.
+/// Worker twin of `PeerContext::renew`, whose owned future lets the borrow
+/// drop before the await, as `handle_connect_peer` does.
 async fn handle_renew_peer(
     state: Rc<RefCell<WorkerState>>,
     request_id: RequestId,
     peer_id: String,
     remote_peer_id: String,
 ) -> Response {
-    let shared = {
+    let renew = {
         let st = state.borrow();
         let Some(sdk) = st.sdk.as_ref() else {
             return Response::RenewPeer {
@@ -2367,16 +2422,13 @@ async fn handle_renew_peer(
                 result: Err(peer_not_found(&peer_id)),
             };
         };
-        peer_ctx.peer_shared()
+        peer_ctx.renew(&remote_peer_id)
     };
-    let result = entity_peer::remote::renew_held_grant(&shared, &remote_peer_id)
-        .await
-        .map(|h| h.to_hex())
-        .map_err(|e| WireError {
-            kind: WireErrorKind::Unknown,
-            message: format!("renew {remote_peer_id}: {e}"),
-            detail: None,
-        });
+    let result = renew.await.map(|h| h.to_hex()).map_err(|e| WireError {
+        kind: WireErrorKind::Unknown,
+        message: format!("renew {remote_peer_id}: {e}"),
+        detail: None,
+    });
     Response::RenewPeer { request_id, result }
 }
 

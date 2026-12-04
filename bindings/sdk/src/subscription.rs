@@ -784,11 +784,12 @@ impl PeerContext {
             // token's issuance record before the frame leaves (-K §5.1).
             // Minted unscoped, a deferred store's commit did not wait for it.
             let (out, kept) = entity_store::scope::run(async move {
-                let (token_entity, token_hash) = mint_delivery_grant(
+                let (token_entity, token_hash, token_carriage) = mint_delivery_grant(
                     shared.keypair.as_ed25519().expect(
                         "entity-sdk peers are Ed25519-only (Ed448 backends use core PeerBuilder)",
                     ),
                     &deliver_uri,
+                    &delivery_handler_for(&shared, &deliver_uri).await?,
                     delivering_engine_identity(&shared, remote_pid.as_deref()).await?,
                     &shared.content_store,
                     shared.pipeline.as_ref(),
@@ -894,6 +895,13 @@ impl PeerContext {
                 // requires (spec §3.1).
                 let mut included = std::collections::HashMap::new();
                 included.insert(token_hash, token_entity);
+                // ⛔ The token's signature and its granter's identity travel with
+                // it: `subscribe` checks its provenance (DRAFT 2 §2), which walks
+                // the chain's structure, and a single-sig root without its
+                // signature does not verify — here or at a remote publisher.
+                for e in token_carriage {
+                    included.insert(e.content_hash, e);
+                }
                 let local_identity = shared.identity_hash;
                 // Present the peer's owner self-cap as the caller capability for
                 // LOCAL subscriptions. The subscription handler's include_payload
@@ -1030,12 +1038,13 @@ impl PeerContext {
             // remote send's `commit_now` keeps its issuance record before the
             // frame leaves (-K §5.1).
             let (out, kept) = entity_store::scope::run(async move {
-                let (token_entity, token_hash) = mint_delivery_grant(
+                let (token_entity, token_hash, token_carriage) = mint_delivery_grant(
                     shared
                         .keypair
                         .as_ed25519()
                         .expect("entity-sdk peers are Ed25519-only"),
                     &deliver_uri,
+                    &delivery_handler_for(&shared, &deliver_uri).await?,
                     delivering_engine_identity(&shared, remote_pid.as_deref()).await?,
                     &shared.content_store,
                     shared.pipeline.as_ref(),
@@ -1078,6 +1087,13 @@ impl PeerContext {
 
                 let mut included = std::collections::HashMap::new();
                 included.insert(token_hash, token_entity);
+                // ⛔ The token's signature and its granter's identity travel with
+                // it: `subscribe` checks its provenance (DRAFT 2 §2), which walks
+                // the chain's structure, and a single-sig root without its
+                // signature does not verify — here or at a remote publisher.
+                for e in token_carriage {
+                    included.insert(e.content_hash, e);
+                }
                 let opts = ExecuteOptions {
                     resource: Some(ResourceTarget {
                         targets: vec![pattern.clone()],
@@ -1587,13 +1603,45 @@ fn subscribe_not_kept(e: &entity_store::StoreError) -> SdkError {
     .unwrap_or_else(|| SdkError::HandlerError(format!("subscribe not kept: {e}")))
 }
 
+/// ⛔ **The handler this peer resolves `deliver_uri` to**, bare — what a
+/// deliver token's `handlers` must name (deliver-token DRAFT 2 §2.2: *"the one
+/// the inbox's own peer resolves the delivery uri to"*). The SDK is that peer,
+/// for both its local and its cross-peer subscriptions: the uri points home.
+/// The same lookup the arrival makes; a uri that resolves nothing names
+/// `system/inbox`, which the arrival then refuses with `handler_not_found`.
+async fn delivery_handler_for(
+    shared: &Arc<PeerShared>,
+    deliver_uri: &str,
+) -> Result<String, SdkError> {
+    let bare = entity_entity::EntityUri::extract_handler_path(deliver_uri);
+    let qualified = entity_entity::EntityUri::qualify_path(bare, shared.peer_id.as_str());
+    let resolved = entity_handler::load_resolved_handler(
+        &qualified,
+        shared.content_store.as_ref(),
+        shared.location_index.as_ref(),
+        &shared.handler_registry,
+    )
+    .await
+    .map_err(|e| {
+        let (status, code) = entity_handler::store_refusal(&e);
+        let why = format!("subscribe: the delivery handler could not be resolved: {e}");
+        SdkError::from_status(status, Some(code.into()), why.clone())
+            .unwrap_or(SdkError::HandlerError(why))
+    })?;
+    Ok(match resolved {
+        Some(r) => entity_entity::EntityUri::strip_peer_prefix(&r.pattern).to_string(),
+        None => "system/inbox".to_string(),
+    })
+}
+
 async fn mint_delivery_grant(
     keypair: &Keypair,
     deliver_uri: &str,
+    handler: &str,
     delivering_engine: Hash,
     content_store: &Arc<dyn ContentStore>,
     pipeline: &dyn entity_store::WritePipeline,
-) -> Result<(Entity, Hash), SdkError> {
+) -> Result<(Entity, Hash, [Entity; 2]), SdkError> {
     // Identity hash: the content hash of the peer's identity entity.
     let peer_entity = keypair
         .peer_entity()
@@ -1609,7 +1657,12 @@ async fn mint_delivery_grant(
         minted_under: None,
         grants: vec![GrantEntry {
             readable: true,
-            handlers: PathScope::new(vec!["system/inbox".into()]),
+            // ⛔ The handler THIS peer resolves `deliver_uri` to (DRAFT 2
+            // §2.2): the arrival matches `handlers` against it with §5.4, and
+            // the SDK's own delivery handler is `system/sdk/subs/{nonce}`, which
+            // `system/inbox` does not cover. That passed only while a same-peer
+            // delivery presented no token.
+            handlers: PathScope::new(vec![handler.into()]),
             resources: PathScope::new(vec![deliver_uri.into()]),
             operations: IdScope::new(vec!["receive".into()]),
             peers: None,
@@ -1665,10 +1718,12 @@ async fn mint_delivery_grant(
     let sig_entity = Entity::new(TYPE_SIGNATURE, sig_data)
         .map_err(|e| SdkError::HandlerError(format!("build signature: {}", e)))?;
     content_store
-        .put(sig_entity)
+        .put(sig_entity.clone())
         .map_err(|e| SdkError::HandlerError(format!("put signature: {}", e)))?;
 
-    Ok((token_entity, token_hash))
+    // What the token's chain needs beside it: its signature and the granter's
+    // identity (DRAFT 2 §2's provenance walks the structure).
+    Ok((token_entity, token_hash, [sig_entity, peer_entity]))
 }
 
 /// Parse subscription_id from a `system/subscription/result` entity.

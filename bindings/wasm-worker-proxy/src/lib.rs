@@ -1047,6 +1047,39 @@ impl<T: Transport> WorkerProxy<T> {
         }
     }
 
+    /// [`put_cas`](Self::put_cas)'s twin for a removal
+    /// (`entity_sdk::PeerContext::remove_cas`, `entity-browser-rust` B-184):
+    /// removes `path` only while it is bound to `expected`. `Ok(None)` =
+    /// removed; `Ok(Some(CasFailure))` = bound to something else
+    /// (`Mismatch`, with `actual`) or to nothing (`NotFound`), and nothing was
+    /// removed. Hand-rolled for the same nested-`Result` reason.
+    pub async fn remove_cas(
+        &self,
+        peer_id: String,
+        path: String,
+        expected: WireHash,
+    ) -> Result<Option<CasFailure>, ProxyError> {
+        if self.terminated.get() {
+            return Err(ProxyError::Terminated);
+        }
+        let request_id = self.alloc_id();
+        let request = Request::RemoveCas {
+            request_id,
+            peer_id,
+            path,
+            expected,
+        };
+        let rx = self.transport.send_request(request);
+        match rx.await {
+            Ok(Response::RemoveCas {
+                request_id: _,
+                result,
+            }) => result.map_err(ProxyError::from),
+            Ok(other) => Err(ProxyError::UnexpectedResponse(format!("{:?}", other))),
+            Err(_) => Err(ProxyError::Cancelled),
+        }
+    }
+
     /// What the worker reported actually came up, from `Response::Ready`.
     ///
     /// `None` only when the worker answered Init without posting `Ready` (the

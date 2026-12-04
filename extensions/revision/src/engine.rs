@@ -48,6 +48,9 @@ pub struct RevisionEngine {
     /// when an event arrives at any `{revision_prefix}{66hex}/config` path so
     /// the hot path doesn't scan + decode the revision subtree per put.
     cached_configs: RwLock<Option<Vec<RevisionConfig>>>,
+    /// The roots this peer's tracker computed: a version names only one of
+    /// them (G-24a-2). `None` trusts the binding.
+    own_roots: Option<Arc<entity_tree::root_tracker::OwnRoots>>,
 }
 
 impl RevisionEngine {
@@ -67,7 +70,14 @@ impl RevisionEngine {
             root_path_prefix,
             root_path_exact,
             cached_configs: RwLock::new(None),
+            own_roots: None,
         }
+    }
+
+    /// Version only a tracked root this peer's tracker computed.
+    pub fn with_own_roots(mut self, own: Arc<entity_tree::root_tracker::OwnRoots>) -> Self {
+        self.own_roots = Some(own);
+        self
     }
 
     fn invalidate_config_cache(&self) {
@@ -298,6 +308,21 @@ impl RevisionEngine {
                         config.prefix, tracked_root_path
                     ))
                 })?;
+            // ⛔ **A version names only a root this peer computed** (G-24a-2):
+            // a node a `put`-holder bound at the tracked path is not this
+            // peer's tree, and versioning it would make it history. The
+            // tracker repairs such a binding in the same cascade; this skips
+            // the one a write could still observe before the repair.
+            if let Some(own) = &self.own_roots {
+                if !own.holds(&tracked_root_path, &tracked_root) {
+                    tracing::warn!(
+                        path = %tracked_root_path,
+                        root = %tracked_root,
+                        "auto-version: the tracked root is not one this peer computed; not versioned"
+                    );
+                    return Ok(());
+                }
+            }
             let head_entry = match current_head {
                 Some(h) => store
                     .load(&h)
@@ -1831,6 +1856,50 @@ mod tests {
         let entry = decode_revision_entry(&head_entity).unwrap();
         assert_eq!(entry.root, root);
         assert!(entry.parents.is_empty());
+    }
+
+    /// ⛔ **A version names only a root this peer's tracker computed** (G-24a-2).
+    /// A root bound at the tracked path that the record does not hold — a
+    /// `put`-holder's node — is not versioned; the same root, recorded, is.
+    #[tokio::test]
+    async fn auto_version_never_versions_a_root_this_peer_did_not_compute() {
+        let (store, li) = make_stores();
+        let peer_id = test_peer_id();
+        let own = Arc::new(entity_tree::root_tracker::OwnRoots::default());
+        let engine = RevisionEngine::new(
+            store.clone(),
+            entity_store::Unhooked::over(li.clone()),
+            peer_id.clone(),
+        )
+        .with_own_roots(own.clone());
+        let cfg = base_config("project/", true);
+        install_config(&store, &li, &peer_id, "main", &cfg);
+        let root = sample_hash(0x43);
+        seed_tracked_root(&li, &peer_id, "project/", root);
+        let ph = test_ph(&peer_id, "project/");
+        let evt = event_for(&peer_id, "project/file.txt", sample_hash(0x02));
+
+        let _ = engine
+            .on_tree_change_async(&evt, &mut ExecutionContext::default())
+            .await;
+        assert!(
+            li.get(&crate::rev_head_path(&peer_id, &ph)).is_none(),
+            "a root the tracker did not compute was versioned"
+        );
+
+        // Control: the same root, recorded as computed here, is versioned.
+        own.note(
+            &entity_tree::root_tracker::root_storage_path("project/", &peer_id),
+            root,
+        );
+        let _ = engine
+            .on_tree_change_async(&evt, &mut ExecutionContext::default())
+            .await;
+        let head = li
+            .get(&crate::rev_head_path(&peer_id, &ph))
+            .expect("the control versions");
+        let entry = decode_revision_entry(&store.load(&head).await.unwrap().unwrap()).unwrap();
+        assert_eq!(entry.root, root);
     }
 
     /// ⭐ §6.1 under `auto_version`: an unbind is a deletion marker in the next

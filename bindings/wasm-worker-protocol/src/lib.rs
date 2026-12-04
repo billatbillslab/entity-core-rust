@@ -43,6 +43,14 @@ pub mod conversions;
 
 /// Wire-protocol version. Bumped on any wire-shape change.
 ///
+/// **v17:** `Request::RemoveCas { peer_id, path, expected }` (+
+/// `Response::RemoveCas`): the SDK's
+/// `PeerContext::remove_cas`, a removal bound to the hash the caller read
+/// (`entity-browser-rust` B-184), so a remove after a read no longer removes
+/// what landed in between. In `REQUEST_VARIANT_NAMES`. The result is
+/// `Result<Option<CasFailure>, WireError>` (`None` = removed), not
+/// `Result<Result<(), _>, _>`, for the `()`-from-`null` reason v6 records.
+///
 /// **v16:** `Request::MemoryStats { request_id }` (+ `Response::MemoryStats` with
 /// `WireMemoryStats`): the worker's WebAssembly heap and each OPFS store's
 /// resident / on-disk figures, for the System Monitor (`B-153`, design §7). Not in
@@ -243,7 +251,7 @@ pub mod conversions;
 /// `{ "Ok": null }`, the decoder rejects it. `Option<WireError>` round-trips
 /// cleanly (None = success, Some = failure). Documented in the Phase 3
 /// pilot status notes (§#1) with full hex evidence.
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 17;
 
 /// `Request` variants that mirror an L1 SDK method. Ordering must match
 /// `entity_sdk::L1_WORKER_MIRRORED_SURFACE` — the [coverage check](crate)
@@ -263,6 +271,7 @@ pub const REQUEST_VARIANT_NAMES: &[&str] = &[
     "PutCas",
     "List",
     "Remove",
+    "RemoveCas",
     "Has",
     "Execute",
     "Query",
@@ -789,6 +798,13 @@ pub enum Request {
         peer_id: String,
         path: String,
     },
+    /// Remove `path` only while it is bound to `expected` (never zero).
+    RemoveCas {
+        request_id: RequestId,
+        peer_id: String,
+        path: String,
+        expected: WireHash,
+    },
     Has {
         request_id: RequestId,
         peer_id: String,
@@ -1019,6 +1035,12 @@ pub enum Response {
     Remove {
         request_id: RequestId,
         result: Result<bool, WireError>,
+    },
+    RemoveCas {
+        request_id: RequestId,
+        /// `Ok(None)` = removed; `Ok(Some(_))` = the precondition did not
+        /// hold and nothing was removed.
+        result: Result<Option<CasFailure>, WireError>,
     },
     Has {
         request_id: RequestId,

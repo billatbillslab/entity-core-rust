@@ -118,18 +118,49 @@ async fn process_event(
             Ok(())
         }
         ChangeType::Created | ChangeType::Modified => {
-            reverse_write_file(handler, &root.fs_root, &fs_path, evt.hash, tracker, bare).await
+            let writer = evt
+                .context
+                .as_ref()
+                .and_then(|c| c.writer.as_ref())
+                .and_then(|w| w.get::<entity_handler::WriterSnapshot>());
+            reverse_write_file(
+                handler,
+                &root.fs_root,
+                &fs_path,
+                evt.hash,
+                writer,
+                tracker,
+                bare,
+            )
+            .await
         }
     }
 }
 
 /// ⛔ `Err` when the file entity or its blob is held and could not be read —
 /// never *not arrived yet*: the loop logs the skip.
+///
+/// ⛔ **The writer chose the hash, so the blob is admitted for the WRITER,
+/// never by being held** (binding-admission Amendment 4 §16.1, A-67 §15.5's
+/// rule by another road): the blob and every chunk it lists must be supplied
+/// in the tree write that placed the binding, or bound in `system/content`
+/// and gettable there by its principal — [`admit_content_blob`], the
+/// content-mode `write`'s own predicate. Otherwise nothing is written and the
+/// file waits for its bytes. **No writer admits nothing**: a binding no
+/// request placed (bootstrap, a hook's own write) never reaches the disk here.
+///
+/// ⚠ Not built: §16.1's own-record arm (a chunk this handler's record for a
+/// path in the same root references). Without it, copying a synced file to
+/// another path in the root needs the blob supplied or bound.
+///
+/// [`admit_content_blob`]: crate::operations::admit_content_blob
+#[allow(clippy::too_many_arguments)]
 async fn reverse_write_file(
     handler: &LocalFilesHandler,
     _root_fs: &std::path::Path,
     fs_path: &std::path::Path,
     file_entity_hash: Hash,
+    writer: Option<&entity_handler::WriterSnapshot>,
     tracker: &ReverseTracker,
     bare_path: &str,
 ) -> Result<(), String> {
@@ -143,6 +174,30 @@ async fn reverse_write_file(
     }
     let file_data = decode_file_data(&entity)?;
     if file_data.content.is_zero() {
+        return Ok(());
+    }
+    let Some(writer) = writer else {
+        tracing::debug!(path = %bare_path, "reverse write: no writer, nothing admitted (§16.1)");
+        return Ok(());
+    };
+    if let Err(refused) = crate::operations::admit_content_blob(
+        handler,
+        crate::operations::Admitted::Writer(writer),
+        file_data.content,
+    )
+    .await
+    {
+        if refused.status == entity_handler::STATUS_INTERNAL_ERROR {
+            return Err(format!(
+                "the blob's admission could not be read (status {})",
+                refused.status
+            ));
+        }
+        tracing::debug!(
+            path = %bare_path,
+            status = refused.status,
+            "reverse write: the blob is not admitted for its writer; nothing written (§16.1)"
+        );
         return Ok(());
     }
 

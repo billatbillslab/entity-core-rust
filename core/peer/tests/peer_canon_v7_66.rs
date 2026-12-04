@@ -531,7 +531,16 @@ fn cap_freeze_1_cross_format_chain_refused() {
         delegation_caveats: None,
         nonce: None,
     };
-    let child_entity = child_token.to_entity().expect("child cap entity");
+    // ⚠ Re-taken, not ported (R-23a-2 (a)): `to_entity()` now authors a child in
+    // its parent's format, so it can no longer build this chain. The VERIFIER's
+    // freeze is what this row measures — a chain another peer built this way
+    // still arrives — so the mismatched child is built from its bytes directly.
+    let child_entity = entity_entity::Entity::new_with_format(
+        entity_types::TYPE_CAP_TOKEN,
+        child_token.to_ecf().expect("child cap bytes"),
+        entity_hash::HASH_ALGORITHM_SHA256,
+    )
+    .expect("child cap entity");
     let child_hash = child_entity.content_hash;
 
     let mut included = BTreeMap::new();

@@ -238,6 +238,7 @@ fn request_request_id(req: &Request) -> RequestId {
         | Request::PutCas { request_id, .. }
         | Request::List { request_id, .. }
         | Request::Remove { request_id, .. }
+        | Request::RemoveCas { request_id, .. }
         | Request::Has { request_id, .. }
         | Request::Execute { request_id, .. }
         | Request::Query { request_id, .. }
@@ -274,6 +275,7 @@ fn response_request_id(resp: &Response) -> RequestId {
         | Response::PutCas { request_id, .. }
         | Response::List { request_id, .. }
         | Response::Remove { request_id, .. }
+        | Response::RemoveCas { request_id, .. }
         | Response::Has { request_id, .. }
         | Response::Execute { request_id, .. }
         | Response::Query { request_id, .. }

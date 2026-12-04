@@ -3166,46 +3166,42 @@ pub async fn perform_connect_with_dispatch(
         // re-derived here, where the policy entry is not in hand.
         // A policy entry that cannot be READ is the storage pair, never the
         // floor alone: the Err arm below sends nothing.
-        let assembled = crate::connection::assemble_inbound_grants(
+        // ⛔ **-P at the DIALING end** (post-`0.8.3.33` -P DRAFT 2 §4: *"a
+        // token the dialing peer delivers to the peer it dials is a handshake
+        // token that peer holds"*). This minted a fresh reciprocal token on
+        // every rendezvous dial, recorded it, and named it in no durable slot,
+        // so CAP-4's withdrawal could find none of them and each stayed live.
+        // It now takes the slot's token when §4.2 allows — the same slot the
+        // dialed end's `authenticate` uses, so the two ends reuse each other's
+        // token — and otherwise mints, records, and revokes what it replaces.
+        let remote_public_key = auth_included
+            .get(&remote_identity_hash)
+            .and_then(extract_pubkey_from_peer_entity);
+        let minted = match crate::connection::assemble_inbound_grants(
             shared,
             &remote_identity_hash,
             &entity_crypto::PeerId::from(remote_peer_id.as_str()),
             entity_capability::wall_clock_ms(),
         )
         .await
-        .map_err(PeerError::Storage);
-        // ⛔ -K §5.1: the reciprocal root is recorded BEFORE it leaves the
-        // peer; a record that does not land sends nothing (the Err arm below).
-        let built = assembled
-            .and_then(|assembled| {
-                build_reentry_grant_envelope(
-                    keypair,
+        .map_err(PeerError::Storage)
+        {
+            Ok(assembled) => {
+                crate::connection::mint_or_reuse_handshake_token(
+                    shared,
                     remote_identity_hash,
+                    remote_peer_id.as_str(),
+                    remote_public_key,
                     active_format,
                     assembled,
+                    entity_capability::wall_clock_ms(),
                 )
-            })
-            .and_then(|grant| {
-                let cap = reentry_grant_cap(&grant).ok_or_else(|| {
-                    PeerError::ConnectionError("reentry grant carries no unique capability".into())
-                })?;
-                Ok((grant, cap))
-            });
-        let recorded = match built {
-            Ok((grant, cap)) => entity_handler::record_issuance_async(
-                shared.peer_id.as_str(),
-                &cap,
-                shared.content_store.as_ref(),
-                shared.pipeline.as_ref(),
-            )
-            .await
-            .map(|()| grant)
-            .map_err(PeerError::from),
+                .await
+            }
             Err(e) => Err(e),
         };
-        // ⛔ …and KEPT before it leaves: the record is a write, and the frame
-        // is output (`PLAN-2026-11-17-b` §1). A record that did not land sends
-        // nothing, exactly as a record refused at `record_issuance` does.
+        let recorded =
+            minted.and_then(|cap| reentry_grant_envelope_for(keypair, cap, active_format));
         let recorded = match recorded {
             Ok(grant) => entity_store::scope::commit_now()
                 .await
@@ -3348,66 +3344,19 @@ pub async fn perform_connect_with_dispatch(
     })
 }
 
-/// §6.5 mutual minting: mint the reciprocal reentry capability and wrap it in a
-/// `reentry-grant` connect-EXECUTE for delivery over a just-completed dial.
-///
-/// `granter = us` (the dialer's authored identity under the connection's active
-/// format), `grantee = grantee_hash` (the acceptor). `grants` is supplied by the
-/// caller and MUST be [`crate::connection::assemble_inbound_grants`]' answer for
-/// this counterpart — the grant we would issue it as an inbound dialer, per the
-/// §6.5 (b) *Contents* ruling. It is a parameter rather than assembled here so
-/// this builder stays a pure wire-shape function the acceptance-side tests can
-/// drive; the *decision* lives at the one call site that has the establishment
-/// in hand. The far side, when it later originates a dispatch carrying this
-/// cap, is verified by *us*: `verify_request` checks `grantee == author` (the
-/// acceptor) and the chain roots at `granter == our identity` — exactly what this
-/// token satisfies. The cap is both the connect-EXECUTE's `params` and its sole
-/// `included` capability-token, so the acceptor recovers it with a single scan.
-///
-/// Unsigned like `hello`/`authenticate` (a connect-shaped EXECUTE): the enclosed
-/// cap's granter identity is the authorization, not a connection grant — the
-/// receiver self-verifies it against the peer it authenticated.
-pub(crate) fn build_reentry_grant_envelope(
+/// The §6.5 reentry-grant frame for an already-minted reciprocal capability:
+/// its signature, the `connect` EXECUTE naming it, and our identity. The dial
+/// path mints through `connection::mint_or_reuse_handshake_token` (-P: one slot
+/// at both ends); the rows' fresh-mint builder wraps here too.
+pub(crate) fn reentry_grant_envelope_for(
     keypair: &IdentityKeypair,
-    grantee_hash: Hash,
+    cap_entity: Entity,
     active_format: u8,
-    assembled: crate::connection::InboundGrant,
 ) -> Result<Envelope, PeerError> {
-    let crate::connection::InboundGrant { grants, expires_at } = assembled;
-    // `F`, through the declared seam, because that is the clock this token's
-    // validity is judged on (S-8; go's trap T-1).
-    let now_ms = entity_capability::wall_clock_ms();
-    // §4.5a item 1a — floor, not `active_format`. `active_format` still governs
-    // the cap-token entity built just below (item 1); only the identity is
-    // excepted.
+    // §4.5a item 1a: the identity at the floor.
     let local_identity = keypair
         .peer_entity()
         .map_err(|e| PeerError::ConnectionError(format!("build identity: {}", e)))?;
-    let cap_token = entity_capability::CapabilityToken {
-        minted_under: None,
-        grants,
-        granter: entity_capability::Granter::Single(local_identity.content_hash),
-        grantee: grantee_hash,
-        parent: None,
-        created_at: now_ms,
-        // ⛔ **The §6.5 (b) reciprocal mint is a capability THE HANDSHAKE MINTS,
-        // so the same lifetime rule reaches it `[MUST]`** (S-7 rev 9, scoped
-        // rev 10). It is the same grant `assemble_inbound_grants` would issue
-        // this counterpart on an inbound dial — *"posture, not direction"*
-        // (K-18) — so a lifetime rule that reached only the responder's mint
-        // would leave the dialer's half of the very same authority on a
-        // different clock. ⚠ **This was a fixed 24 h for everyone**, which made
-        // a named key's reciprocal token expire while its inbound token did
-        // not: the same key, two lifetimes, depending on who dialled.
-        expires_at,
-        not_before: None,
-        delegation_caveats: None,
-        // -K §3.6: a runtime mint draws its own nonce (Amendments 2–4).
-        nonce: Some(entity_capability::Nonce::fresh()),
-    };
-    let cap_entity = cap_token
-        .to_entity_with_format(active_format)
-        .map_err(|e| PeerError::ConnectionError(format!("build reciprocal cap: {}", e)))?;
 
     // A single-sig root cap is rejected `missing_signature` unless a signature
     // entity (signer = granter) targeting the cap's content hash travels with it
@@ -3456,7 +3405,7 @@ pub(crate) fn build_reentry_grant_envelope(
 /// **What it was.** Both halves of the §6.5 mutual mint took *the one*
 /// `system/capability/token` out of `included` — the acceptance side by first
 /// match in map order, this side by *exactly one or refuse*. Neither asked the
-/// root, which has named the cap all along: [`build_reentry_grant_envelope`]
+/// root, which has named the cap all along: [`reentry_grant_envelope_for`]
 /// hands `cap_entity` to `build_connect_execute`, so the EXECUTE's `params`
 /// **is** the cap, in full.
 ///
@@ -4740,7 +4689,7 @@ pub fn extract_peer_id_from_uri(uri: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     // Rows build fixtures with the synchronous writes until step 5 deletes them
     #![allow(clippy::disallowed_methods)]
 
@@ -4771,6 +4720,74 @@ mod tests {
         ))
     }
     use super::*;
+
+    /// §6.5 mutual minting: mint the reciprocal reentry capability and wrap it in a
+    /// `reentry-grant` connect-EXECUTE for delivery over a just-completed dial.
+    ///
+    /// `granter = us` (the dialer's authored identity under the connection's active
+    /// format), `grantee = grantee_hash` (the acceptor). `grants` is supplied by the
+    /// caller and MUST be [`crate::connection::assemble_inbound_grants`]' answer for
+    /// this counterpart — the grant we would issue it as an inbound dialer, per the
+    /// §6.5 (b) *Contents* ruling. It is a parameter rather than assembled here so
+    /// this builder stays a pure wire-shape function the acceptance-side tests can
+    /// drive; the *decision* lives at the one call site that has the establishment
+    /// in hand. The far side, when it later originates a dispatch carrying this
+    /// cap, is verified by *us*: `verify_request` checks `grantee == author` (the
+    /// acceptor) and the chain roots at `granter == our identity` — exactly what this
+    /// token satisfies. The cap is both the connect-EXECUTE's `params` and its sole
+    /// `included` capability-token, so the acceptor recovers it with a single scan.
+    ///
+    /// Unsigned like `hello`/`authenticate` (a connect-shaped EXECUTE): the enclosed
+    /// cap's granter identity is the authorization, not a connection grant — the
+    /// receiver self-verifies it against the peer it authenticated.
+    // Rows build a reentry-grant frame with a fresh mint; the dial path mints
+    // through the one slot (-P) and wraps with [`reentry_grant_envelope_for`].
+    // ⚠ Here, in the test module, rather than `#[cfg(test)]` beside the production
+    // code: the mint-site and issuance-record gates read a file up to its first
+    // `#[cfg(test)]`, and one mid-file hid the deliver-token mint below it.
+    pub(crate) fn build_reentry_grant_envelope(
+        keypair: &IdentityKeypair,
+        grantee_hash: Hash,
+        active_format: u8,
+        assembled: crate::connection::InboundGrant,
+    ) -> Result<Envelope, PeerError> {
+        let crate::connection::InboundGrant { grants, expires_at } = assembled;
+        // `F`, through the declared seam, because that is the clock this token's
+        // validity is judged on (S-8; go's trap T-1).
+        let now_ms = entity_capability::wall_clock_ms();
+        // §4.5a item 1a — floor, not `active_format`. `active_format` still governs
+        // the cap-token entity built just below (item 1); only the identity is
+        // excepted.
+        let local_identity = keypair
+            .peer_entity()
+            .map_err(|e| PeerError::ConnectionError(format!("build identity: {}", e)))?;
+        let cap_token = entity_capability::CapabilityToken {
+            minted_under: None,
+            grants,
+            granter: entity_capability::Granter::Single(local_identity.content_hash),
+            grantee: grantee_hash,
+            parent: None,
+            created_at: now_ms,
+            // ⛔ **The §6.5 (b) reciprocal mint is a capability THE HANDSHAKE MINTS,
+            // so the same lifetime rule reaches it `[MUST]`** (S-7 rev 9, scoped
+            // rev 10). It is the same grant `assemble_inbound_grants` would issue
+            // this counterpart on an inbound dial — *"posture, not direction"*
+            // (K-18) — so a lifetime rule that reached only the responder's mint
+            // would leave the dialer's half of the very same authority on a
+            // different clock. ⚠ **This was a fixed 24 h for everyone**, which made
+            // a named key's reciprocal token expire while its inbound token did
+            // not: the same key, two lifetimes, depending on who dialled.
+            expires_at,
+            not_before: None,
+            delegation_caveats: None,
+            // -K §3.6: a runtime mint draws its own nonce (Amendments 2–4).
+            nonce: Some(entity_capability::Nonce::fresh()),
+        };
+        let cap_entity = cap_token
+            .to_entity_with_format(active_format)
+            .map_err(|e| PeerError::ConnectionError(format!("build reciprocal cap: {}", e)))?;
+        reentry_grant_envelope_for(keypair, cap_entity, active_format)
+    }
 
     /// ⛔ Cut D D-5: only an absolute path names a peer by its first segment.
     /// `{X}/a` — and `entity://{local}/{X}/a` — is this peer's; both routed to

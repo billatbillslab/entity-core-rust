@@ -233,7 +233,7 @@ impl DispatchOutboundHandler {
             // re-canonicalize so each carries the right content_hash before
             // dispatch (decode keeps type+data; the constructor recomputes the
             // hash deterministically).
-            let cap = match recanonicalize(cap_raw.expect("complete")) {
+            let cap = match kept_as_carried(cap_raw.expect("complete")) {
                 Ok(e) => e,
                 Err(e) => return invalid("reentry_capability", &e),
             };
@@ -255,7 +255,7 @@ impl DispatchOutboundHandler {
                 }
             }
             for (i, raw) in sig_raws.iter().enumerate() {
-                match recanonicalize(raw) {
+                match kept_as_carried(raw) {
                     Ok(e) => chain.push(e),
                     Err(e) => return invalid(&format!("reentry_cap_signatures[{}]", i), &e),
                 }
@@ -424,16 +424,32 @@ fn field_text(data: &ciborium::value::Value, key: &str) -> String {
         .to_string()
 }
 
-/// Decode an entity-CBOR slice byte-faithfully, then re-canonicalize so its
-/// content_hash is recomputed from `{type, data}` under this peer's home format.
-fn recanonicalize(raw: &[u8]) -> Result<Entity, String> {
+/// ⛔ **Decode an entity-CBOR slice byte-faithfully and KEEP the hash it
+/// carries** (the carried-format class, arch `-24-a` §2.3: an entity a peer
+/// received keeps the format its `content_hash` declares; go `615dde44`, py's
+/// P-23b-2). This recomputed the hash under THIS peer's home, so at a SHA-384
+/// peer a floor validator's reentry capability and its signatures were
+/// re-hashed, and the far side refused the token it was handed back (go C1's
+/// `t1_2_concurrent_reentry`, 8/8 `403`). A carried hash that does not bind
+/// `{type, data}` under its own format is refused, before any sub-dispatch.
+fn kept_as_carried(raw: &[u8]) -> Result<Entity, String> {
     let decoded = entity_wire::decode_entity(raw).map_err(|e| e.to_string())?;
-    let ty = decoded.entity_type;
-    let data = decoded.data;
-    Entity::new(&ty, data).map_err(|e| e.to_string())
+    let rebuilt = Entity::new_with_format(
+        &decoded.entity_type,
+        decoded.data,
+        decoded.content_hash.format_code(),
+    )
+    .map_err(|e| e.to_string())?;
+    if rebuilt.content_hash != decoded.content_hash {
+        return Err(format!(
+            "its content_hash {} does not bind its type and data under its own format",
+            decoded.content_hash
+        ));
+    }
+    Ok(rebuilt)
 }
 
-/// [`recanonicalize`] for an entity pinned to the **ECFv1-SHA-256 floor**
+/// [`kept_as_carried`]'s twin for an entity pinned to the **ECFv1-SHA-256 floor**
 /// (`ENTITY-CORE-PROTOCOL` §4.5a item 1a): the `system/peer` identity entity is
 /// authored at the floor unconditionally, whatever the active format and
 /// whatever this peer's home format. Applied to the §7a.1 `reentry_granters`
@@ -492,6 +508,32 @@ mod tests {
     use std::sync::Arc;
 
     const PID: &str = "testpeer";
+
+    /// ⛔ **The presented capability keeps the hash it carried** (go `615dde44`,
+    /// C1's `t1_2_concurrent_reentry`). A SHA-384 entity at this (SHA-256 home)
+    /// peer stays SHA-384; the old rebuild re-hashed it at the home. A carried
+    /// hash that does not bind is refused.
+    #[test]
+    fn a_presented_entity_keeps_the_hash_it_carried() {
+        let carried = Entity::new_with_format(
+            entity_types::TYPE_CAP_TOKEN,
+            entity_ecf::to_ecf(&entity_ecf::text("x")),
+            entity_hash::HASH_ALGORITHM_SHA384,
+        )
+        .unwrap();
+        let kept = kept_as_carried(&entity_wire::encode_entity(&carried)).unwrap();
+        assert_eq!(kept.content_hash, carried.content_hash);
+        assert_eq!(kept.data, carried.data);
+
+        let mut forged = carried.clone();
+        forged.content_hash = Entity::new(entity_types::TYPE_CAP_TOKEN, b"other".to_vec())
+            .unwrap()
+            .content_hash;
+        assert!(
+            kept_as_carried(&entity_wire::encode_entity(&forged)).is_err(),
+            "a carried hash that does not bind is refused"
+        );
+    }
 
     fn ctx(op: &str, params: Entity) -> HandlerContext {
         HandlerContext::builder(execute_stub(), params)

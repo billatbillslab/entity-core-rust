@@ -691,26 +691,66 @@ pub async fn admit_content_leaf(
     ceiling: Option<&entity_capability::ServeBound>,
 ) -> Result<Admission, HandlerResult> {
     let leaf = namespace_leaf(namespace_uri, h);
-    if !ctx.peer_root && ctx.principal_capability.is_some() {
-        if let Err(refusal) =
-            ctx.check_caller_path_under("get", &leaf, CONTENT_FRAME, local_peer_id, ceiling)
-        {
-            // The operator may know why; the caller is answered as for a
-            // hash not held.
-            tracing::debug!(
-                request_id = %ctx.request_id,
-                leaf = %leaf,
-                refusal = ?refusal,
-                "content get: a leaf the principal may not get is answered as not held (-L L2)"
-            );
-            return Ok(Admission::Refused);
-        }
+    let refused = if !ctx.peer_root && ctx.principal_capability.is_some() {
+        ctx.check_caller_path_under("get", &leaf, CONTENT_FRAME, local_peer_id, ceiling)
+            .err()
+    } else {
+        None
+    };
+    admit_leaf(refused, &ctx.request_id, index, &leaf, h).await
+}
+
+/// [`admit_content_leaf`] for the writer of a tree binding, judged after the
+/// request (binding-admission Amendment 4 §16.1: the LOCAL-FILES reverse
+/// write). §6.8 row 3, the peer's own write, takes no check; any other writer
+/// is judged by its principal.
+///
+/// ⛔ **A writer serving no principal admits nothing bound** — fail closed.
+/// §16.4 judges such a write under the executing handler's own grant; that is
+/// not built, and refusing is the narrower side of it.
+pub async fn admit_content_leaf_for_writer(
+    writer: &entity_handler::WriterSnapshot,
+    index: Option<&dyn entity_store::LocationIndex>,
+    local_peer_id: &str,
+    namespace_uri: &str,
+    h: &Hash,
+    ceiling: Option<&entity_capability::ServeBound>,
+) -> Result<Admission, HandlerResult> {
+    let leaf = namespace_leaf(namespace_uri, h);
+    let refused = if writer.peer_root() {
+        None
+    } else {
+        writer
+            .check_caller_path_under("get", &leaf, CONTENT_FRAME, local_peer_id, ceiling)
+            .err()
+    };
+    admit_leaf(refused, "reverse-write", index, &leaf, h).await
+}
+
+/// The one body of both admissions, once row 1 has answered.
+async fn admit_leaf(
+    refused: Option<entity_handler::Row1Refusal>,
+    request_id: &str,
+    index: Option<&dyn entity_store::LocationIndex>,
+    leaf: &str,
+    h: &Hash,
+) -> Result<Admission, HandlerResult> {
+    if let Some(refusal) = refused {
+        // The operator may know why; the caller is answered as for a
+        // hash not held.
+        tracing::debug!(
+            request_id = %request_id,
+            leaf = %leaf,
+            refusal = ?refusal,
+            "content get: a leaf the principal may not get is answered as not held (-L L2)"
+        );
+        return Ok(Admission::Refused);
     }
     let Some(index) = index else {
         // No index wired: no namespace binds anything here.
         return Ok(Admission::Unbound);
     };
-    match index.lookup(&leaf).await {
+    match index.lookup(leaf).await {
         Ok(Some(bound)) if bound == *h => Ok(Admission::Bound),
         Ok(_) => Ok(Admission::Unbound),
         Err(e) => Err(entity_handler::store_refusal_result(

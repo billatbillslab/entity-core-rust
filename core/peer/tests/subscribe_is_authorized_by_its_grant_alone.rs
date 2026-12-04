@@ -142,12 +142,17 @@ async fn subscribe_under(
     .await
     .unwrap();
 
-    // The subscriber's own delivery token for its own inbox.
+    // The subscriber's own delivery token for its own inbox: self-delivery
+    // across peers (DRAFT 2 §2), so the subscriber roots it and the publisher
+    // is its grantee. ⚠ The uri names the CLIENT's inbox by its peer: a bare
+    // `user/inbox` is the server's own, which this token cannot reach
+    // (Amendment 1 row 1), and provenance refuses it at subscribe.
     let token = root(
         client_identity.content_hash,
-        client_identity.content_hash,
+        server_identity.content_hash,
         vec![grant("*", &["*"], PathScope::new(vec!["*".into()]))],
     );
+    let deliver_uri = format!("entity://{}/system/inbox/sub", client_kp.peer_id().as_str());
     let token_sig = sign(&client_kp, &token.content_hash);
 
     let mut out = Vec::new();
@@ -159,7 +164,7 @@ async fn subscribe_under(
                     entity_ecf::text("deliver_to"),
                     entity_ecf::Value::Map(vec![
                         (entity_ecf::text("operation"), entity_ecf::text("receive")),
-                        (entity_ecf::text("uri"), entity_ecf::text("user/inbox")),
+                        (entity_ecf::text("uri"), entity_ecf::text(&deliver_uri)),
                     ]),
                 ),
                 (

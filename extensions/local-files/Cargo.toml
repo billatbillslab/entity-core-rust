@@ -47,5 +47,7 @@ glob = "0.3"
 entity-store = { workspace = true, features = ["testing"] }
 # A real peer id, so a principal's granter frame resolves to this peer.
 entity-crypto.workspace = true
+# A real `system/tree:put`, so the reverse write is driven by the road §16.1 names.
+entity-tree.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt", "time"] }

@@ -9,6 +9,7 @@
 mod carried_admission;
 pub mod connection;
 pub mod connection_state;
+mod local_arrival;
 #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
 pub use entity_local_files as local_files;
 /// The §7.3.1 coordination half — offer/collect at a signaling node. Shared by
@@ -845,133 +846,82 @@ impl Peer {
             let deliver: entity_subscription::engine::DeliverFn = Arc::new(move |req| {
                 let shared = shared_for_deliver.clone();
                 Box::pin(async move {
-                    // Engine delivers on behalf of the local peer; the local
-                    // identity is the right author for SB1/R1 (the deliver_token
-                    // chain is authority-rooted at this peer). Passing None here
-                    // would silently disable the SB1 chain-root check and
-                    // persist subscriber_identity = Hash::zero().
-                    let local_identity = shared.identity_hash;
-                    // EXTENSION-SUBSCRIPTION §4.2 delivery capability +
-                    // coherent-capability B-rooting (Go routing 2026-07-19).
+                    // ⛔ **The deliver token authorizes the delivery wherever the
+                    // inbox is, and the inbox's peer judges it on arrival**
+                    // (deliver-token DRAFT 2 §2.4 and §3's §4.2: *"delivery_
+                    // capability = the deliver_token"*, one path). Subscribe
+                    // checked its provenance: rooted at the peer the uri names,
+                    // leaf grantee this peer.
                     //
-                    // The delivery EXECUTE's Site-3 root check runs AT THE
-                    // RECEIVER: the presented `capability`'s authority chain MUST
-                    // root at the receiving peer (Go `VerifyChain` M6,
-                    // `core/capability/delegation.go`). The subscriber's
-                    // deliver_token is NOT a reliable anchor for that — a
-                    // *delegated* token roots wherever its parent chain
-                    // terminates, which for a token minted with the SENDER's
-                    // connection grant as parent (e.g. the cohort validator's
-                    // `CreateDeliveryToken`) is the **sender**, not the receiver.
-                    // Presenting such a token as the EXECUTE capability made the
-                    // receiver's Site-3 fail with "root capability granter is not
-                    // local peer" — the cross-impl delivery 403 (bc096b2 fixed
-                    // the desync it cascaded into; this fixes the delivery
-                    // itself).
+                    // ⚠ **What stood here presented no token on either road.**
+                    // Same-peer, the delivery ran under `PeerRoot` with
+                    // `capability: None` — the landed shortcut DRAFT 2 withdraws
+                    // — so a remote subscriber's self-minted token drove another
+                    // principal's continuation (arch `-24-a` §2.1, wider at rust
+                    // than at go). Cross-peer, it presented the connection grant,
+                    // because a token rooted at the SENDER failed the receiver's
+                    // root trust; provenance now refuses that token at
+                    // subscribe, so the reason is gone.
                     //
-                    //   Cross-peer: present the *connection grant* of the
-                    //     connection to the receiver — `send_execute`'s `None`
-                    //     path falls back to `conn.capability()`. A connection
-                    //     Rust dials to the receiver is granted BY the receiver,
-                    //     so that grant is B-rooted at the verifying peer and
-                    //     passes Site-3 — the same receiver-rooted anchor Go and
-                    //     Python present. The deliver_token still rides in the
-                    //     envelope `included` (below) so the receiver's
-                    //     scope/SB1 check on it is satisfied.
-                    //   Same-peer: `None` too — local dispatch uses the server's
-                    //     own system/inbox handler grant (root == local peer).
+                    // ⛔ **An answer at or above 400 is a FAILED delivery** —
+                    // `delivery_refused`, so the engine binds §4.7's `lost`
+                    // marker with the refusal's code. This returned `Ok` for any
+                    // answer, so a refused delivery counted as delivered.
                     let is_remote = crate::remote::is_remote_uri(
                         &req.deliver_uri,
                         shared.keypair.peer_id().as_str(),
                     );
-                    // PROPOSAL-CONVERGENT-MIRRORING §2: when the subscription
-                    // opted into include_payload, the engine attached the
-                    // changed entity to req.included. Pass it through to the
-                    // dispatch envelope's `included` so the subscriber sees the
-                    // entity atomically with the notification. For a cross-peer
-                    // delivery we also fold in the deliver_token entity so the
-                    // receiver can resolve it for its scope/SB1 check even though
-                    // the EXECUTE capability is now the (receiver-rooted)
-                    // connection grant rather than the token itself.
-                    let mut included = req.included;
-                    if is_remote {
-                        included
-                            .entry(req.deliver_token.content_hash)
-                            .or_insert_with(|| req.deliver_token.clone());
-                    }
-                    let execute_fn = connection::make_execute_fn(
-                        shared,
-                        Some(local_identity),
-                        included,
-                        None, // engine-initiated, no parent bounds
-                        None, // engine-initiated, no external caller
-                        // **KNOWN NON-CONFORMANCE against §1.4 F65/E2
-                        // (0.8.2.19), held for cohort coordination — routed as
-                        // `ROUTING-2026-09-10-a` (docs/status/).**
-                        //
-                        // 0.8.2.19 decides scope by AUTHORITY PROVENANCE, not
-                        // timing, and says outright that *"an autonomous
-                        // origination is IN scope and what relaxes its
-                        // Dimension 4 is the credential the RECIPIENT armed it
-                        // with"* — naming EXTENSION-SUBSCRIPTION §1.2's
-                        // `deliver_token` as exactly that credential, and that
-                        // *"a peer MUST NOT exempt the class on the ground that
-                        // no caller was on the stack."* A delivery engine
-                        // spends the `system/subscription` handler's grant; it
-                        // is not the peer originating as itself. So this
-                        // `PeerRoot` is wrong and the correct value is
-                        // `Handler(<the subscription handler's grant>)` with
-                        // the deliver_token presented as `opts.capability`.
-                        //
-                        // **What blocks the flip, stated so nobody re-derives
-                        // it. Part one of three is now DONE; the other two are
-                        // not ours to start.**
-                        //
-                        // The fix is three parts — (1) mint the token with
-                        // `grantee` = the delivering engine, (2) present it here
-                        // as `opts.capability`, (3) gate on the handler grant
-                        // instead of `PeerRoot`. Arch's sequencing
-                        // (`ROUTING-2026-09-10-e`) splits it: **phase 1 is (1)
-                        // at every seat, phase 2 is (2)+(3) once all three
-                        // mint.** Parts 2 and 3 change what a peer *accepts* on
-                        // the wire; part 1 only changes what it *offers*, and
-                        // receivers ignore the field throughout, which is what
-                        // makes the split safe.
-                        //
-                        // **Phase 1 landed here 2026-09-10.** `mint_delivery_
-                        // grant` (bindings/sdk/src/subscription.rs) now sets
-                        // `grantee` = the delivering engine and leaves `peers`
-                        // absent; the token was already A-rooted (granter = the
-                        // subscriber, `parent: None`), unlike go's, which roots
-                        // at the DELIVERING peer. So this peer now ARMS a remote
-                        // engine correctly.
-                        //
-                        // What still blocks (2)+(3) is the other direction: the
-                        // tokens *we* receive are minted by go and py, which
-                        // have not landed phase 1. Flipping this ceiling today
-                        // refuses every delivery a not-yet-updated subscriber
-                        // asked for — a availability regression bought with no
-                        // security gain, since the gate only bites peers that
-                        // already mint conformantly. **Do not flip it because
-                        // our own mint is fixed; that is precisely the reading
-                        // the phasing exists to prevent.**
-                        connection::DispatchCeiling::PeerRoot,
-                    );
-                    let opts = entity_handler::ExecuteOptions {
-                        resource: req.resource,
-                        request_id: Some(req.request_id),
-                        // Receiver-rooted connection grant (None → conn.capability()),
-                        // not the sender-rooted deliver_token. See above.
-                        capability: None,
-                        ..Default::default()
+                    // PROPOSAL-CONVERGENT-MIRRORING §2: the changed entity, when
+                    // the subscription opted into include_payload.
+                    let included = req.included;
+                    let answer = if is_remote {
+                        let local_identity = shared.identity_hash;
+                        let execute_fn = connection::make_execute_fn(
+                            shared,
+                            Some(local_identity),
+                            included,
+                            None, // engine-initiated, no parent bounds
+                            None, // engine-initiated, no external caller
+                            // ⚠ Still `PeerRoot` on the send: the ceiling flip
+                            // to the subscription handler's grant (§1.4 F65/E2,
+                            // `ROUTING-2026-09-10-a`) is its own change.
+                            connection::DispatchCeiling::PeerRoot,
+                        );
+                        let opts = entity_handler::ExecuteOptions {
+                            resource: req.resource,
+                            request_id: Some(req.request_id),
+                            capability: Some(req.deliver_token),
+                            ..Default::default()
+                        };
+                        let r = execute_fn(
+                            req.deliver_uri.clone(),
+                            "receive".to_string(),
+                            req.params,
+                            opts,
+                        )
+                        .await?;
+                        (r.status, r.result)
+                    } else {
+                        let r = crate::local_arrival::dispatch_local_presenting(
+                            &shared,
+                            &req.request_id,
+                            &req.deliver_uri,
+                            "receive",
+                            &req.params,
+                            req.resource.as_ref(),
+                            &req.deliver_token,
+                            &included,
+                        )
+                        .await?;
+                        (r.status, r.result)
                     };
-                    execute_fn(
-                        req.deliver_uri.clone(),
-                        "receive".to_string(),
-                        req.params,
-                        opts,
-                    )
-                    .await?;
+                    let (status, result) = answer;
+                    if status >= 400 {
+                        let code = entity_handler::decode_error_entity(&result)
+                            .and_then(|(code, _)| code)
+                            .unwrap_or_else(|| "protocol_error".to_string());
+                        return Err(entity_subscription::delivery_refused(status, &code));
+                    }
                     Ok(())
                 })
             });
@@ -1970,11 +1920,14 @@ impl PeerBuilder {
             peer_id.as_str(),
         )));
 
-        let tree = Arc::new(TreeHandler::new(
-            content_store.clone(),
-            pipeline.clone(),
-            peer_id.to_string(),
-        ));
+        // ⛔ The roots this peer's tracker computes (G-24a-2), shared by every
+        // consumer that must take only one of them: the publisher, revision
+        // auto-versioning and the snapshot fast path.
+        let own_roots = Arc::new(entity_tree::root_tracker::OwnRoots::default());
+        let tree = Arc::new(
+            TreeHandler::new(content_store.clone(), pipeline.clone(), peer_id.to_string())
+                .with_own_roots(own_roots.clone()),
+        );
         let handler_registry = Arc::new(HandlerRegistry::new());
 
         // Register the tree handler
@@ -2219,12 +2172,16 @@ impl PeerBuilder {
             // ⛔ A subscription the store holds and cannot read FAILS THE START
             // (step 4): skipped, its notifications dropped in silence.
             sub_engine.load_async().await?;
-            let subscription = Arc::new(entity_subscription::SubscriptionHandler::new(
-                sub_engine.clone(),
-                content_store.clone(),
-                notifying_li.clone(),
-                pid.clone(),
-            ));
+            let subscription = Arc::new(
+                entity_subscription::SubscriptionHandler::new(
+                    sub_engine.clone(),
+                    content_store.clone(),
+                    notifying_li.clone(),
+                    pid.clone(),
+                )
+                // DRAFT 2 §2: a deliver token's leaf `grantee` is this peer.
+                .with_local_identity(identity_hash),
+            );
             handler_registry.register(subscription);
             bootstrap_handler(
                 &content_store,
@@ -3313,11 +3270,14 @@ impl PeerBuilder {
         ));
 
         #[cfg(feature = "revision")]
-        let revision_engine = Arc::new(entity_revision::engine::RevisionEngine::new(
-            content_store.clone(),
-            pipeline.clone(),
-            pid.clone(),
-        ));
+        let revision_engine = Arc::new(
+            entity_revision::engine::RevisionEngine::new(
+                content_store.clone(),
+                pipeline.clone(),
+                pid.clone(),
+            )
+            .with_own_roots(own_roots.clone()),
+        );
 
         #[cfg(feature = "history")]
         let history_engine = Arc::new(entity_history::engine::HistoryEngine::new(
@@ -3350,11 +3310,14 @@ impl PeerBuilder {
 
         // Position 6 (structural summaries): incremental trie root tracker
         // (EXTENSION-TREE §3.4, SYSTEM-COMPOSITION §2.2).
-        let root_tracker = Arc::new(entity_tree::root_tracker::RootTrackerEngine::new(
-            content_store.clone(),
-            pipeline.clone(),
-            pid.clone(),
-        ));
+        let root_tracker = Arc::new(
+            entity_tree::root_tracker::RootTrackerEngine::new(
+                content_store.clone(),
+                pipeline.clone(),
+                pid.clone(),
+            )
+            .with_own_roots(own_roots.clone()),
+        );
         root_tracker.bootstrap_async().await?;
         emit_dispatcher.register_hook(root_tracker.clone());
 
@@ -3377,6 +3340,7 @@ impl PeerBuilder {
                     root_tracker.qualified_bare_prefix(prefix),
                 ),
                 root_tracker.qualified_root_path(prefix),
+                root_tracker.own_roots(),
             ));
             emit_dispatcher.register_hook(hook.clone());
             hook
@@ -3449,7 +3413,8 @@ impl PeerBuilder {
             // exact root — a restart off persistent storage, or an operator
             // config for the same prefix that `bootstrap()` already built. Cover
             // that case explicitly; `publish` is a no-op on an unchanged root.
-            if let Some(root) = root_tracker.tracked_root_async(prefix).await? {
+            // Only a root this peer's tracker computed (G-24a-2).
+            if let Some(root) = root_tracker.own_root_async(prefix).await? {
                 if let Err(e) = hook.publish_initial_async(root).await {
                     tracing::error!(error = %e, "published-root: initial publish failed");
                 }
@@ -10479,6 +10444,135 @@ mod tests {
         s65_acceptor_originates(true).await;
     }
 
+    /// ⛔ **-P at the DIALING end** (post-`0.8.3.33` -P DRAFT 2 §4–§5: *"a token
+    /// the dialing peer delivers to the peer it dials is a handshake token that
+    /// peer holds"*). C dials S at a §3 rendezvous key, so C mints S the §6.5
+    /// (b) reciprocal grant. It used to mint one on EVERY dial, recorded and
+    /// named in no durable slot, each live forever without a `ttl_ms`. Now:
+    /// - a re-dial under the same policy REUSES the slot's token (nothing
+    ///   revoked: a reverse-direction session keeps its authority);
+    /// - a re-dial after C narrows its entry for S mints fresh, the slot names
+    ///   the new token, and the one it replaced is marked.
+    #[tokio::test]
+    async fn p_the_dialers_reciprocal_grant_is_the_slots_one_live_token() {
+        use transport::{MemoryListener, MemoryTransportRegistry};
+
+        let registry = MemoryTransportRegistry::new();
+        let server = PeerBuilder::new()
+            .keypair(Keypair::from_seed([0x6a; 32]))
+            .build()
+            .unwrap();
+        let server_pid = server.peer_id().to_string();
+        let server_shared = server.shared();
+        let listener = MemoryListener::bind(server_pid.clone(), registry.clone()).unwrap();
+        server.start_engines(&server_shared);
+        let task_shared = server_shared.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = server::run(listener, task_shared).await;
+        });
+        tokio::task::yield_now().await;
+
+        let mut client = PeerBuilder::new()
+            .keypair(Keypair::from_seed([0x6b; 32]))
+            .build()
+            .unwrap();
+        client.local_only();
+        client.set_live_establish(std::sync::Arc::new(StubEstablisher::rendezvous(
+            registry.clone(),
+            server_pid.clone(),
+        )));
+        let client_pid = client.peer_id().to_string();
+        let shared = client.shared();
+        client.start_engines(&shared);
+        let server_identity = server_shared.identity_hash;
+        let slot_path = format!(
+            "/{}/{}",
+            client_pid,
+            session_entity::PeerSession::relative_path(&server_identity)
+        );
+
+        let dial = || async {
+            shared.remote.remove(&server_pid);
+            remote::get_or_connect(
+                &shared.remote,
+                &server_pid,
+                &shared.keypair,
+                shared.content_store.as_ref(),
+                shared.pipeline.as_ref(),
+                &client_pid,
+                shared.connector.as_ref(),
+                shared.config.home_hash_format,
+                Some(shared.clone()),
+            )
+            .await
+            .expect("the rendezvous seam connects");
+            // The slot is written before the frame is sent; read it.
+            let h = shared
+                .location_index
+                .get(&slot_path)
+                .expect("C's slot for S");
+            let e = shared.content_store.load(&h).await.unwrap().unwrap();
+            session_entity::PeerSession::from_entity(&e)
+                .unwrap()
+                .minted_capability
+                .expect("the reciprocal grant is named in the slot")
+                .hash
+        };
+        let marked = |token: &entity_hash::Hash| {
+            shared
+                .location_index
+                .get(&entity_hash::revocation_marker_path(&client_pid, token))
+                .is_some()
+        };
+
+        let t1 = dial().await;
+        let again = dial().await;
+        assert_eq!(
+            t1, again,
+            "§4.2: an unchanged policy reuses the slot's token"
+        );
+        assert!(!marked(&t1), "a reused token is not revoked");
+
+        // C narrows its entry for S: the next dial cannot reuse.
+        let narrow = entity_capability::GrantEntry {
+            readable: true,
+            handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
+            resources: entity_capability::PathScope::new(vec!["p/only".into()]),
+            operations: entity_capability::IdScope::new(vec!["get".into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        };
+        let segment = server_identity.to_hex();
+        let entry = entity_entity::Entity::new(
+            entity_types::TYPE_CAP_POLICY_ENTRY,
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                (
+                    entity_ecf::text("grants"),
+                    entity_ecf::Value::Array(vec![
+                        entity_capability::encode_grant_entry(&narrow).unwrap()
+                    ]),
+                ),
+                (entity_ecf::text("peer_pattern"), entity_ecf::text(&segment)),
+            ])),
+        )
+        .unwrap();
+        let h = shared.content_store.put(entry).unwrap();
+        shared.location_index.set(
+            &format!("/{client_pid}/system/capability/policy/{segment}"),
+            h,
+        );
+
+        let t2 = dial().await;
+        assert_ne!(t1, t2, "a narrowed entry mints");
+        assert!(
+            marked(&t1),
+            "-P: the dialer's replaced reciprocal token is revoked"
+        );
+        assert!(!marked(&t2), "the replacing token is live");
+        server_handle.abort();
+    }
+
     async fn s65_acceptor_originates(clear_dialers_ledger: bool) {
         use transport::{MemoryListener, MemoryTransportRegistry};
 
@@ -11127,7 +11221,7 @@ mod tests {
         let acceptor_pid = acceptor.peer_id().as_str().to_string();
 
         // The §6.5 (b) mint, through the same builder the live dial uses.
-        let grant_env = remote::build_reentry_grant_envelope(
+        let grant_env = remote::tests::build_reentry_grant_envelope(
             &shared.keypair,
             acceptor_identity.content_hash,
             fmt,
@@ -11239,7 +11333,7 @@ mod tests {
         //    lookup — a cap absent from the ledger stays unresolvable even when
         //    the ledger holds some other cap for the very peer that is asking.
         let third_party = IdentityKeypair::from(Keypair::from_seed([83u8; 32]));
-        let other_grant = remote::build_reentry_grant_envelope(
+        let other_grant = remote::tests::build_reentry_grant_envelope(
             &shared.keypair,
             third_party
                 .peer_entity()
@@ -11555,7 +11649,7 @@ mod tests {
         let fmt = shared.config.home_hash_format;
         let caller = IdentityKeypair::from(Keypair::from_seed([95u8; 32]));
         let caller_identity = caller.peer_entity().expect("caller identity");
-        let grant_env = remote::build_reentry_grant_envelope(
+        let grant_env = remote::tests::build_reentry_grant_envelope(
             &shared.keypair,
             caller_identity.content_hash,
             fmt,
@@ -11734,7 +11828,7 @@ mod tests {
         let fmt = shared.config.home_hash_format;
         let caller = IdentityKeypair::from(Keypair::from_seed([97u8; 32]));
         let caller_identity = caller.peer_entity().expect("caller identity");
-        let grant_env = remote::build_reentry_grant_envelope(
+        let grant_env = remote::tests::build_reentry_grant_envelope(
             &shared.keypair,
             caller_identity.content_hash,
             fmt,
@@ -11967,7 +12061,7 @@ mod tests {
             constraints: None,
             allowances: None,
         }];
-        let grant_env = remote::build_reentry_grant_envelope(
+        let grant_env = remote::tests::build_reentry_grant_envelope(
             &shared.keypair,
             caller_identity.content_hash,
             fmt,

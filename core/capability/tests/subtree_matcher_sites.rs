@@ -71,11 +71,6 @@ const SITES: &[(&str, &str)] = &[
          `matches_pattern` (-M sweep, G-20c-4)",
     ),
     (
-        "extensions/subscription/src/lib.rs",
-        "`scope_includes`: the deliver-token PRE-check over `handlers`/`operations` id-scopes and \
-         the URI; its `/*/` arm calls `matches_pattern` (-M sweep, G-20c-4). Delivery re-checks",
-    ),
-    (
         "extensions/query/src/index.rs",
         "a TYPE filter (`system/*`), not a path pattern",
     ),
@@ -193,17 +188,24 @@ fn the_scan_still_sees_the_shapes_it_looks_for() {
             "extensions/history/src/engine.rs",
             "HISTORY's legacy bare `*/rest` reading",
         ),
-        (
-            &["ends_with('*')"][..],
-            "extensions/subscription/src/lib.rs",
-            "`scope_includes`'s bare trailing `*`",
-        ),
     ] {
         assert!(
             found_with(shapes).contains_key(file),
             "the scan no longer sees {what} in {file}: the {shapes:?} family has gone blind"
         );
     }
+    // ⚠ **The bare trailing `*` family has no carrier left in the tree.** Its
+    // one site was the subscription engine's `scope_includes`, the deliver-
+    // token coverage PRE-check that deliver-token DRAFT 2 §3.1 forbids
+    // (subscribe judges no coverage; §2.2 names its base-match arm as not
+    // §5.4's). So its control is a literal carrier: the needle must still be
+    // in SHAPES and still match the spelling it was written for — the other
+    // families' controls already show the walker reaches every root.
+    let carrier = "if pattern.ends_with('*') && pattern.len() > 1 {";
+    assert!(
+        SHAPES.contains(&"ends_with('*')") && carrier.contains("ends_with('*')"),
+        "the bare trailing `*` family (`scope_includes`'s shape) is no longer scanned"
+    );
 }
 
 /// -M's arm is owed by `patterns_overlap` and nothing in the scan can see a

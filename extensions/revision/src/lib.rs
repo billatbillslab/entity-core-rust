@@ -1236,6 +1236,9 @@ fn build_handler_emit_ctx(ctx: &HandlerContext) -> ExecutionContext {
         operation: Some(ctx.operation.clone()),
         cascade_depth: 0,
         clock: None,
+        // ⚠ A REVISION write names no writer, so a LOCAL-FILES reverse write
+        // admits nothing from it (binding-admission §16.1 is a tree write's).
+        writer: None,
     }
 }
 

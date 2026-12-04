@@ -63,7 +63,9 @@ const SITES: &[(&str, usize, &str)] = &[
     (
         "core/peer/src/connection.rs",
         2,
-        "the `authenticate`/`renew` token, and the result `deliver_token`",
+        "the handshake token — `authenticate`/`renew` at the dialed end and the §6.5 \
+         reciprocal grant at the dialing end, one slot (-P, `mint_or_reuse_handshake_token`) — \
+         and the result `deliver_token`",
     ),
     (
         "core/peer/src/lib.rs",
@@ -75,11 +77,6 @@ const SITES: &[(&str, usize, &str)] = &[
         "core/peer/src/network_link.rs",
         1,
         "the lifecycle subscription's self-owned deliver token",
-    ),
-    (
-        "core/peer/src/remote.rs",
-        1,
-        "the §6.5 reciprocal (reentry) grant",
     ),
     (
         "extensions/capability/src/lib.rs",
@@ -133,14 +130,19 @@ fn every_issuance_record_site_is_listed() {
 fn root_trust_relaxes_the_record_check_at_exactly_one_site() {
     let found = count("Issuance::TheFramePeers");
     let mut want = BTreeMap::new();
-    want.insert("core/peer/src/connection.rs".to_string(), 1usize);
-    // The definition itself: `Issuance::owed` and the `Debug` arm.
-    want.insert("core/protocol/src/verify.rs".to_string(), 2usize);
+    // The definition itself (`Issuance::owed` and the `Debug` arm), and its ONE
+    // user: `entity_protocol::minted_for`, the provenance predicate. Its two
+    // callers are the -I presented-credential arm (the outbound gate, a chain
+    // in the TARGET's frame) and SUBSCRIPTION's step 2 (deliver-token DRAFT 2
+    // §2, decided from the bytes alone; for a local uri the record is read
+    // when the delivery ARRIVES, through the dispatch chain).
+    want.insert("core/protocol/src/verify.rs".to_string(), 3usize);
     assert_eq!(
         found, want,
-        "-K §3.2: the record check is relaxed only where root trust is — the -I \
-         presented-credential arm, which verifies a chain in the TARGET's frame. Any \
-         other road through root trust reads this peer's records."
+        "-K §3.2: the record check is relaxed only where root trust is — `minted_for`, \
+         the provenance predicate (the -I presented-credential arm and subscribe's \
+         DRAFT 2 provenance), which never authorizes. Any other road through root \
+         trust reads this peer's records."
     );
 }
 

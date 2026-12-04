@@ -656,6 +656,129 @@ pub struct HandlerContext {
     // `handler_authorized` in `core/peer` records from the other side.
 }
 
+/// The one body of [`HandlerContext::supplied`] and [`WriterSnapshot::supplied`].
+fn supplied_in<'a>(included: &'a HashMap<Hash, Entity>, h: &Hash) -> Option<&'a Entity> {
+    included
+        .get(h)
+        .filter(|e| e.content_hash == *h && e.validate().is_ok())
+}
+
+/// The one body of §6.8 row 1 for one access, for a live request
+/// ([`HandlerContext::check_caller_path_under`]) and for a write judged later
+/// ([`WriterSnapshot::check_caller_path_under`]). `granter` resolves the
+/// principal's granter to a peer id.
+#[allow(clippy::too_many_arguments)]
+fn row1_check(
+    operation: &str,
+    path: &str,
+    principal: Option<&CapabilityToken>,
+    granter: impl FnOnce(&CapabilityToken) -> Option<String>,
+    handler_pattern: &str,
+    local_peer_id: &str,
+    ceiling: Option<&ServeBound>,
+) -> Result<(), Row1Refusal> {
+    // §6.3: *"if authority is null or not decodable as a capability: return
+    // DENY"* (0.8.3.17). An access classified as caller-serving that has no
+    // principal is not an access with nothing to check — it is one whose
+    // principal is absent, and an absent authority has no grants.
+    let Some(principal) = principal else {
+        return Err(Row1Refusal::NoPrincipal);
+    };
+    // The ceiling is *"never absent"* (§6.8, 0.8.3.2) because the own grant
+    // is mandatory at dispatch. A context without one was not assembled by a
+    // dispatcher, and guessing a permissive default here is how a ceiling
+    // becomes decoration.
+    let Some(ceiling) = ceiling else {
+        return Err(Row1Refusal::NoCeiling);
+    };
+    // PR-8: the principal's `resources` patterns canonicalize against its
+    // OWN granter, resolved from the envelope. Fail closed — a granter we
+    // cannot resolve is a frame we cannot compute, and guessing `local` is
+    // the V1' escalation.
+    let Some(granter_peer_id) = granter(principal) else {
+        return Err(Row1Refusal::UnresolvableGranter);
+    };
+    if entity_capability::check_caller_path(
+        operation,
+        path,
+        principal,
+        ceiling,
+        handler_pattern,
+        local_peer_id,
+        &granter_peer_id,
+    ) {
+        Ok(())
+    } else {
+        Err(Row1Refusal::Denied)
+    }
+}
+
+/// ⛔ **The writer of a tree binding, as a consumer that runs AFTER the
+/// request judges them** (binding-admission Amendment 4 §16.1): the
+/// reverse write admits a blob *"for the principal whose tree write placed
+/// the binding"* — supplied in that write, or readable by that principal.
+///
+/// Taken by [`WriterSnapshot::of`] when the write is made, and carried on
+/// [`entity_store::ExecutionContext::writer`]. **Everything it needs is
+/// resolved then** — the principal's granter frame included — because a
+/// carried capability and a carried supply are persisted nowhere, so a
+/// consumer could not look either up later.
+#[derive(Debug, Clone)]
+pub struct WriterSnapshot {
+    principal: Option<CapabilityToken>,
+    granter_peer_id: Option<String>,
+    peer_root: bool,
+    included: HashMap<Hash, Entity>,
+}
+
+impl WriterSnapshot {
+    /// The writer of the request `ctx` serves.
+    pub fn of(ctx: &HandlerContext, local_peer_id: &str) -> Self {
+        let granter_peer_id = ctx.principal_capability.as_ref().and_then(|p| {
+            entity_capability::resolve_granter_peer_id(&p.granter, local_peer_id, |h| {
+                ctx.included.get(h)
+            })
+        });
+        Self {
+            principal: ctx.principal_capability.clone(),
+            granter_peer_id,
+            peer_root: ctx.peer_root,
+            included: ctx.included.clone(),
+        }
+    }
+
+    /// §6.8 row 3: the peer itself wrote — no check.
+    pub fn peer_root(&self) -> bool {
+        self.peer_root
+    }
+
+    /// What [`HandlerContext::supplied`] answered for the write.
+    pub fn supplied(&self, h: &Hash) -> Option<&Entity> {
+        supplied_in(&self.included, h)
+    }
+
+    /// What [`HandlerContext::check_caller_path_under`] answered for the
+    /// write. ⛔ A writer serving no principal is [`Row1Refusal::NoPrincipal`].
+    pub fn check_caller_path_under(
+        &self,
+        operation: &str,
+        path: &str,
+        handler_pattern: &str,
+        local_peer_id: &str,
+        ceiling: Option<&ServeBound>,
+    ) -> Result<(), Row1Refusal> {
+        row1_check(
+            operation,
+            path,
+            self.principal.as_ref(),
+            |_| self.granter_peer_id.clone(),
+            handler_pattern,
+            local_peer_id,
+            ceiling,
+        )
+    }
+}
+
 /// Why a §6.8 Level-2 path check refused.
 ///
 /// All five are **403 `capability_denied`** on the wire — §6.8 gives the
@@ -769,53 +892,26 @@ impl HandlerContext {
         local_peer_id: &str,
         ceiling: Option<&ServeBound>,
     ) -> Result<(), Row1Refusal> {
-        // §6.3: *"if authority is null or not decodable as a capability: return
-        // DENY"* (0.8.3.17). An access classified as caller-serving that has no
-        // principal is not an access with nothing to check — it is one whose
-        // principal is absent, and an absent authority has no grants.
-        let Some(principal) = self.principal_capability.as_ref() else {
-            return Err(Row1Refusal::NoPrincipal);
-        };
-        // The ceiling is *"never absent"* (§6.8, 0.8.3.2) because the own grant
-        // is mandatory at dispatch. A context without one was not assembled by a
-        // dispatcher, and guessing a permissive default here is how a ceiling
-        // becomes decoration.
-        let Some(ceiling) = ceiling else {
-            return Err(Row1Refusal::NoCeiling);
-        };
-        // PR-8: the principal's `resources` patterns canonicalize against its
-        // OWN granter, resolved from the envelope. Fail closed — a granter we
-        // cannot resolve is a frame we cannot compute, and guessing `local` is
-        // the V1' escalation.
-        let Some(granter_peer_id) =
-            entity_capability::resolve_granter_peer_id(&principal.granter, local_peer_id, |h| {
-                self.included.get(h)
-            })
-        else {
-            return Err(Row1Refusal::UnresolvableGranter);
-        };
-        if entity_capability::check_caller_path(
+        row1_check(
             operation,
             path,
-            principal,
-            ceiling,
+            self.principal_capability.as_ref(),
+            |principal| {
+                entity_capability::resolve_granter_peer_id(&principal.granter, local_peer_id, |h| {
+                    self.included.get(h)
+                })
+            },
             handler_pattern,
             local_peer_id,
-            &granter_peer_id,
-        ) {
-            Ok(())
-        } else {
-            Err(Row1Refusal::Denied)
-        }
+            ceiling,
+        )
     }
 
     /// ⛔ **An entity this request SUPPLIED** (core `-L` §3 arm 1): carried in
     /// `included` under the hash the PEER computes. A mis-keyed or mis-stamped
     /// entry supplies nothing: the map key is only the caller's claim.
     pub fn supplied(&self, h: &Hash) -> Option<&Entity> {
-        self.included
-            .get(h)
-            .filter(|e| e.content_hash == *h && e.validate().is_ok())
+        supplied_in(&self.included, h)
     }
 
     /// §6.8 **row 2** for ONE access — a path the handler touches **on its own

@@ -173,32 +173,45 @@ impl Fixture {
         .unwrap();
     }
 
-    /// The subscriber's delivery token for its own inbox, and its signature.
-    fn deliver_token(&self) -> (Entity, Entity) {
-        let token = CapabilityToken {
-            minted_under: None,
-            grants: vec![GrantEntry {
-                readable: true,
-                handlers: PathScope::new(vec!["*".into()]),
-                resources: PathScope::new(vec!["*".into()]),
-                operations: IdScope::new(vec!["*".into()]),
-                peers: None,
-                constraints: None,
-                allowances: None,
-            }],
-            granter: Granter::Single(self.sub_identity.content_hash),
-            grantee: self.sub_identity.content_hash,
-            parent: None,
-            created_at: now_ms().saturating_sub(1_000),
-            expires_at: None,
-            not_before: None,
-            delegation_caveats: None,
-            nonce: None,
-        }
-        .to_entity()
-        .unwrap();
+    /// The subscriber's deliver token for an inbox on THIS peer (DRAFT 2 §2):
+    /// the leaf, its signature, and the root this peer signed under it. The
+    /// root grants the subscriber; the leaf grants this peer back.
+    fn deliver_token(&self) -> (Entity, Entity, [Entity; 2]) {
+        let link = |granter: &Entity, grantee: Hash, parent: Option<Hash>| {
+            CapabilityToken {
+                minted_under: None,
+                grants: vec![GrantEntry {
+                    readable: true,
+                    handlers: PathScope::new(vec!["*".into()]),
+                    // `/*/*`, not `*`: a bare `*` canonicalizes in each link's own
+                    // granter frame (§5.5a), and the leaf would not attenuate.
+                    resources: PathScope::new(vec!["/*/*".into()]),
+                    operations: IdScope::new(vec!["*".into()]),
+                    peers: None,
+                    constraints: None,
+                    allowances: None,
+                }],
+                granter: Granter::Single(granter.content_hash),
+                grantee,
+                parent,
+                created_at: now_ms().saturating_sub(1_000),
+                expires_at: None,
+                not_before: None,
+                delegation_caveats: None,
+                nonce: None,
+            }
+            .to_entity()
+            .unwrap()
+        };
+        let root = link(&self.local_identity, self.sub_identity.content_hash, None);
+        let root_sig = self.sign(&self.local_kp, &self.local_identity, &root);
+        let token = link(
+            &self.sub_identity,
+            self.local_identity.content_hash,
+            Some(root.content_hash),
+        );
         let sig = self.sign(&self.sub_kp, &self.sub_identity, &token);
-        (token, sig)
+        (token, sig, [root, root_sig])
     }
 
     /// `subscribe` as the inbound wire dispatch hands it to the handler: the
@@ -235,7 +248,7 @@ impl Fixture {
         include_payload: bool,
         target: &str,
     ) -> entity_handler::HandlerResult {
-        let (token, token_sig) = self.deliver_token();
+        let (token, token_sig, [root, root_sig]) = self.deliver_token();
         let mut fields = vec![
             (
                 entity_ecf::text("deliver_to"),
@@ -270,6 +283,8 @@ impl Fixture {
             cap_sig.clone(),
             token.clone(),
             token_sig,
+            root,
+            root_sig,
             self.local_identity.clone(),
             self.sub_identity.clone(),
         ]
@@ -315,7 +330,7 @@ impl Fixture {
     /// A record bound at `system/subscription/{id}` by a direct put — what a
     /// principal holding `tree:put` there can write.
     pub(crate) async fn plant(&self, id: &str, mutate: impl FnOnce(&mut SubscriptionData)) {
-        let (token, _) = self.deliver_token();
+        let (token, _, _) = self.deliver_token();
         self.store.put(token.clone()).unwrap();
         let mut sub = SubscriptionData {
             subscription_id: id.to_string(),
@@ -375,7 +390,8 @@ impl Fixture {
             self.store.clone(),
             self.index.clone(),
             self.pid.clone(),
-        );
+        )
+        .with_local_identity(self.local_identity.content_hash);
         let r = self.subscribe(&handler, cap, cap_sig, false).await;
         (
             r,
@@ -423,6 +439,7 @@ impl Fixture {
             self.index.clone(),
             self.pid.clone(),
         )
+        .with_local_identity(self.local_identity.content_hash)
     }
 }
 

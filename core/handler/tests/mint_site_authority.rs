@@ -121,9 +121,12 @@ const SITES: &[(&str, usize, At, &str)] = &[
         "core/peer/src/connection.rs",
         1,
         At::PeerOwn,
-        "The §4.7 handshake mint. Its grants are floor ∪ the matched policy entry's — this \
-         peer's own posture under its own policy — and S-6 gives it the entry's `ttl_ms`. A \
-         handshake is not a caller's request: the caller presents no capability at it.",
+        "The handshake mint, at both ends (-P: `mint_or_reuse_handshake_token`, one slot): \
+         §4.7's `authenticate`/`renew` token and the §6.5 (b) reciprocal grant, which takes \
+         the same floor-∪-policy answer as the inbound half — *posture not direction*. Its \
+         grants are floor ∪ the matched policy entry's — this peer's own posture under its own \
+         policy — and S-6 gives it the entry's `ttl_ms`. A handshake is not a caller's \
+         request: the caller presents no capability at it.",
     ),
     (
         "core/peer/src/lib.rs",
@@ -135,10 +138,10 @@ const SITES: &[(&str, usize, At, &str)] = &[
     ),
     (
         "core/peer/src/remote.rs",
-        2,
+        1,
         At::PeerOwn,
-        "The §6.5 (b) reciprocal mint takes the same floor-∪-policy answer as the inbound \
-         half — *posture not direction*. The INBOX §5.1 `deliver_token`'s `handlers` is the \
+        "The INBOX §5.1 `deliver_token` (the §6.5 (b) reciprocal mint moved to \
+         `core/peer/src/connection.rs` with -P). Its `handlers` is the \
          constant `system/inbox`; only its RESOURCE is caller-chosen, and §3.6a's bound on \
          `deliver_to` is **not built** (go reports the same, `-10-11-a` §4 item 4).",
     ),

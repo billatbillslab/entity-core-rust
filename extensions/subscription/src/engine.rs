@@ -1080,6 +1080,17 @@ impl Engine {
         if event.path.starts_with(&sub_prefix) {
             return None;
         }
+        // ⛔ **The engine's own §4.7 markers notify nobody** (py `-24-a` §3 item
+        // 4). A marker is a tree write through this pipeline: a subscription
+        // whose pattern covers it was notified of it, and when that delivery
+        // failed too it bound another — a loop, held only while consecutive
+        // markers came out identical. Another writer's marker still notifies.
+        let lost_prefix = format!("/{}/system/runtime/chain-errors/lost/", self.local_peer_id);
+        if event.path.starts_with(&lost_prefix)
+            && ctx.handler_pattern.as_deref() == Some("system/subscription")
+        {
+            return None;
+        }
 
         let event_name = match event.change_type {
             ChangeType::Created => "created",
@@ -1349,7 +1360,10 @@ impl Engine {
                 // marker so `chain_trace` can distinguish terminal
                 // delivery failure from silent drop. Classification per
                 // V7 §6.12; mirrors continuation §3.10.5.
-                let reason = crate::chain_error::classify_transport_failure(&err_text);
+                let (reason, status) = match crate::chain_error::refused_arrival(&err_text) {
+                    Some((status, code)) => (code, status),
+                    None => (crate::chain_error::classify_transport_failure(&err_text), 0),
+                };
                 // The worker answers no one: a marker that did not land is
                 // logged, loudly, rather than reported written.
                 if let Err(e) = crate::chain_error::write_lost_error_marker_async(
@@ -1360,7 +1374,7 @@ impl Engine {
                     &work.subscription_id,
                     &deliver_uri,
                     reason,
-                    0,
+                    status,
                     crate::chain_error::capture_failure_timestamp_ms(),
                     &crate::chain_error::MarkerAttribution {
                         author: work.author,
@@ -1383,7 +1397,7 @@ impl Engine {
                         subscription_id: work.subscription_id.clone(),
                         notification_hash,
                         deliver_uri,
-                        status: 0,
+                        status,
                         error_code: Some(reason.to_string()),
                         timestamp_ms: crate::chain_error::capture_failure_timestamp_ms(),
                     };
@@ -1958,6 +1972,76 @@ mod tests {
             worker.iter().all(|(_, s)| s.is_some()),
             "a delivery worker bound outside any scope: {worker:?}"
         );
+    }
+
+    /// ⛔ **The engine's own §4.7 marker notifies nobody** (py `-24-a` §3 item 4,
+    /// checked here). A marker is a tree write through the notifying pipeline,
+    /// so a subscription whose pattern covers `system/runtime/chain-errors/lost/`
+    /// was notified of it; when that delivery failed too, it bound another
+    /// marker, and the loop never ended. Since DRAFT 2 a refused delivery is a
+    /// failed one, which made this reachable by any subscriber whose token the
+    /// inbox's peer refuses. One write, one failing deliverer: one marker.
+    #[tokio::test]
+    async fn the_engines_own_lost_marker_notifies_no_subscription() {
+        use entity_store::WritePipeline;
+        let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let inner: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let notifying = Arc::new(entity_store::NotifyingLocationIndex::new(
+            inner.clone(),
+            Arc::new(|_| {}),
+        ));
+        let engine = Arc::new(Engine::new(
+            store.clone(),
+            notifying.clone(),
+            PEER.to_string(),
+        ));
+        notifying.register_hook(engine.clone());
+        // A token that DECODES, so the engine reaches the deliverer: one that
+        // does not is a sync `capability_denied` marker that ends the
+        // subscription, and the row would measure that road instead.
+        let token = entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: vec![],
+            granter: entity_capability::Granter::Single(Hash::zero()),
+            grantee: Hash::zero(),
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+            nonce: None,
+        }
+        .to_entity()
+        .unwrap();
+        let mut sub = make_sub_data("sub-everything", &format!("/{PEER}/*"));
+        sub.deliver_token = store.put(token).unwrap();
+        engine.register(sub);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = calls.clone();
+        let refused: DeliverFn = Arc::new(move |_req| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move { Err(crate::delivery_refused(403, "capability_denied")) })
+        });
+        *engine.deliver.write().unwrap() = Some(refused);
+        let _workers = engine.start();
+
+        let h = store
+            .put(Entity::new("app/data", b"x".to_vec()).unwrap())
+            .unwrap();
+        notifying
+            .set_async(&format!("/{PEER}/app/x"), h, ExecutionContext::default())
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        // ⚠ Assert the DELIVERIES, not the marker count: a second marker with
+        // the same body re-binds the same path and fires nothing, so the count
+        // stays 1 while the subscription was notified of its own marker
+        // (measured: 2 deliveries, 1 marker, before the fix).
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the subscription was notified of the engine's own lost marker"
+        );
+        assert_eq!(lost_markers(inner.as_ref()).len(), 1);
     }
 
     #[tokio::test]

@@ -219,7 +219,7 @@ pub(crate) async fn handle_write(h: &LocalFilesHandler, ctx: &HandlerContext) ->
     // anything is read for the disk, persisted, or written. Held admits
     // nothing.
     if let Some(bh) = params.content {
-        if let Err(refused) = admit_content_blob(h, ctx, bh).await {
+        if let Err(refused) = admit_content_blob(h, Admitted::Request(ctx), bh).await {
             return refused;
         }
     }
@@ -686,6 +686,23 @@ pub(crate) async fn handle_watch(h: &LocalFilesHandler, ctx: &HandlerContext) ->
 /// The content namespace a content-mode `write` admits from: `system/content`,
 /// the one this handler's own grant names (go's G-22a-4 reading of A-67
 /// §15.5's `{namespace}`; the request names none).
+/// Whose admission [`admit_content_blob`] judges: the live request's, or
+/// the writer of a tree binding, judged after it (binding-admission §16.1).
+#[derive(Clone, Copy)]
+pub(crate) enum Admitted<'a> {
+    Request(&'a HandlerContext),
+    Writer(&'a entity_handler::WriterSnapshot),
+}
+
+impl<'a> Admitted<'a> {
+    fn supplied(self, h: &Hash) -> Option<&'a Entity> {
+        match self {
+            Admitted::Request(ctx) => ctx.supplied(h),
+            Admitted::Writer(writer) => writer.supplied(h),
+        }
+    }
+}
+
 fn content_namespace(h: &LocalFilesHandler) -> String {
     format!("/{}/system/content", h.local_peer_id)
 }
@@ -721,9 +738,9 @@ fn content_namespace(h: &LocalFilesHandler) -> String {
 ///
 /// ⛔ A bound hash the store holds and cannot read stays `500 storage_error`
 /// (K-59), never `404`.
-async fn admit_content_blob(
+pub(crate) async fn admit_content_blob(
     h: &LocalFilesHandler,
-    ctx: &HandlerContext,
+    who: Admitted<'_>,
     blob: Hash,
 ) -> Result<(), HandlerResult> {
     use entity_content::Admission;
@@ -746,21 +763,37 @@ async fn admit_content_blob(
         let namespace = namespace.clone();
         let ceiling = ceiling.clone();
         async move {
-            entity_content::admit_content_leaf(
-                ctx,
-                Some(h.location_index.as_ref()),
-                &h.local_peer_id,
-                &namespace,
-                &hash,
-                Some(&ceiling),
-            )
-            .await
+            let index = Some(h.location_index.as_ref());
+            match who {
+                Admitted::Request(ctx) => {
+                    entity_content::admit_content_leaf(
+                        ctx,
+                        index,
+                        &h.local_peer_id,
+                        &namespace,
+                        &hash,
+                        Some(&ceiling),
+                    )
+                    .await
+                }
+                Admitted::Writer(writer) => {
+                    entity_content::admit_content_leaf_for_writer(
+                        writer,
+                        index,
+                        &h.local_peer_id,
+                        &namespace,
+                        &hash,
+                        Some(&ceiling),
+                    )
+                    .await
+                }
+            }
             .map(|a| a == Admission::Bound)
         }
     };
 
     let mut to_persist: Vec<Entity> = Vec::new();
-    let blob_entity = if let Some(supplied) = ctx.supplied(&blob) {
+    let blob_entity = if let Some(supplied) = who.supplied(&blob) {
         if supplied.entity_type != TYPE_CONTENT_BLOB
             || entity_content::blob_entity_chunk_hashes(supplied).is_err()
         {
@@ -783,7 +816,7 @@ async fn admit_content_blob(
         Err(_) => return Err(not_held()),
     };
     for chunk in chunks {
-        if let Some(supplied) = ctx.supplied(&chunk) {
+        if let Some(supplied) = who.supplied(&chunk) {
             if supplied.entity_type != TYPE_CONTENT_CHUNK {
                 return Err(wrong_type("a listed chunk is not a system/content/chunk"));
             }

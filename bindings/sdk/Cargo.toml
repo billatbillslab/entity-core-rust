@@ -54,6 +54,12 @@ handlers = ["entity-peer/handlers"]
 attestation = ["entity-peer/attestation"]
 quorum = ["entity-peer/quorum"]
 identity = ["entity-peer/identity"]
+# ⛔ The kernel road (`PeerContext::{peer, peer_shared}`, `PeerManager::{peer,
+# peer_shared}`): the signing key, the raw store, the pool, a dispatch with no
+# capability. Off by default, so a consumer that needs it names itself here, in
+# its own manifest. Production consumers use the named verbs on `PeerContext`
+# instead; tests, probes and measurement instruments enable it.
+kernel-access = []
 role = ["entity-peer/role"]
 type-system = ["entity-peer/type-system"]
 content = ["entity-peer/content"]
@@ -92,6 +98,8 @@ wasm-bindgen-test = "0.3"
 # (a consumer enables it on `entity-peer`, as `entity-browser-rust` does). Test
 # builds only — a dev-dependency's features never reach a consumer.
 [dev-dependencies]
+# The integration tests inspect the pool and the kernel directly.
+entity-sdk = { path = ".", default-features = false, features = ["kernel-access"] }
 entity-peer = { path = "../../core/peer", default-features = false, features = ["capability-handler"] }
 entity-store = { workspace = true, features = ["testing"] }
 

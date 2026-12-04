@@ -82,6 +82,26 @@ impl From<StoreError> for PublishedRootError {
 
 /// Authors + signs `system/peer/published-root` entities and serves them via
 /// the head pointer (read by `MANIFEST_GET`).
+/// ⛔ **Did this peer sign `head`?** — `identity` is this peer's own `system/peer`,
+/// `at_pointer` what its signature pointer for `head` binds (G-24a-2: a peer
+/// serves under closure, or builds its next head on, only what it signed).
+/// `system/peer/published-root` is a tree path, and a `put`-holder can bind a
+/// head of its own there: unsigned, or signed by no one this peer is. Read
+/// through [`entity_handler::signer_signed`], the one reader of *"this signer
+/// signed this target"*.
+pub(crate) fn head_signed_by(head: &Hash, at_pointer: Option<&Entity>, identity: &Entity) -> bool {
+    let Ok(signer) = entity_types::PeerData::from_entity(identity) else {
+        return false;
+    };
+    entity_handler::signer_signed(
+        std::iter::empty::<&Entity>(),
+        at_pointer,
+        head,
+        &identity.content_hash,
+        &signer,
+    )
+}
+
 pub struct PublishRootEngine {
     content_store: Arc<dyn ContentStore>,
     location_index: Arc<dyn entity_store::WritePipeline>,
@@ -155,6 +175,28 @@ impl PublishRootEngine {
         let Some(e) = self.content_store.load(&h).await? else {
             return Ok(None);
         };
+        // ⛔ The next head chains only from one this peer signed (G-24a-2): a
+        // head someone else bound chose `seq`, `predecessor`, and — when its
+        // `root_hash` matched — that nothing was published at all.
+        let at_pointer = match self
+            .location_index
+            .lookup(&entity_hash::invariant_signature_path(&self.peer_id, &h))
+            .await?
+        {
+            Some(sig) => self.content_store.load(&sig).await?,
+            None => None,
+        };
+        let identity = self
+            .keypair
+            .peer_entity()
+            .map_err(|e| PublishedRootError::Encode(e.to_string()))?;
+        if !head_signed_by(&h, at_pointer.as_ref(), &identity) {
+            tracing::warn!(
+                head = %h,
+                "published-root: the bound head is not one this peer signed; publishing a fresh chain"
+            );
+            return Ok(None);
+        }
         Ok(PublishedRootData::from_entity(&e).ok().map(|d| (h, d)))
     }
 
@@ -346,14 +388,25 @@ pub struct PublishRootHook {
     engine: PublishRootEngine,
     /// Absolute path of the tracked-root binding this publisher follows.
     tracked_root_path: String,
+    /// The roots this peer's tracker computed; only those are signed.
+    own: Arc<entity_tree::root_tracker::OwnRoots>,
     publishing: Mutex<bool>,
 }
 
 impl PublishRootHook {
-    pub fn new(engine: PublishRootEngine, tracked_root_path: impl Into<String>) -> Self {
+    /// `own` is the tracker's record ([`RootTrackerEngine::own_roots`]): a hook
+    /// cannot be built that signs whatever its path binds.
+    ///
+    /// [`RootTrackerEngine::own_roots`]: entity_tree::root_tracker::RootTrackerEngine::own_roots
+    pub fn new(
+        engine: PublishRootEngine,
+        tracked_root_path: impl Into<String>,
+        own: Arc<entity_tree::root_tracker::OwnRoots>,
+    ) -> Self {
         Self {
             engine,
             tracked_root_path: tracked_root_path.into(),
+            own,
             publishing: Mutex::new(false),
         }
     }
@@ -440,7 +493,22 @@ impl PublishRootHook {
         if event.path != self.tracked_root_path {
             return None;
         }
-        event.new_hash
+        // ⛔ **Sign only a root this peer's tracker computed** (G-24a-2). This
+        // signed whatever was bound here, so a principal holding `put` over
+        // `system/tree/root/{P}` had the peer sign a node of its choosing, and
+        // closure serving then gave every hash it named to unauthenticated
+        // readers. The comment that stood here — *only the tracker writes this
+        // path* — was never enforced.
+        let root = event.new_hash?;
+        if !self.own.holds(&self.tracked_root_path, &root) {
+            tracing::warn!(
+                path = %self.tracked_root_path,
+                root = %root,
+                "published-root: the bound root is not one this peer computed; not signed"
+            );
+            return None;
+        }
+        Some(root)
     }
 
     /// Publish the tracked root as it stands now. Used at startup, when the
@@ -450,6 +518,19 @@ impl PublishRootHook {
     /// current head. Through the awaited publisher: with a publish in flight,
     /// the head is read through the read that waits and fails.
     pub async fn publish_initial_async(&self, root_hash: Hash) -> Result<Hash, PublishedRootError> {
+        // ⛔ The same rule as a change event: only a root this peer computed.
+        if !self.own.holds(&self.tracked_root_path, &root_hash) {
+            tracing::warn!(
+                root = %root_hash,
+                "published-root: the initial root is not one this peer computed; not signed"
+            );
+            return self
+                .engine
+                .read_head_async()
+                .await?
+                .map(|(hash, _)| hash)
+                .ok_or(PublishedRootError::SignatureMissing);
+        }
         match self.guarded_publish_async(root_hash).await {
             Some(r) => r,
             None => self

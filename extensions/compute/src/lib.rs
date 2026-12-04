@@ -440,37 +440,40 @@ impl ComputeHandler {
         // installation grant that authorizes all reactive re-evaluation.
         // The capability may be available as a decoded token (caller_capability)
         // or as a raw entity in the included map (capability_hash + included).
-        let (caller_cap, cap_entity_for_storage) = match ctx.caller_capability {
-            Some(ref c) => {
-                let entity = c.to_entity().expect("serialize capability");
-                (c.clone(), Some(entity))
-            }
-            None => {
-                // Capability not decoded, but may be in included map
-                if let Some(cap_h) = ctx.capability_hash {
-                    if let Some(raw) = ctx.included.get(&cap_h) {
-                        match entity_capability::CapabilityToken::from_entity(raw) {
-                            Ok(token) => (token, Some(raw.clone())),
-                            Err(_) => {
-                                let err = make_error_entity("capability_denied",
-                                    "Install requires a valid caller capability (installation grant)");
-                                return Ok(HandlerResult::error(STATUS_FORBIDDEN, err));
-                            }
-                        }
-                    } else {
-                        let err = make_error_entity(
-                            "capability_denied",
-                            "Install requires a caller capability (installation grant)",
-                        );
-                        return Ok(HandlerResult::error(STATUS_FORBIDDEN, err));
-                    }
-                } else {
+        // ⛔ **The installation grant is stored AS PRESENTED** (R-23a-2 (b), ruled
+        // before the tag): the entity the envelope carried under
+        // `capability_hash`, never a re-encoding of the decoded token. This read
+        // `caller_capability` first, which the wire dispatch always sets, so it
+        // stored `to_entity()` — the token re-hashed under the HOME — and a
+        // grant a floor caller presented at a non-floor peer was kept under a
+        // hash that is not its own, its chain then not found (fail closed:
+        // `capability_denied` at every later apply, go C1's `v38`/`v310`/`v314`).
+        // ⚠ The re-encoding stays only for a dispatch that presented no entity
+        // (in-process: `caller_capability` is the propagated attribution).
+        let presented = presented_entity(ctx);
+        let (caller_cap, cap_entity_for_storage) = match (presented, ctx.caller_capability.as_ref())
+        {
+            (Some(raw), _) => match entity_capability::CapabilityToken::from_entity(&raw) {
+                Ok(token) => (token, Some(raw)),
+                Err(_) => {
                     let err = make_error_entity(
                         "capability_denied",
-                        "Install requires a caller capability (installation grant)",
+                        "Install requires a valid caller capability (installation grant)",
                     );
                     return Ok(HandlerResult::error(STATUS_FORBIDDEN, err));
                 }
+            },
+            (None, Some(c)) => {
+                let entity = c.to_entity().expect("serialize capability");
+                (c.clone(), Some(entity))
+            }
+            (None, None) => {
+                // Neither a presented entity nor a decoded capability.
+                let err = make_error_entity(
+                    "capability_denied",
+                    "Install requires a caller capability (installation grant)",
+                );
+                return Ok(HandlerResult::error(STATUS_FORBIDDEN, err));
             }
         };
 
@@ -1416,11 +1419,7 @@ fn dispatch_entity_native_over(
     );
     scope.set(
         "caller_capability".to_string(),
-        match ctx
-            .caller_capability
-            .as_ref()
-            .and_then(|c| c.to_entity().ok())
-        {
+        match caller_capability_as_presented(ctx) {
             Some(e) => ComputeValue::Entity(e),
             None => ComputeValue::Primitive(Value::Null),
         },
@@ -1664,6 +1663,26 @@ impl DispatchMemo {
     }
 }
 
+/// The entity the request presented as its capability (`capability_hash` in
+/// `included`), byte for byte.
+fn presented_entity(ctx: &HandlerContext) -> Option<Entity> {
+    ctx.capability_hash
+        .and_then(|h| ctx.included.get(&h).cloned())
+}
+
+/// ⛔ **The caller's capability as it was PRESENTED, never a re-encoding** (the
+/// carried-format class, arch `-24-a` §2.3: an entity a peer received keeps the
+/// format its `content_hash` declares). Re-encoded from the decoded token only
+/// when nothing was presented — an in-process dispatch, whose `caller_capability`
+/// is the propagated attribution.
+fn caller_capability_as_presented(ctx: &HandlerContext) -> Option<Entity> {
+    presented_entity(ctx).or_else(|| {
+        ctx.caller_capability
+            .as_ref()
+            .and_then(|c| c.to_entity().ok())
+    })
+}
+
 /// Build a dispatch callback from the handler context's execute_fn.
 ///
 /// On native, uses `block_in_place` + `block_on` to bridge async → sync.
@@ -1686,10 +1705,12 @@ fn build_dispatch_execute<'a>(
     let made: std::cell::RefCell<std::collections::HashMap<DispatchKey, usize>> =
         Default::default();
     let exec_fn = Arc::clone(exec_fn);
-    let default_cap_entity = ctx
-        .caller_capability
-        .as_ref()
-        .and_then(|c| c.to_entity().ok());
+    // ⛔ The capability AS PRESENTED (R-23a-2's class; go `615dde44`): this was
+    // `caller_capability.to_entity()`, the decoded token re-hashed at the HOME,
+    // and the dispatch's standing-capability check then looked for a signature
+    // over a hash nobody signed — a non-home caller's every `apply` in handler
+    // mode refused `capability_denied` (go C1's `v38`/`v310`/`v314`).
+    let default_cap_entity = caller_capability_as_presented(ctx);
     let local_peer_id = local_peer_id.to_string();
 
     let dispatch = move |path: &str,
@@ -2782,6 +2803,105 @@ mod entity_native_tests {
     /// presents a delegated link retains it, so a `keep` of the granter's
     /// signature over it answers `200`; after §3.4 uninstall the link is held
     /// by nothing and the same `keep` answers `404 target_not_held`.
+    /// ⛔ **R-23a-2 (b): install stores the installation grant AS PRESENTED.** A
+    /// grant authored at SHA-384, presented to a SHA-256-home peer the way the
+    /// wire does (`capability_hash` naming the `included` entity, and the decoded
+    /// token as `caller_capability`). The subgraph names the grant by ITS hash and
+    /// the store holds those bytes. Before: `caller_capability.to_entity()` re-hashed
+    /// it at the home, the subgraph named a hash that is not the grant's, and the
+    /// chain was not found (go C1's `v38`/`v310`/`v314`). Control: a home grant.
+    #[test]
+    fn install_stores_the_installation_grant_as_presented() {
+        for format in [
+            entity_hash::HASH_ALGORITHM_SHA384,
+            entity_hash::HASH_ALGORITHM_SHA256,
+        ] {
+            let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+            let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+            let expr = Entity::new(
+                "compute/lookup/tree",
+                entity_ecf::to_ecf(&entity_ecf::cbor_map! {
+                    "path" => entity_ecf::text("app/src/doc")
+                }),
+            )
+            .unwrap();
+            let expr_h = cs.put(expr).unwrap();
+            li.set(&format!("/{}/app/work/installed", TEST_PID), expr_h);
+            let pipeline = entity_store::Unhooked::over(li.clone());
+            let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string())
+                .with_engine(engine_over(&cs, pipeline.clone()));
+            let granter_kp = entity_crypto::Keypair::from_seed([0x23; 32]);
+            let granter = granter_kp.peer_entity().unwrap();
+            let entry = |handlers: Vec<String>, ops: Vec<String>| entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::new(handlers),
+                resources: entity_capability::PathScope::new(vec!["/*/*".into()]),
+                operations: entity_capability::IdScope::new(ops),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            };
+            let installer = entity_capability::CapabilityToken {
+                minted_under: None,
+                grants: vec![
+                    entry(vec!["system/compute".into()], vec!["install".into()]),
+                    entry(vec!["system/tree".into()], vec!["get".into(), "put".into()]),
+                ],
+                granter: entity_capability::Granter::Single(granter.content_hash),
+                grantee: Hash::compute("test", b"grantee"),
+                parent: None,
+                created_at: 0,
+                expires_at: None,
+                not_before: None,
+                delegation_caveats: None,
+                nonce: None,
+            };
+            let link = installer.to_entity_with_format(format).unwrap();
+            let sig = entity_types::SignatureData {
+                target: link.content_hash,
+                signer: granter.content_hash,
+                signature: granter_kp.sign(&link.content_hash.to_bytes()).to_vec(),
+            }
+            .to_entity()
+            .unwrap();
+            let mut ctx = make_handler_context("install");
+            ctx.resource_target = Some(entity_capability::ResourceTarget {
+                targets: vec!["app/work/installed".to_string()],
+                exclude: vec![],
+            });
+            ctx.caller_capability = Some(installer.clone());
+            ctx.capability_hash = Some(link.content_hash);
+            for e in [&link, &granter, &sig] {
+                ctx.included.insert(e.content_hash, e.clone());
+            }
+            ctx.serve_bound = Some(entity_capability::ServeBound::for_handler(
+                Some(vec![entry(
+                    vec!["system/tree".into()],
+                    vec!["get".into(), "put".into()],
+                )]),
+                &wildcard_grant(),
+            ));
+            assert_eq!(block_on(handler.handle_install(&ctx)).unwrap().status, 200);
+            assert!(
+                cs.has(&link.content_hash),
+                "format {format}: the grant is stored under its own hash"
+            );
+            let subgraph = li
+                .list(&format!("/{}/system/compute/processes/", TEST_PID))
+                .into_iter()
+                .next()
+                .expect("the subgraph is bound");
+            let body = block_on(cs.load(&subgraph.hash)).unwrap().unwrap();
+            let named = link.content_hash.to_bytes();
+            assert!(
+                body.data
+                    .windows(named.len())
+                    .any(|w| w == named.as_slice()),
+                "format {format}: the subgraph's installation_grant is the presented grant's hash"
+            );
+        }
+    }
+
     #[test]
     fn install_retains_its_chain_and_uninstall_releases_it() {
         let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());

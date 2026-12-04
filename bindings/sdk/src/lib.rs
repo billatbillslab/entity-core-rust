@@ -269,6 +269,7 @@ pub const L1_WORKER_MIRRORED_SURFACE: &[&str] = &[
     "PutCas",
     "List",
     "Remove",
+    "RemoveCas",
     "Has",
     "Execute",
     "Query",

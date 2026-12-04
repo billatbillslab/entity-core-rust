@@ -4,6 +4,7 @@
 //! processes events and delivers notifications asynchronously.
 
 pub(crate) mod chain_error;
+pub use chain_error::delivery_refused;
 pub mod engine;
 
 use std::sync::Arc;
@@ -38,9 +39,20 @@ pub struct SubscriptionHandler {
     location_index: Arc<dyn LocationIndex>,
     local_peer_id: String,
     qualified_pattern: String,
+    /// This peer's own `system/peer` content hash: the publisher a deliver
+    /// token's leaf `grantee` must be (DRAFT 2 §2). `None` provenances nothing,
+    /// so every subscribe is refused `403 deliver_token_insufficient`.
+    local_identity: Option<Hash>,
 }
 
 impl SubscriptionHandler {
+    /// The publisher's identity, for subscribe's provenance check. The peer
+    /// sets it at build; a handler built without it refuses every subscribe.
+    pub fn with_local_identity(mut self, identity: Hash) -> Self {
+        self.local_identity = Some(identity);
+        self
+    }
+
     pub fn new(
         engine: Arc<Engine>,
         content_store: Arc<dyn ContentStore>,
@@ -54,6 +66,7 @@ impl SubscriptionHandler {
             location_index,
             local_peer_id,
             qualified_pattern,
+            local_identity: None,
         }
     }
 }
@@ -167,35 +180,50 @@ impl SubscriptionHandler {
             }
         };
 
-        // Default deliver_operation to "receive" per spec §3.1
-        let deliver_op = if sub_req.deliver_operation.is_empty() {
-            "receive"
-        } else {
-            &sub_req.deliver_operation
-        };
-
-        // Validate the token grants access to the delivery URI
-        match entity_capability::CapabilityToken::from_entity(&token_entity) {
-            Ok(cap) => {
-                if !validate_delivery_token_scope(
-                    &cap,
-                    &sub_req.deliver_uri,
-                    deliver_op,
-                    &self.local_peer_id,
-                ) {
-                    return Ok(error_result(
-                        STATUS_FORBIDDEN,
-                        "deliver_token_insufficient",
-                        "delivery token does not grant access to delivery URI",
-                    ));
-                }
+        // ⛔ **Step 2 is PROVENANCE, and coverage is not judged here `[MUST
+        // NOT]`** (deliver-token DRAFT 2 §2, §3.1; arch `-24-c` G-24a-1). The
+        // inbox's peer minted the token for this peer: its chain's structure
+        // verifies, its root is a single-signature root whose granter is the
+        // peer the delivery uri names, and its leaf `grantee` is us. Its
+        // `handlers`, `resources`, `operations`, expiry and revocation are the
+        // inbox's peer's to judge on every arrival — for a local uri that is
+        // this peer, through its dispatch chain (§2.4).
+        //
+        // ⚠ **What stood here was the corpus's undefined `grants_access`**,
+        // comparing the token's resources as written: it refused a token naming
+        // the inbox in the inbox peer's frame (`/{peer}/system/inbox/…`, §5.5a's
+        // correct spelling) and accepted the peer-relative one only because the
+        // spellings matched — a token that, in its granter's frame, names a
+        // DIFFERENT inbox (Amendment 1 row 1).
+        //
+        // ⚠ **Before SB1 (step 2a), by DRAFT 2's order**: a token minted for
+        // another subscriber AND not by the inbox's peer answers provenance's
+        // code.
+        if let Err(e) = entity_capability::CapabilityToken::from_entity(&token_entity) {
+            return Ok(error_result(
+                STATUS_BAD_REQUEST,
+                "invalid_deliver_token",
+                &format!("could not decode delivery token: {}", e),
+            ));
+        }
+        match self
+            .deliver_token_provenance(&token_entity, &sub_req.deliver_uri, &ctx.included)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                return Ok(error_result(
+                    STATUS_FORBIDDEN,
+                    "deliver_token_insufficient",
+                    "the deliver token was not minted for this peer by the peer \
+                     its delivery uri names (EXTENSION-SUBSCRIPTION §3.1 step 2)",
+                ));
             }
             Err(e) => {
-                return Ok(error_result(
-                    STATUS_BAD_REQUEST,
-                    "invalid_deliver_token",
-                    &format!("could not decode delivery token: {}", e),
-                ));
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "subscription:subscribe: the deliver_token's chain",
+                ))
             }
         }
 
@@ -628,6 +656,59 @@ impl SubscriptionHandler {
             kept.extend(grantee);
         }
         Ok(Some((leaf, kept)))
+    }
+
+    /// ⛔ **DRAFT 2 §2's provenance: the peer `deliver_uri` names minted
+    /// `token` for this peer** — `entity_protocol::minted_for`, the predicate
+    /// the outbound gate asks too, over the chain `collect_chain_bundle`
+    /// assembles from `included` and the store. `Err` when a link could not be
+    /// READ (`500`/`507`, never *not minted*).
+    async fn deliver_token_provenance(
+        &self,
+        token: &Entity,
+        deliver_uri: &str,
+        included: &std::collections::HashMap<Hash, Entity>,
+    ) -> Result<bool, StoreError> {
+        let Some(local_identity) = self.local_identity else {
+            tracing::warn!(
+                "subscription: no local identity was given to the handler, so no deliver \
+                 token can be shown to be minted for this peer"
+            );
+            return Ok(false);
+        };
+        let canonical = entity_capability::canonicalize(deliver_uri, &self.local_peer_id);
+        let inbox_peer = entity_entity::EntityUri::extract_peer(&canonical, &self.local_peer_id);
+        let leaf = token.content_hash;
+        #[allow(clippy::disallowed_methods)]
+        let walked =
+            entity_store::load_for_sync_walk(self.content_store.as_ref(), included, |resolve| {
+                entity_protocol::collect_chain_bundle(
+                    &leaf,
+                    |h: &Hash| {
+                        if *h == leaf {
+                            Some(token.clone())
+                        } else {
+                            resolve(h)
+                        }
+                    },
+                    |p| self.location_index.get(p),
+                )
+            })
+            .await?;
+        let Ok(walked) = walked else {
+            return Ok(false);
+        };
+        let mut bundle: std::collections::BTreeMap<Hash, Entity> = walked.into_iter().collect();
+        for (h, e) in included {
+            bundle.entry(*h).or_insert_with(|| e.clone());
+        }
+        bundle.entry(leaf).or_insert_with(|| token.clone());
+        Ok(entity_protocol::minted_for(
+            &leaf,
+            &bundle,
+            &inbox_peer,
+            &local_identity,
+        ))
     }
 
     /// Check subscriber capacity for the given prefix pattern.
@@ -1218,71 +1299,6 @@ fn decode_limits(v: &ciborium::Value) -> Option<SubscriptionLimits> {
 }
 
 // ---------------------------------------------------------------------------
-// Validation
-// ---------------------------------------------------------------------------
-
-/// Check if any include pattern covers the value.
-/// Matches Go's scopeIncludes: wildcard, exact, and subtree (base + children).
-fn scope_includes(include: &[String], value: &str) -> bool {
-    for pattern in include {
-        if pattern == "*" || pattern == value {
-            return true;
-        }
-        // Subtree: "system/inbox/*" matches "system/inbox" and "system/inbox/anything"
-        if pattern.ends_with('*') && pattern.len() > 1 {
-            let prefix = &pattern[..pattern.len() - 1]; // e.g. "system/inbox/"
-            let base = prefix.strip_suffix('/').unwrap_or(prefix);
-            if value == base || value.starts_with(prefix) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// The subscribe-time PRE-check that a deliver token can reach the delivery
-/// URI. Not the authorization: the delivering engine's own dispatch checks the
-/// token again at each delivery.
-///
-/// ⚠ **A `/*/`-leading `resources` include is read as §5.4's peer wildcard**
-/// (-M sweep, go `-20-c` §3 item 3, G-20c-4). [`scope_includes`] compares it
-/// as characters, so a token over `/*/system/inbox/*` covered no inbox and a
-/// legitimate subscription was refused `403 deliver_token_insufficient` — the
-/// fail-closed side of the same missing arm. The URI is canonicalized in THIS
-/// peer's frame (a bare `deliver_to.uri` names a local inbox); the pattern's
-/// peer segment is `*`, so the token's granter frame cannot change the answer.
-/// `handlers` and `operations` keep [`scope_includes`]: `operations` is an
-/// id-scope with no `/*/` reading (§5.2).
-fn validate_delivery_token_scope(
-    cap: &entity_capability::CapabilityToken,
-    deliver_uri: &str,
-    deliver_operation: &str,
-    local_peer_id: &str,
-) -> bool {
-    let canonical_uri = entity_capability::canonicalize(deliver_uri, local_peer_id);
-    let resource_covered = |include: &[String]| {
-        scope_includes(include, deliver_uri)
-            || include.iter().any(|inc| {
-                inc.starts_with("/*/") && entity_capability::matches_pattern(&canonical_uri, inc)
-            })
-    };
-    // Token must grant access to system/inbox handler + the delivery URI + the operation
-    for grant in &cap.grants {
-        if !scope_includes(&grant.handlers.include, "system/inbox") {
-            continue;
-        }
-        if !resource_covered(&grant.resources.include) {
-            continue;
-        }
-        if !scope_includes(&grant.operations.include, deliver_operation) {
-            continue;
-        }
-        return true;
-    }
-    false
-}
-
-// ---------------------------------------------------------------------------
 // Encode helpers
 // ---------------------------------------------------------------------------
 
@@ -1545,7 +1561,101 @@ mod tests {
     /// `include_payload` read-auth row with it.
     /// `PeerId::from_public_key(&[0x11; 32])`.
     fn test_peer_id() -> String {
-        "2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe".to_string()
+        local_kp().peer_id().to_string()
+    }
+
+    /// The publisher's key: `test_peer_id()` is its peer id, and it signs the
+    /// roots a deliver token's provenance needs (DRAFT 2 §2).
+    fn local_kp() -> entity_crypto::Keypair {
+        entity_crypto::Keypair::from_seed([0x11; 32])
+    }
+
+    fn local_identity() -> Entity {
+        local_kp().peer_entity().expect("peer entity")
+    }
+
+    /// One signed link: `granter` (whose key is `kp`) grants `grantee`
+    /// everything under `/*/*`, below `parent`. `/*/*` rather than `*`: a bare
+    /// `*` canonicalizes in each link's own granter frame (§5.5a), so a leaf by
+    /// another granter would not attenuate it.
+    fn signed_link(
+        kp: &entity_crypto::Keypair,
+        granter: &Entity,
+        grantee: Hash,
+        parent: Option<Hash>,
+        tag: u64,
+    ) -> (Entity, Entity) {
+        let token = entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: vec![entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::new(vec!["*".into()]),
+                resources: entity_capability::PathScope::new(vec!["/*/*".into()]),
+                operations: entity_capability::IdScope::new(vec!["*".into()]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            }],
+            granter: entity_capability::Granter::Single(granter.content_hash),
+            grantee,
+            parent,
+            created_at: tag,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+            nonce: None,
+        }
+        .to_entity()
+        .unwrap();
+        let sig = entity_types::SignatureData {
+            target: token.content_hash,
+            signer: granter.content_hash,
+            signature: kp.sign(&token.content_hash.to_bytes()).to_vec(),
+        }
+        .to_entity()
+        .unwrap();
+        (token, sig)
+    }
+
+    /// ⛔ **The deliver token a remote subscriber holds for an inbox on THIS
+    /// peer** (DRAFT 2 §2's shape): a root this peer signed granting the
+    /// subscriber, and the subscriber's leaf back to this peer — so the root's
+    /// granter is the peer a local uri names, the leaf grantee is the
+    /// publisher, and the subscriber is in the chain (SB1). Returns the
+    /// subscriber's identity hash (the `author`), the leaf, its signature, and
+    /// everything `included` carries.
+    fn deliver_chain_for(
+        subscriber: &entity_crypto::Keypair,
+        tag: u64,
+    ) -> (
+        Hash,
+        Entity,
+        Entity,
+        std::collections::HashMap<Hash, Entity>,
+    ) {
+        let local = local_identity();
+        let s_identity = subscriber.peer_entity().unwrap();
+        let (root, root_sig) = signed_link(&local_kp(), &local, s_identity.content_hash, None, 0);
+        let (leaf, leaf_sig) = signed_link(
+            subscriber,
+            &s_identity,
+            local.content_hash,
+            Some(root.content_hash),
+            tag,
+        );
+        let included = [&local, &s_identity, &root, &root_sig, &leaf, &leaf_sig]
+            .into_iter()
+            .map(|e| (e.content_hash, e.clone()))
+            .collect();
+        (s_identity.content_hash, leaf, leaf_sig, included)
+    }
+
+    /// [`deliver_chain_for`] for a subscriber keyed by `seed`: `(author, the
+    /// deliver token's hash, included)`.
+    fn deliver_chain(seed: u8) -> (Hash, Hash, std::collections::HashMap<Hash, Entity>) {
+        let (author, leaf, _, included) =
+            deliver_chain_for(&entity_crypto::Keypair::from_seed([seed; 32]), 1);
+        (author, leaf.content_hash, included)
     }
 
     /// Arm a fixture the way `connection.rs` arms an inbound wire EXECUTE:
@@ -1572,8 +1682,7 @@ mod tests {
         // into its GRANTER's namespace. A foreign granter would put the grant
         // at `/{them}/*` and refuse every local path, which is the frame
         // working, not the fixture failing.
-        let granter_entity =
-            entity_crypto::peer_entity_from_components(&[0x11u8; 32]).expect("peer entity");
+        let granter_entity = local_identity();
         let granter_hash = granter_entity.content_hash;
         ctx.included.insert(granter_hash, granter_entity);
         let mut cap = cap;
@@ -1607,7 +1716,8 @@ mod tests {
             entity_store::Unhooked::over(index.clone()),
             test_peer_id(),
         ));
-        let handler = SubscriptionHandler::new(engine.clone(), store, index, test_peer_id());
+        let handler = SubscriptionHandler::new(engine.clone(), store, index, test_peer_id())
+            .with_local_identity(local_identity().content_hash);
         (handler, engine)
     }
 
@@ -1726,185 +1836,6 @@ mod tests {
         };
         let result = handler.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_NOT_FOUND);
-    }
-
-    #[test]
-    fn test_validate_delivery_token_scope() {
-        use entity_capability::*;
-
-        // Exact match on all 3 dimensions
-        let cap = CapabilityToken {
-            minted_under: None,
-            grants: vec![GrantEntry {
-                readable: true,
-                handlers: PathScope::new(vec!["system/inbox".into()]),
-                resources: PathScope::new(vec!["user/inbox".into()]),
-                operations: IdScope::new(vec!["receive".into()]),
-                peers: None,
-                constraints: None,
-                allowances: None,
-            }],
-            granter: entity_capability::Granter::Single(Hash::zero()),
-            grantee: Hash::zero(),
-            parent: None,
-            created_at: 0,
-            expires_at: None,
-            not_before: None,
-            delegation_caveats: None,
-            nonce: None,
-        };
-        assert!(validate_delivery_token_scope(
-            &cap,
-            "user/inbox",
-            "receive",
-            &test_peer_id()
-        ));
-        assert!(!validate_delivery_token_scope(
-            &cap,
-            "other/inbox",
-            "receive",
-            &test_peer_id(),
-        ));
-        // Wrong operation must fail
-        assert!(!validate_delivery_token_scope(
-            &cap,
-            "user/inbox",
-            "write",
-            &test_peer_id()
-        ));
-
-        // Wildcard grants pass all dimensions
-        let wildcard_cap = CapabilityToken {
-            minted_under: None,
-            grants: vec![GrantEntry {
-                readable: true,
-                handlers: PathScope::new(vec!["*".into()]),
-                resources: PathScope::new(vec!["*".into()]),
-                operations: IdScope::new(vec!["*".into()]),
-                peers: None,
-                constraints: None,
-                allowances: None,
-            }],
-            granter: entity_capability::Granter::Single(Hash::zero()),
-            grantee: Hash::zero(),
-            parent: None,
-            created_at: 0,
-            expires_at: None,
-            not_before: None,
-            delegation_caveats: None,
-            nonce: None,
-        };
-        assert!(validate_delivery_token_scope(
-            &wildcard_cap,
-            "any/uri",
-            "any_op",
-            &test_peer_id(),
-        ));
-
-        // Subtree: "system/inbox/*" matches base "system/inbox"
-        let subtree_cap = CapabilityToken {
-            minted_under: None,
-            grants: vec![GrantEntry {
-                readable: true,
-                handlers: PathScope::new(vec!["system/inbox/*".into()]),
-                resources: PathScope::new(vec!["user/inbox/*".into()]),
-                operations: IdScope::new(vec!["*".into()]),
-                peers: None,
-                constraints: None,
-                allowances: None,
-            }],
-            granter: entity_capability::Granter::Single(Hash::zero()),
-            grantee: Hash::zero(),
-            parent: None,
-            created_at: 0,
-            expires_at: None,
-            not_before: None,
-            delegation_caveats: None,
-            nonce: None,
-        };
-        assert!(validate_delivery_token_scope(
-            &subtree_cap,
-            "user/inbox",
-            "receive",
-            &test_peer_id(),
-        ));
-        assert!(validate_delivery_token_scope(
-            &subtree_cap,
-            "user/inbox/sub",
-            "receive",
-            &test_peer_id(),
-        ));
-        assert!(!validate_delivery_token_scope(
-            &subtree_cap,
-            "other/path",
-            "receive",
-            &test_peer_id(),
-        ));
-    }
-
-    /// -M sweep (G-20c-4): a deliver token over `/*/system/inbox/*` covers
-    /// every peer's inbox under §5.4, and the pre-check compared `/*/` as a
-    /// character, refusing a legitimate subscription. The boundary is §5.4's
-    /// too: a sibling name and a different subtree stay uncovered.
-    #[test]
-    fn a_peer_wildcard_deliver_token_covers_the_inbox_it_names() {
-        use entity_capability::*;
-        let cap = CapabilityToken {
-            minted_under: None,
-            grants: vec![GrantEntry {
-                readable: true,
-                handlers: PathScope::new(vec!["system/inbox".into()]),
-                resources: PathScope::new(vec!["/*/system/inbox/*".into()]),
-                operations: IdScope::new(vec!["receive".into()]),
-                peers: None,
-                constraints: None,
-                allowances: None,
-            }],
-            granter: entity_capability::Granter::Single(Hash::zero()),
-            grantee: Hash::zero(),
-            parent: None,
-            created_at: 0,
-            expires_at: None,
-            not_before: None,
-            delegation_caveats: None,
-            nonce: None,
-        };
-        let pid = test_peer_id();
-        let other = "2K65KvwBGvMDsRmByBz5Y8RGaTGptacSR5ourZKjqrcAyf";
-        let rows: Vec<(String, bool)> = vec![
-            ("system/inbox/x".into(), true),
-            (format!("/{pid}/system/inbox/x"), true),
-            (format!("entity://{other}/system/inbox/x"), true),
-            ("system/inboxes/x".into(), false),
-            ("user/inbox/x".into(), false),
-        ];
-        for (uri, want) in rows {
-            assert_eq!(
-                validate_delivery_token_scope(&cap, &uri, "receive", &pid),
-                want,
-                "deliver_to.uri {uri}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_scope_includes() {
-        // Wildcard
-        assert!(scope_includes(&["*".into()], "anything"));
-        // Exact match
-        assert!(scope_includes(&["system/inbox".into()], "system/inbox"));
-        assert!(!scope_includes(&["system/inbox".into()], "system/other"));
-        // Subtree: base path matches
-        assert!(scope_includes(&["system/inbox/*".into()], "system/inbox"));
-        // Subtree: child path matches
-        assert!(scope_includes(
-            &["system/inbox/*".into()],
-            "system/inbox/child"
-        ));
-        // Subtree: unrelated path doesn't match
-        assert!(!scope_includes(&["system/inbox/*".into()], "system/other"));
-        // Empty include list
-        assert!(!scope_includes(&[], "anything"));
     }
 
     #[test]
@@ -2375,46 +2306,6 @@ mod tests {
         }
     }
 
-    /// A deliver token granted by a real key, distinguished by `tag`, and its
-    /// granter signature.
-    fn signed_delivery_token(
-        kp: &entity_crypto::Keypair,
-        granter: &Entity,
-        grantee: Hash,
-        tag: u64,
-    ) -> (Entity, Entity) {
-        let token = entity_capability::CapabilityToken {
-            minted_under: None,
-            grants: vec![entity_capability::GrantEntry {
-                readable: true,
-                handlers: entity_capability::PathScope::new(vec!["*".into()]),
-                resources: entity_capability::PathScope::new(vec!["*".into()]),
-                operations: entity_capability::IdScope::new(vec!["*".into()]),
-                peers: None,
-                constraints: None,
-                allowances: None,
-            }],
-            granter: entity_capability::Granter::Single(granter.content_hash),
-            grantee,
-            parent: None,
-            created_at: tag,
-            expires_at: None,
-            not_before: None,
-            delegation_caveats: None,
-            nonce: None,
-        }
-        .to_entity()
-        .unwrap();
-        let sig = entity_types::SignatureData {
-            target: token.content_hash,
-            signer: granter.content_hash,
-            signature: kp.sign(&token.content_hash.to_bytes()).to_vec(),
-        }
-        .to_entity()
-        .unwrap();
-        (token, sig)
-    }
-
     /// ⛔ **A renewal REPLACES the subscription's authority, and the release
     /// follows it, per target** (companion DRAFT 9 item 6: *"Without this,
     /// every SUBSCRIPTION renewal adds a chain and none is released"*). A
@@ -2434,7 +2325,8 @@ mod tests {
             .with_retentions(retentions.clone()),
         );
         let handler =
-            SubscriptionHandler::new(engine.clone(), store.clone(), index.clone(), test_peer_id());
+            SubscriptionHandler::new(engine.clone(), store.clone(), index.clone(), test_peer_id())
+                .with_local_identity(local_identity().content_hash);
         let kp = entity_crypto::Keypair::from_seed([0x31; 32]);
         let granter = kp.peer_entity().unwrap();
         // The subscriber is the deliver token's granter (§3.1a in-chain check).
@@ -2454,14 +2346,9 @@ mod tests {
                 .await
             }
         };
-        let subscribe = |token: &Entity, sig: &Entity| {
-            let included: std::collections::HashMap<Hash, Entity> = [
-                (token.content_hash, token.clone()),
-                (sig.content_hash, sig.clone()),
-                (granter.content_hash, granter.clone()),
-            ]
-            .into();
-            let mut ctx = make_subscribe_ctx(author, token.content_hash, "user/inbox", included);
+        let subscribe = |token: &Entity, included: &std::collections::HashMap<Hash, Entity>| {
+            let mut ctx =
+                make_subscribe_ctx(author, token.content_hash, "user/inbox", included.clone());
             arm_as_wire_caller(
                 &mut ctx,
                 make_caller_token(
@@ -2474,8 +2361,9 @@ mod tests {
             ctx
         };
 
-        let (t1, s1) = signed_delivery_token(&kp, &granter, author, 1);
-        let r = handler.handle(&subscribe(&t1, &s1)).await.unwrap();
+        // The subscriber's leaves under one root this peer signed (DRAFT 2 §2).
+        let (_, t1, s1, i1) = deliver_chain_for(&kp, 1);
+        let r = handler.handle(&subscribe(&t1, &i1)).await.unwrap();
         assert_eq!(
             r.status,
             STATUS_OK,
@@ -2487,8 +2375,8 @@ mod tests {
             "the subscription retains its token"
         );
 
-        let (t2, s2) = signed_delivery_token(&kp, &granter, author, 2);
-        let r = handler.handle(&subscribe(&t2, &s2)).await.unwrap();
+        let (_, t2, s2, i2) = deliver_chain_for(&kp, 2);
+        let r = handler.handle(&subscribe(&t2, &i2)).await.unwrap();
         assert_eq!(r.status, STATUS_OK, "renew under a new token");
         assert_eq!(
             keep(&s1).await.unwrap_err(),
@@ -2497,7 +2385,7 @@ mod tests {
         );
         assert!(keep(&s2).await.is_ok(), "the renewed token is held");
 
-        let r = handler.handle(&subscribe(&t2, &s2)).await.unwrap();
+        let r = handler.handle(&subscribe(&t2, &i2)).await.unwrap();
         assert_eq!(r.status, STATUS_OK, "renew under the same token");
         assert!(
             keep(&s2).await.is_ok(),
@@ -2514,7 +2402,7 @@ mod tests {
             .next()
             .unwrap()
             .to_string();
-        let mut un = subscribe(&t2, &s2);
+        let mut un = subscribe(&t2, &i2);
         un.operation = "unsubscribe".into();
         un.params = Entity::new(
             "system/subscription/unsubscribe-request",
@@ -2544,11 +2432,8 @@ mod tests {
     #[tokio::test]
     async fn the_handler_refuses_no_path_family() {
         let (handler, _) = make_handler();
-        let author = Hash::compute("test", b"author-A");
-        let token = make_delivery_token(author, author, None);
-        let token_hash = token.content_hash;
-        let included: std::collections::HashMap<Hash, Entity> =
-            [(token_hash, token.clone())].into();
+        // author-A: a subscriber's deliver token for a local inbox (DRAFT 2 §2).
+        let (author, token_hash, included) = deliver_chain(0x40);
         for family in [
             "system/capability/grants/*",
             "system/runtime/*",
@@ -2569,13 +2454,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_sb1_self_issued_token_succeeds() {
-        // Subscriber issues their own token (granter == author) → InChain → 200.
+        // The subscriber is a granter in the chain (its leaf) → InChain → 200.
         let (handler, _) = make_handler();
-        let author = Hash::compute("test", b"author-A");
-        let token = make_delivery_token(author, author, None);
-        let token_hash = token.content_hash;
-        let included: std::collections::HashMap<Hash, Entity> =
-            [(token_hash, token.clone())].into();
+        // author-A: a subscriber's deliver token for a local inbox (DRAFT 2 §2).
+        let (author, token_hash, included) = deliver_chain(0x41);
 
         let ctx = make_subscribe_ctx(author, token_hash, "user/inbox", included);
         let result = handler.handle(&ctx).await.unwrap();
@@ -2587,15 +2469,17 @@ mod tests {
 
     #[tokio::test]
     async fn test_sb1_foreign_token_rejected() {
-        // Adversary references a token rooted at admin (granter == admin, author == adversary)
-        // → NotInChain → 403 embedded_cap_unauthorized. Closes Finding 4.
+        // Adversary presents a token minted for ANOTHER subscriber (admin):
+        // provenance holds — this peer rooted it, its leaf grantee is this
+        // peer — so SB1 is the step that answers. → NotInChain → 403
+        // embedded_cap_unauthorized. Closes Finding 4, and it is go's
+        // `dt2_sb1_a_token_minted_for_another_subscriber_is_refused_past_provenance`.
         let (handler, _) = make_handler();
-        let admin = Hash::compute("test", b"admin-identity");
-        let adversary = Hash::compute("test", b"adversary-identity");
-        let admin_token = make_delivery_token(admin, admin, None);
-        let token_hash = admin_token.content_hash;
-        let included: std::collections::HashMap<Hash, Entity> =
-            [(token_hash, admin_token.clone())].into();
+        let (_admin, token_hash, included) = deliver_chain(0x51);
+        let adversary = entity_crypto::Keypair::from_seed([0x52; 32])
+            .peer_entity()
+            .unwrap()
+            .content_hash;
 
         let ctx = make_subscribe_ctx(adversary, token_hash, "admin/inbox", included);
         let result = handler.handle(&ctx).await.unwrap();
@@ -2611,26 +2495,188 @@ mod tests {
 
     #[tokio::test]
     async fn test_sb1_chain_unreachable_404() {
-        // Token references a parent that is not in included or store → Unreachable → 404.
+        // ⛔ Re-taken, not ported (DRAFT 2 order): a token whose parent is in
+        // neither `included` nor the store cannot show provenance, which runs
+        // FIRST, so the answer is `403 deliver_token_insufficient` — no longer
+        // SB1's `404 chain_unreachable`, which this row used to assert.
         let (handler, _) = make_handler();
         let granter = Hash::compute("test", b"granter-G");
-        let grantee = Hash::compute("test", b"grantee-A");
+        let grantee = local_identity().content_hash;
         let phantom = Hash::compute("test", b"phantom-parent");
         let token = make_delivery_token(granter, grantee, Some(phantom));
         let token_hash = token.content_hash;
         let included: std::collections::HashMap<Hash, Entity> =
             [(token_hash, token.clone())].into();
-        // Author is grantee — not == granter, so the walk descends to the phantom parent.
-        let ctx = make_subscribe_ctx(grantee, token_hash, "user/inbox", included);
+        let ctx = make_subscribe_ctx(granter, token_hash, "user/inbox", included);
         let result = handler.handle(&ctx).await.unwrap();
-        assert_eq!(result.status, STATUS_NOT_FOUND);
-        let val: ciborium::Value = ciborium::from_reader(result.result.data.as_slice()).unwrap();
-        let map = val.as_map().unwrap();
-        let code = map
-            .iter()
-            .find(|(k, _)| k.as_text() == Some("code"))
-            .and_then(|(_, v)| v.as_text());
-        assert_eq!(code, Some("chain_unreachable"));
+        assert_eq!(
+            (result.status, error_code(&result)),
+            (
+                STATUS_FORBIDDEN,
+                Some("deliver_token_insufficient".to_string())
+            )
+        );
+    }
+
+    fn error_code(result: &HandlerResult) -> Option<String> {
+        entity_handler::decode_error_entity(&result.result).and_then(|(code, _)| code)
+    }
+
+    /// A one-link deliver token `granter` signs for `grantee`, with `grants`.
+    fn signed_root_with(
+        kp: &entity_crypto::Keypair,
+        grantee: Hash,
+        grants: Vec<entity_capability::GrantEntry>,
+    ) -> (Hash, std::collections::HashMap<Hash, Entity>) {
+        let granter = kp.peer_entity().unwrap();
+        let token = entity_capability::CapabilityToken {
+            minted_under: None,
+            grants,
+            granter: entity_capability::Granter::Single(granter.content_hash),
+            grantee,
+            parent: None,
+            created_at: 7,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+            nonce: None,
+        }
+        .to_entity()
+        .unwrap();
+        let sig = entity_types::SignatureData {
+            target: token.content_hash,
+            signer: granter.content_hash,
+            signature: kp.sign(&token.content_hash.to_bytes()).to_vec(),
+        }
+        .to_entity()
+        .unwrap();
+        let leaf = token.content_hash;
+        let included = [granter, token, sig, local_identity()]
+            .into_iter()
+            .map(|e| (e.content_hash, e))
+            .collect();
+        (leaf, included)
+    }
+
+    fn inbox_grant(handler: &str, resource: &str, op: &str) -> entity_capability::GrantEntry {
+        entity_capability::GrantEntry {
+            readable: true,
+            handlers: entity_capability::PathScope::new(vec![handler.into()]),
+            resources: entity_capability::PathScope::new(vec![resource.into()]),
+            operations: entity_capability::IdScope::new(vec![op.into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        }
+    }
+
+    async fn subscribe_answer(
+        author: Hash,
+        token: Hash,
+        uri: &str,
+        included: std::collections::HashMap<Hash, Entity>,
+    ) -> (u32, Option<String>) {
+        let (handler, _) = make_handler();
+        let r = handler
+            .handle(&make_subscribe_ctx(author, token, uri, included))
+            .await
+            .unwrap();
+        (r.status, error_code(&r))
+    }
+
+    /// ⛔ **DRAFT 2 §2.4's hole, at subscribe**: a remote subscriber names an
+    /// inbox on THIS peer with a token it rooted itself. It is in its own
+    /// chain, so SB1 would pass; provenance refuses it, and FIRST. Before
+    /// DRAFT 2 this subscribed, and every notification was written into that
+    /// inbox under this peer's own authority.
+    #[tokio::test]
+    async fn a_self_rooted_token_naming_a_local_inbox_is_refused_at_provenance() {
+        let s = entity_crypto::Keypair::from_seed([0x61; 32]);
+        let author = s.peer_entity().unwrap().content_hash;
+        let (token, included) = signed_root_with(
+            &s,
+            local_identity().content_hash,
+            vec![inbox_grant("*", "/*/*", "*")],
+        );
+        let refused = (STATUS_FORBIDDEN, Some("deliver_token_insufficient".into()));
+        for uri in [
+            "system/inbox/p".to_string(),
+            format!("/{}/system/inbox/p", test_peer_id()),
+            format!("entity://{}/system/inbox/p", test_peer_id()),
+        ] {
+            assert_eq!(
+                subscribe_answer(author, token, &uri, included.clone()).await,
+                refused,
+                "{uri}: a token this peer did not root names this peer's inbox"
+            );
+        }
+        // Control: the same token for the subscriber's OWN inbox is
+        // self-delivery across peers, and provenance holds (§2: "the
+        // subscriber for self-delivery").
+        let own = format!("entity://{}/system/inbox/p", s.peer_id());
+        assert_eq!(
+            subscribe_answer(author, token, &own, included).await,
+            (STATUS_OK, None),
+            "self-delivery across peers"
+        );
+    }
+
+    /// DRAFT 2 §2: the leaf `grantee` is the publisher. A token this peer
+    /// rooted, whose leaf grants someone else, cannot be presented by us.
+    #[tokio::test]
+    async fn a_token_whose_leaf_grantee_is_not_the_publisher_is_refused() {
+        // ⚠ The other grantee's identity rides in `included`: without it the
+        // chain does not assemble, and the row would pass on THAT (measured:
+        // it stayed green with provenance stubbed out).
+        let other_identity = entity_crypto::Keypair::from_seed([0x62; 32])
+            .peer_entity()
+            .unwrap();
+        let other = other_identity.content_hash;
+        let (token, mut included) =
+            signed_root_with(&local_kp(), other, vec![inbox_grant("*", "/*/*", "*")]);
+        included.insert(other, other_identity);
+        assert_eq!(
+            subscribe_answer(
+                local_identity().content_hash,
+                token,
+                "system/inbox/p",
+                included
+            )
+            .await,
+            (STATUS_FORBIDDEN, Some("deliver_token_insufficient".into()))
+        );
+    }
+
+    /// ⛔ **Subscribe MUST NOT judge what the token covers** (DRAFT 2 §3.1). A
+    /// token of correct provenance whose `handlers`, `resources` and
+    /// `operations` reach nothing near the delivery uri is ACCEPTED here — the
+    /// inbox's peer refuses it on arrival. And the token the old check
+    /// refused, the inbox named in this peer's frame with `system/inbox/*`,
+    /// is accepted (Amendment 1 row 2).
+    #[tokio::test]
+    async fn subscribe_does_not_judge_what_the_deliver_token_covers() {
+        let me = local_identity().content_hash;
+        for (label, grant) in [
+            (
+                "covers nothing near the uri",
+                inbox_grant("system/other", "/nowhere/x", "get"),
+            ),
+            (
+                "the inbox in this peer's frame",
+                inbox_grant(
+                    "system/inbox/*",
+                    &format!("/{}/system/inbox/*", test_peer_id()),
+                    "receive",
+                ),
+            ),
+        ] {
+            let (token, included) = signed_root_with(&local_kp(), me, vec![grant]);
+            assert_eq!(
+                subscribe_answer(me, token, "system/inbox/p", included).await,
+                (STATUS_OK, None),
+                "{label}"
+            );
+        }
     }
 
     /// Build a token whose grant scopes can be customized for the read-auth tests.
@@ -2722,11 +2768,8 @@ mod tests {
     async fn test_include_payload_without_get_grant_rejects_403() {
         // v3.13: subscribe-but-not-get + include_payload=true → 403 payload_unauthorized.
         let (handler, _) = make_handler();
-        let author = Hash::compute("test", b"author-readauth");
-        let token = make_delivery_token(author, author, None);
-        let token_hash = token.content_hash;
-        let included: std::collections::HashMap<Hash, Entity> =
-            [(token_hash, token.clone())].into();
+        // author-readauth: a subscriber's deliver token for a local inbox (DRAFT 2 §2).
+        let (author, token_hash, included) = deliver_chain(0x41);
 
         // Caller has subscribe on system/subscription but NOT get on system/tree.
         let caller_cap =
@@ -2751,11 +2794,8 @@ mod tests {
     async fn test_include_payload_with_get_grant_succeeds() {
         // v3.13: subscribe+get + include_payload=true → 200, persists include_payload.
         let (handler, _) = make_handler();
-        let author = Hash::compute("test", b"author-getok");
-        let token = make_delivery_token(author, author, None);
-        let token_hash = token.content_hash;
-        let included: std::collections::HashMap<Hash, Entity> =
-            [(token_hash, token.clone())].into();
+        // author-getok: a subscriber's deliver token for a local inbox (DRAFT 2 §2).
+        let (author, token_hash, included) = deliver_chain(0x42);
 
         // Caller has both subscribe and get across handlers.
         let caller_cap = make_caller_token(
@@ -2778,11 +2818,8 @@ mod tests {
         // v3.13: subscribe-but-not-get + include_payload=false → 200.
         // Read-auth gate fires only when payload bundling is requested.
         let (handler, _) = make_handler();
-        let author = Hash::compute("test", b"author-nopay");
-        let token = make_delivery_token(author, author, None);
-        let token_hash = token.content_hash;
-        let included: std::collections::HashMap<Hash, Entity> =
-            [(token_hash, token.clone())].into();
+        // author-nopay: a subscriber's deliver token for a local inbox (DRAFT 2 §2).
+        let (author, token_hash, included) = deliver_chain(0x43);
 
         let caller_cap =
             make_caller_token(author, author, &["subscribe"], &["system/subscription"]);
@@ -2800,11 +2837,8 @@ mod tests {
     async fn test_include_payload_no_caller_cap_rejects_403() {
         // No caller_capability + include_payload=true → 403 (fail-closed).
         let (handler, _) = make_handler();
-        let author = Hash::compute("test", b"author-nocap");
-        let token = make_delivery_token(author, author, None);
-        let token_hash = token.content_hash;
-        let included: std::collections::HashMap<Hash, Entity> =
-            [(token_hash, token.clone())].into();
+        // author-nocap: a subscriber's deliver token for a local inbox (DRAFT 2 §2).
+        let (author, token_hash, included) = deliver_chain(0x44);
 
         let mut ctx = make_subscribe_ctx(author, token_hash, "user/inbox", included);
         // caller_capability left None.
@@ -2826,11 +2860,8 @@ mod tests {
     /// §5.4's (G-20c-1), so a `/*/secret/*` subscription would deliver (-M §7).
     async fn m_e_subscribe(exclude: &str, pattern: &str) -> (u32, Option<String>) {
         let (handler, _) = make_handler();
-        let author = Hash::compute("test", b"author-m-e");
-        let token = make_delivery_token(author, author, None);
-        let token_hash = token.content_hash;
-        let included: std::collections::HashMap<Hash, Entity> =
-            [(token_hash, token.clone())].into();
+        // author-m-e: a subscriber's deliver token for a local inbox (DRAFT 2 §2).
+        let (author, token_hash, included) = deliver_chain(0x45);
         let grant = |handler: &str, op: &str, exclude: Vec<String>| entity_capability::GrantEntry {
             readable: true,
             handlers: entity_capability::PathScope::new(vec![handler.into()]),
@@ -2899,20 +2930,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_sb1_intermediate_grant_succeeds() {
-        // root: granter=A, grantee=B; child: granter=B, grantee=C, parent=root.
-        // Author = B → matches at child level → InChain → 200.
+        // root: this peer → B; leaf: B → this peer. Author = B → matches at the
+        // leaf → InChain → 200.
         let (handler, _) = make_handler();
-        let a = Hash::compute("test", b"identity-A");
-        let b = Hash::compute("test", b"identity-B");
-        let c = Hash::compute("test", b"identity-C");
-        let root = make_delivery_token(a, b, None);
-        let child = make_delivery_token(b, c, Some(root.content_hash));
-        let token_hash = child.content_hash;
-        let included: std::collections::HashMap<Hash, Entity> = [
-            (root.content_hash, root.clone()),
-            (token_hash, child.clone()),
-        ]
-        .into();
+        let (b, token_hash, included) = deliver_chain(0x53);
         let ctx = make_subscribe_ctx(b, token_hash, "user/inbox", included);
         let result = handler.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_OK);

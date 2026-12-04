@@ -665,6 +665,38 @@ impl ClosureScope {
         };
 
         // The reads, with no lock held across them.
+        //
+        // ⛔ **Only a head this peer signed opens a closure** (G-24a-2: a peer
+        // serves under closure only a root it computed, and it signs only
+        // those). `system/peer/published-root` is a tree path: a `put`-holder
+        // bound a hand-made head there and every hash its `root_hash` reached
+        // was served to unauthenticated readers, no signature involved. A head
+        // that is not ours serves nothing; the pointer that could not be READ
+        // refuses the refresh.
+        let at_pointer = match shared
+            .location_index
+            .lookup(&entity_hash::invariant_signature_path(peer_id, &head))
+            .await
+            .map_err(storage)?
+        {
+            Some(sig) => shared.content_store.load(&sig).await.map_err(storage)?,
+            None => None,
+        };
+        let own_head = match shared.keypair.peer_entity() {
+            Ok(identity) => {
+                crate::published_root::head_signed_by(&head, at_pointer.as_ref(), &identity)
+            }
+            Err(_) => false,
+        };
+        if !own_head {
+            tracing::warn!(
+                head = %head,
+                "closure scope: the bound published-root head is not one this peer signed; \
+                 serving no closure for it"
+            );
+            self.cache.lock().unwrap().current = None;
+            return Ok(());
+        }
         let head_entity = shared.content_store.load(&head).await.map_err(storage)?;
         let mut members = HashSet::new();
         members.insert(head); // the published-root entity itself

@@ -133,6 +133,60 @@ pub fn tracking_config_entity(prefix: &str, enabled: bool) -> Option<Entity> {
     Entity::new("system/tree/tracking-config", data).ok()
 }
 
+/// ⛔ **The roots this peer's tracker COMPUTED, per storage path** (arch `-24-c`
+/// G-24a-2: *"a peer signs, serves under closure, or builds on as its own root
+/// only a root it computed"*).
+///
+/// `system/tree/root/{P}` is a tree path like any other, and whoever holds `put`
+/// over it may bind there. A binding the tracker did not write is data from its
+/// writer: the publisher must not sign it, the tracker must not build on it, and
+/// a consumer reading the path for "this peer's root" must not take it. Every
+/// one of them asks this, so the question is stated once.
+///
+/// ⚠ **Keyed by STORAGE path** (`root_storage_path`), never by a prefix's
+/// spelling: `system/` and `/{peer}/system/` share one path, and keyed by
+/// spelling each one's write would read as foreign to the other (go `629c713a`).
+///
+/// ⚠ **A small window, not one value**: concurrent writes each compute a root,
+/// and one that loses its CAS is still one this peer computed; a later event
+/// for it must not read as foreign and trigger a repair.
+#[derive(Debug, Default)]
+pub struct OwnRoots {
+    by_path: std::sync::Mutex<std::collections::HashMap<String, std::collections::VecDeque<Hash>>>,
+}
+
+impl OwnRoots {
+    const WINDOW: usize = 16;
+
+    /// Record `root` as computed here for `storage_path`, BEFORE it is bound: a
+    /// consumer fires inside the write's cascade, before the write returns.
+    pub fn note(&self, storage_path: &str, root: Hash) {
+        let mut by_path = self.by_path.lock().unwrap();
+        let roots = by_path.entry(storage_path.to_string()).or_default();
+        if roots.contains(&root) {
+            return;
+        }
+        if roots.len() == Self::WINDOW {
+            roots.pop_front();
+        }
+        roots.push_back(root);
+    }
+
+    /// Did this peer's tracker compute `root` for `storage_path`?
+    pub fn holds(&self, storage_path: &str, root: &Hash) -> bool {
+        self.by_path
+            .lock()
+            .unwrap()
+            .get(storage_path)
+            .is_some_and(|roots| roots.contains(root))
+    }
+
+    /// `bound` at `storage_path`, if it is a root this peer computed.
+    pub fn own(&self, storage_path: &str, bound: Option<Hash>) -> Option<Hash> {
+        bound.filter(|h| self.holds(storage_path, h))
+    }
+}
+
 pub struct RootTrackerEngine {
     content_store: Arc<dyn ContentStore>,
     location_index: Arc<dyn WritePipeline>,
@@ -151,6 +205,7 @@ pub struct RootTrackerEngine {
     /// `config_path_prefix`. The per-put hot path reads this cache instead of
     /// scanning + decoding the location index on every tree mutation.
     cached_configs: RwLock<Vec<TrackingConfig>>,
+    own: Arc<OwnRoots>,
 }
 
 impl RootTrackerEngine {
@@ -170,7 +225,38 @@ impl RootTrackerEngine {
             root_path_exact,
             config_path_prefix,
             cached_configs: RwLock::new(Vec::new()),
+            own: Arc::new(OwnRoots::default()),
         }
+    }
+
+    /// Record what this tracker computes in `own`, shared with the consumers
+    /// that must take only a root this peer computed (the publisher, revision
+    /// auto-versioning, the snapshot fast path).
+    pub fn with_own_roots(mut self, own: Arc<OwnRoots>) -> Self {
+        self.own = own;
+        self
+    }
+
+    /// The record of what this tracker computed.
+    pub fn own_roots(&self) -> Arc<OwnRoots> {
+        self.own.clone()
+    }
+
+    /// Did this tracker compute `root` for `bare_prefix`?
+    pub fn wrote(&self, bare_prefix: &str, root: &Hash) -> bool {
+        self.own.holds(&self.qualified_root_path(bare_prefix), root)
+    }
+
+    /// The tracked root for `bare_prefix` **only if this tracker computed it**:
+    /// a binding someone else wrote there is `None`, never this peer's root.
+    pub async fn own_root_async(
+        &self,
+        bare_prefix: &str,
+    ) -> Result<Option<Hash>, entity_store::StoreError> {
+        let path = self.qualified_root_path(bare_prefix);
+        Ok(self
+            .own
+            .own(&path, self.location_index.lookup(&path).await?))
     }
 
     /// Scan existing tracking configs and rebuild tries for all enabled
@@ -306,6 +392,7 @@ impl RootTrackerEngine {
         ctx: &ExecutionContext,
     ) -> Result<(), TrackError> {
         let path = self.qualified_root_path(bare_prefix);
+        self.own.note(&path, root_hash);
         let cascade = self
             .location_index
             .set_async(&path, root_hash, ctx.clone())
@@ -351,6 +438,34 @@ impl RootTrackerEngine {
     ///
     /// The root binds with no context, as the synchronous rebuild's plain
     /// `set` binds it, inside a cascade or not.
+    /// The root of `bare_prefix` built from the live tree, with `event` applied
+    /// on top so the answer does not depend on whether its binding is visible
+    /// to the scan yet. `None` when the trie cannot be built.
+    async fn rebuilt_root_async(
+        &self,
+        bare_prefix: &str,
+        event: &TreeChangeEvent,
+    ) -> Result<Option<Hash>, TrackError> {
+        let qualified = self.qualified_bare_prefix(bare_prefix);
+        let entries = entity_store::scan_all(self.location_index.as_ref(), &qualified)
+            .await
+            .map_err(TrackError::Storage)?;
+        let mut bindings = self.bindings_under(&qualified, entries);
+        if let Some(rel) = self.relative_key(bare_prefix, event) {
+            match event.new_hash {
+                Some(h) => bindings.insert(rel.to_string(), h),
+                None => bindings.remove(rel),
+            };
+        }
+        match trie::build_trie(self.content_store.as_ref(), &bindings) {
+            Ok(root) => Ok(Some(root)),
+            Err(e) => {
+                tracing::warn!(prefix = %bare_prefix, error = %e, "[root-tracker] build_trie failed");
+                Ok(None)
+            }
+        }
+    }
+
     async fn rebuild_prefix_async(&self, bare_prefix: &str) -> Result<(), TrackError> {
         let qualified = self.qualified_bare_prefix(bare_prefix);
         let entries = entity_store::scan_all(self.location_index.as_ref(), &qualified)
@@ -450,13 +565,34 @@ impl RootTrackerEngine {
                 .lookup(&path)
                 .await
                 .map_err(TrackError::Storage)?;
-            let root_node = trie::load_root_node_async(self.content_store.as_ref(), current_root)
-                .await
-                .map_err(TrackError::Storage)?;
-            let new_root = self.next_root_async(&root_node, rel, event).await?;
+            // ⛔ **Build only on a root this tracker computed** (G-24a-2). The
+            // base used to be whatever the path bound, so a `put`-holder's node
+            // there became the base of every later root, its entries carried
+            // into each one the publisher signed. A base this tracker did not
+            // write — or none, after a foreign delete — is replaced by a full
+            // rebuild from the live tree.
+            let trusted = current_root.is_some_and(|h| self.own.holds(&path, &h));
+            let new_root = if trusted {
+                let root_node =
+                    trie::load_root_node_async(self.content_store.as_ref(), current_root)
+                        .await
+                        .map_err(TrackError::Storage)?;
+                self.next_root_async(&root_node, rel, event).await?
+            } else {
+                tracing::warn!(
+                    path = %path,
+                    bound = ?current_root,
+                    "[root-tracker] the bound root is not one this tracker computed; rebuilding"
+                );
+                match self.rebuilt_root_async(bare_prefix, event).await? {
+                    Some(root) => root,
+                    None => return Ok(()),
+                }
+            };
             if current_root == Some(new_root) {
                 return Ok(());
             }
+            self.own.note(&path, new_root);
             let outcome = match current_root {
                 Some(expected) => self
                     .location_index
@@ -663,6 +799,33 @@ impl SyncTreeHook for RootTrackerEngine {
         ctx: &'a mut ExecutionContext,
     ) -> entity_store::PipelineFuture<'a, Result<(), entity_store::CascadeHalt>> {
         Box::pin(async move {
+            // ⛔ **A node someone else bound at a tracked root path is repaired
+            // at once** (G-24a-2), so nothing reads it there as this peer's
+            // root. The repair write re-enters with a root this tracker
+            // computed, and so is not repaired again. ⚠ A DELETE is not
+            // repaired here: this tracker's own disable path deletes too, and a
+            // foreign delete leaves nothing to mistake for this peer's root —
+            // the next event rebuilds from the live tree.
+            if self.is_self_path(&event.path) {
+                if let Some(bound) = event.new_hash {
+                    if !self.own.holds(&event.path, &bound) {
+                        for cfg in self.enabled_configs() {
+                            if self.qualified_root_path(&cfg.prefix) == event.path {
+                                tracing::warn!(
+                                    path = %event.path,
+                                    bound = %bound,
+                                    "[root-tracker] a root this tracker did not compute was \
+                                     bound at its path; repairing"
+                                );
+                                self.rebuild_prefix_async(&cfg.prefix)
+                                    .await
+                                    .map_err(|e| self.halt(&cfg.prefix, event, e))?;
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
             if self.skips(event) {
                 return Ok(());
             }
@@ -1133,6 +1296,133 @@ mod tests {
         assert_ne!(
             engine.tracked_root_async("/").await.unwrap().unwrap(),
             before
+        );
+    }
+
+    /// ⛔ **G-24a-2: a root someone else bound at the tracked path is repaired at
+    /// once, and is never the base of the next root.** A `put`-holder binds a
+    /// trie node of its own there, naming a hash the live tree does not hold
+    /// under the prefix. Before: the path kept it and the next incremental root
+    /// was built ON it, so the forged entry rode into every later root.
+    #[tokio::test]
+    async fn a_root_another_writer_bound_is_repaired_and_never_a_base() {
+        let (cs, li, engine) = setup();
+        put_at(
+            cs.as_ref(),
+            li.as_ref(),
+            &format!("/{}/system/tree/tracking-config/project", peer_id()),
+            make_tracking_config_entity("project/", true),
+        );
+        engine.bootstrap_async().await.unwrap();
+        let mut ctx = ExecutionContext::default();
+        let write = |rel: &str, tag: &str| {
+            let h = cs.put(make_entity("t", tag)).unwrap();
+            let abs = format!("/{}/project/{rel}", peer_id());
+            li.set(&abs, h);
+            (abs, h)
+        };
+        let (a_path, a) = write("src/a", "a");
+        engine
+            .on_tree_change_async(&synthetic_event(&a_path, Some(a), None), &mut ctx)
+            .await
+            .unwrap();
+        let root_path = engine.qualified_root_path("project/");
+        let honest = li.get(&root_path).unwrap();
+
+        let secret = cs.put(make_entity("t", "secret")).unwrap();
+        let forged = trie::build_trie(
+            cs.as_ref(),
+            &[("src/a".to_string(), a), ("secret".to_string(), secret)]
+                .into_iter()
+                .collect(),
+        )
+        .unwrap();
+        assert!(!engine.wrote("project/", &forged));
+
+        // Bound with its event: repaired in the same cascade.
+        li.set(&root_path, forged);
+        engine
+            .on_tree_change_async(
+                &synthetic_event(&root_path, Some(forged), Some(honest)),
+                &mut ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            li.get(&root_path),
+            Some(honest),
+            "repaired to the live tree's root"
+        );
+        assert_eq!(
+            engine.own_root_async("project/").await.unwrap(),
+            Some(honest)
+        );
+
+        // Bound with NO event a hook saw: the path holds it, it is not this
+        // peer's root, and the next write does not build on it.
+        li.set(&root_path, forged);
+        assert_eq!(engine.own_root_async("project/").await.unwrap(), None);
+        let (b_path, b) = write("src/b", "b");
+        engine
+            .on_tree_change_async(&synthetic_event(&b_path, Some(b), None), &mut ctx)
+            .await
+            .unwrap();
+        let expected = trie::build_trie(
+            cs.as_ref(),
+            &[("src/a".to_string(), a), ("src/b".to_string(), b)]
+                .into_iter()
+                .collect(),
+        )
+        .unwrap();
+        assert_eq!(
+            li.get(&root_path),
+            Some(expected),
+            "the forged entry did not ride into the next root"
+        );
+        assert!(engine.wrote("project/", &expected));
+    }
+
+    /// Two spellings of one prefix share one storage path, so they share the
+    /// record of what was written there: each one's root is the other's own.
+    /// Keyed by spelling, the second would read the first's write as foreign
+    /// and rebuild on every event (go `629c713a`).
+    #[tokio::test]
+    async fn two_spellings_of_one_prefix_share_their_root() {
+        let (cs, li, engine) = setup();
+        for (name, prefix) in [
+            ("bare", "project/".to_string()),
+            ("abs", format!("/{}/project/", peer_id())),
+        ] {
+            put_at(
+                cs.as_ref(),
+                li.as_ref(),
+                &format!("/{}/system/tree/tracking-config/{name}", peer_id()),
+                make_tracking_config_entity(&prefix, true),
+            );
+        }
+        engine.bootstrap_async().await.unwrap();
+        let h = cs.put(make_entity("t", "x")).unwrap();
+        let abs = format!("/{}/project/x", peer_id());
+        li.set(&abs, h);
+        engine
+            .on_tree_change_async(
+                &synthetic_event(&abs, Some(h), None),
+                &mut ExecutionContext::default(),
+            )
+            .await
+            .unwrap();
+        let expected =
+            trie::build_trie(cs.as_ref(), &[("x".to_string(), h)].into_iter().collect()).unwrap();
+        assert_eq!(
+            engine.own_root_async("project/").await.unwrap(),
+            Some(expected)
+        );
+        assert_eq!(
+            engine
+                .own_root_async(&format!("/{}/project/", peer_id()))
+                .await
+                .unwrap(),
+            Some(expected)
         );
     }
 

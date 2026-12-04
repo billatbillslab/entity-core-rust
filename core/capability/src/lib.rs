@@ -3170,12 +3170,28 @@ impl CapabilityToken {
         Ok(entity_ecf::to_ecf(&Value::Map(entries)))
     }
 
-    /// Create an entity from this capability token under the process home
-    /// `content_hash_format` ([`entity_hash::default_hash_format`] — V7 §1.2).
-    /// Connection caps minted under a negotiated active format (§4.5a) use
-    /// [`CapabilityToken::to_entity_with_format`] instead.
+    /// Create an entity from this capability token: a **child link in its
+    /// parent's format**, read off the parent's `content_hash`; a root under the
+    /// process home `content_hash_format` ([`entity_hash::default_hash_format`]
+    /// — V7 §1.2). Connection caps minted under a negotiated active format
+    /// (§4.5a) use [`CapabilityToken::to_entity_with_format`] instead.
+    ///
+    /// ⛔ **A child takes its parent's format** (R-23a-2 (a), ruled before the
+    /// tag: *"an entity a peer received, carries, keeps, rebuilds or delegates
+    /// stays in the format its `content_hash` declares"*; §5.5's freeze). Every
+    /// child mint — `mint_reattenuated`, CAPABILITY and ROLE `delegate`, ROLE's
+    /// derived token — minted under the home, so a chain whose parent another
+    /// peer authored at another format was refused at its own verifier.
     pub fn to_entity(&self) -> Result<entity_entity::Entity, CapabilityError> {
-        self.to_entity_with_format(entity_hash::default_hash_format())
+        self.to_entity_with_format(self.link_format())
+    }
+
+    /// The format [`Self::to_entity`] authors this token under: its parent's,
+    /// for a child; the home, for a root.
+    pub fn link_format(&self) -> u8 {
+        self.parent
+            .map(|p| p.format_code())
+            .unwrap_or_else(entity_hash::default_hash_format)
     }
 
     /// Create an entity from this capability token under an explicit
@@ -3187,6 +3203,18 @@ impl CapabilityToken {
         &self,
         format_code: u8,
     ) -> Result<entity_entity::Entity, CapabilityError> {
+        // ⛔ A chain has one format (§5.5 freeze): a child authored under any
+        // other than its parent's is refused here, where it is built, rather
+        // than at the verifier that cannot walk it.
+        if let Some(parent) = self.parent {
+            if parent.format_code() != format_code {
+                return Err(CapabilityError::Invalid(format!(
+                    "a child link is authored in its parent's format ({}), not {}",
+                    parent.format_code(),
+                    format_code
+                )));
+            }
+        }
         let data = self.to_ecf()?;
         entity_entity::Entity::new_with_format(entity_types::TYPE_CAP_TOKEN, data, format_code)
             .map_err(|e| CapabilityError::EntityError(e.to_string()))

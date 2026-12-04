@@ -2001,7 +2001,7 @@ fn verify_grant_signature(
 ///
 /// **One assembly, two callers** (arch ruling 2026-08-05, EXTENSION-SIGNALING
 /// §6.5 (b) *Contents*): the §6.6 handshake below, and the §6.5 (b) reciprocal
-/// mint in [`crate::remote::build_reentry_grant_envelope`]. The reciprocal grant
+/// mint (through [`mint_or_reuse_handshake_token`], -P). The reciprocal grant
 /// is *the grant the minting peer would issue this counterpart as an inbound
 /// dialer* — the assembled set, **not** the flat `default_connection_grants`
 /// floor. Minting the bare floor while an inbound dialer receives the assembled
@@ -2458,93 +2458,39 @@ pub(crate) async fn build_authenticate_response_envelope(
 /// entry (read as absent, a named key fell to `default` — other grants, other
 /// lifetime), the session row and the token it would reuse, and that token's
 /// revocation marker (read as absent, a revoked token was handed back).
-pub(crate) async fn build_connection_grant_response(
-    request_id: &str,
-    session: &AuthenticatedSession,
+/// ⛔ **The one live handshake token this peer holds out to `grantee_hash`:
+/// reused when it may be, else minted fresh, and the token it replaces
+/// revoked** (§4.2's reuse conditions; post-`0.8.3.33` -P DRAFT 2 §4).
+///
+/// **Both ends of a handshake deliver one, so both call this** (-P DRAFT 2:
+/// *"a token the dialing peer delivers to the peer it dials is a handshake
+/// token that peer holds"*): `authenticate` and `renew` at the dialed end
+/// ([`build_connection_grant_response`]), and the §6.5 reciprocal grant at the
+/// dialing end. One slot — the `PeerSession`'s `minted_capability` — so a
+/// dialer and a dialed end reuse each other's token rather than revoking the
+/// one a reverse-direction session is using (go `-24-a` §1.1).
+///
+/// ⚠ The reads that decide reuse fail closed: a slot, marker or record that
+/// could not be READ is the caller's storage refusal, never *absent*.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn mint_or_reuse_handshake_token(
     shared: &Arc<PeerShared>,
-) -> Result<Envelope, PeerError> {
-    let auth_request_id = request_id.to_string();
-    let AuthenticatedSession {
-        remote_peer_id,
-        remote_identity_hash,
-        remote_public_key,
-        remote_identity: _,
-        active_hash_format,
-        channel: _,
-    } = session;
-    let remote_peer_id = remote_peer_id.clone();
-
-    // §4.5a item 1a: the local identity is authored at the ECFv1-SHA-256 floor
-    // whatever the active format — the one exception to item 1's
-    // author-under-the-active-format rule. The granter reference we mint is
-    // therefore the same bytes the remote derives from our peer-id, on this
-    // connection and every other.
-    let active_format = *active_hash_format;
+    grantee_hash: entity_hash::Hash,
+    remote_peer_id: &str,
+    remote_public_key: Option<Vec<u8>>,
+    active_format: u8,
+    inbound: InboundGrant,
+    now_ms: u64,
+) -> Result<entity_entity::Entity, PeerError> {
+    let InboundGrant {
+        grants,
+        expires_at: policy_expiry,
+    } = inbound;
+    // §4.5a item 1a: the granter is the identity, authored at the floor.
     let local_identity = shared
         .keypair
         .peer_entity()
         .map_err(|e| PeerError::ConnectionError(format!("build identity: {}", e)))?;
-
-    // V7 §1.8 (v7.69): the cap `grantee` is the remote's **authored**
-    // identity `content_hash` — the `signature.signer` we just verified in
-    // `process_authenticate` — NOT a re-derivation under our local format.
-    // Re-deriving would manufacture a second content_hash for one identity
-    // and break the `grantee == author` equality on a cross-format
-    // connection (the precise §1.8 violation v7.69 names). Under §4.5a the
-    // active format is one value for the connection, so the authored remote
-    // identity is already in `active_format`.
-    let grantee_hash = *remote_identity_hash;
-
-    // ⛔ **S-9's `401 peer_revoked` gate at `authenticate` is DELETED** —
-    // revision 12 withdrew S-9 entirely. Revision 14's §1.12 puts it in the
-    // threat model instead, under *Not provided*: *"protection from a stolen
-    // identity key — to whoever dials its `peer_id` or verifies its signatures
-    // the thief IS that peer (P-1 authenticates it), until each counterparty's
-    // operator withdraws what its policy and tokens grant that identity."*
-    //
-    // So `authenticate` asks §4.7's four questions and nothing about the key's
-    // standing. What bounds a stolen key is the operator's policy entry and
-    // `revoke` of the tokens it holds.
-
-    // ⛔ **A MINT STAMPS BY THE CLOCK ITS VALIDITY IS JUDGED ON `[MUST]`**
-    // (S-8; go's trap T-1, which it hit building rev 9).
-    //
-    // `F`, not the raw wall clock — `entity_capability::wall_clock_ms()` is the
-    // wall clock **through the declared seam's offset**, which is what §5.5's
-    // predicate reads. ⚠ **Invisible until a seam moves `F`, and then it is a
-    // live defect**: with `expires_at` now mandatory below, a token minted at
-    // raw-wall-clock `t` on a peer whose `F` is ten years ahead is **already
-    // expired** the moment it is used, and the renewal that would fix it
-    // re-issues the same already-expired token. go measured exactly that.
-    let now_ms = entity_capability::wall_clock_ms();
-
-    // Connection grants — the §4.4 assembly, shared with the §6.5 (b)
-    // reciprocal mint (see `assemble_inbound_grants`), which also answers what
-    // lifetime the matched policy gives them (S-7 rev 10). **Assembled after
-    // `now_ms`**, because the lifetime is a function of it.
-    let InboundGrant {
-        grants,
-        expires_at: policy_expiry,
-    } = assemble_inbound_grants(shared, &grantee_hash, &remote_peer_id, now_ms).await?;
-
-    // R6 (PROPOSAL §9 rulings) — session+capability as tree entity.
-    //
-    // Granter side: I'm being dialed. After authenticating remote, I
-    // mint (or reuse, per R3a) the connection-handshake cap and record
-    // it as `minted_capability` on
-    // `/{local_peer_id}/system/peer/session/{remote_peer_id}`.
-    //
-    // Flow: probe the session path; on hit with `minted_capability`
-    // pointing to a live cap whose grants match what we'd grant now,
-    // reuse the cap entity. Otherwise mint fresh + write/update the
-    // session entity (preserving any pre-existing `held_capability`
-    // from a prior outbound dial to this peer).
-    //
-    // §9.1 R6-a (reconciliation with §7.1 #2, load-bearing):
-    // `minted_capability` is granter bookkeeping (R3a idempotency
-    // anchor), NOT a back-delivery cap. Back-direction delivery uses
-    // `deliver_token`, unchanged.
-    // v7.64 §1.4: path-segment is hex of remote's `system/peer` content_hash.
     let session_path = format!(
         "/{}/{}",
         shared.peer_id,
@@ -2599,6 +2545,8 @@ pub(crate) async fn build_connection_grant_response(
         }
         None => false,
     };
+    // -P: the token this mint would replace, kept past the reuse test below.
+    let prior_cap = minted_cap.clone();
     let reused_cap_entity = minted_cap.and_then(|cap_entity| {
         if !cap_is_live(&cap_entity, now_ms) {
             return None;
@@ -2766,6 +2714,42 @@ pub(crate) async fn build_connection_grant_response(
             shared.pipeline.as_ref(),
         )
         .await?;
+        // ⛔ **-P: A TOKEN A FRESH MINT REPLACES IS REVOKED `[MUST]`**
+        // (post-`0.8.3.33` -P DRAFT 2 §4, arch `-24-a` §2.2). Nothing ended the
+        // replaced token, and a handshake token with no `ttl_ms` has no
+        // `expires_at`: after the operator narrowed a remote's entry and then
+        // withdrew it as CAP-4 says (revoking the token the slot named), the
+        // remote presented the one before and was admitted, wide. Revoked as
+        // the new one is recorded, the slot names the one live token, so CAP-4's
+        // withdrawal ends everything outstanding. An expired or already-revoked
+        // prior owes no marker. ⚠ A marker that does not land fails the mint:
+        // a token is never delivered beside a live one it replaced.
+        if let Some(prior) = prior_cap.as_ref() {
+            if prior.content_hash != cap_entity.content_hash
+                && cap_is_live(prior, now_ms)
+                && !minted_cap_marked
+            {
+                let prior_expiry = entity_capability::CapabilityToken::from_entity(prior)
+                    .ok()
+                    .and_then(|t| t.expires_at);
+                entity_handler::write_revocation_marker_async(
+                    shared.peer_id.as_str(),
+                    &prior.content_hash,
+                    local_identity.content_hash,
+                    prior_expiry,
+                    now_ms,
+                    shared.content_store.as_ref(),
+                    shared.pipeline.as_ref(),
+                )
+                .await?;
+                tracing::debug!(
+                    grantee = %remote_peer_id,
+                    replaced = %prior.content_hash,
+                    by = %cap_entity.content_hash,
+                    "-P: revoked the handshake token this mint replaces"
+                );
+            }
+        }
         // Build the minted-cap reference (root cap ⇒ chain length 1).
         let minted_ref = crate::session_entity::CapabilityRef {
             hash: cap_entity.content_hash,
@@ -2779,7 +2763,7 @@ pub(crate) async fn build_connection_grant_response(
             None => crate::session_entity::PeerSession::new_minted(
                 remote_peer_id.to_string(),
                 grantee_hash,
-                remote_public_key.clone(),
+                remote_public_key,
                 minted_ref,
                 now_ms,
                 None,
@@ -2797,11 +2781,20 @@ pub(crate) async fn build_connection_grant_response(
                     .map(|h| h.consumer_name.as_str()).collect::<Vec<_>>(),
                 "R6: the session entity is bound, and a consumer halted"
             ),
-            Err(e) => tracing::warn!(
-                path = %session_path,
-                error = %e,
-                "R6: tree.put(session_entity) failed; next handshake will remint"
-            ),
+            // ⛔ -P: the slot is what names the one live token. A slot that
+            // was not written leaves the new token live and unnamed — the next
+            // mint could not revoke it — so the mint fails, nothing delivered.
+            Err(e) => {
+                tracing::warn!(
+                    path = %session_path,
+                    error = %e,
+                    "-P: the session slot naming the minted token was not written; \
+                     refusing to deliver a token no slot names"
+                );
+                return Err(PeerError::ConnectionError(format!(
+                    "the handshake token's slot was not written: {e}"
+                )));
+            }
         }
         cap_entity
     };
@@ -2813,6 +2806,113 @@ pub(crate) async fn build_connection_grant_response(
     // path ref: the responder records no system/connection entity (it
     // holds no dialable address for the remote — ruling C establish
     // writes are dialer-side).
+
+    Ok(cap_entity)
+}
+
+pub(crate) async fn build_connection_grant_response(
+    request_id: &str,
+    session: &AuthenticatedSession,
+    shared: &Arc<PeerShared>,
+) -> Result<Envelope, PeerError> {
+    let auth_request_id = request_id.to_string();
+    let AuthenticatedSession {
+        remote_peer_id,
+        remote_identity_hash,
+        remote_public_key,
+        remote_identity: _,
+        active_hash_format,
+        channel: _,
+    } = session;
+    let remote_peer_id = remote_peer_id.clone();
+
+    // §4.5a item 1a: the local identity is authored at the ECFv1-SHA-256 floor
+    // whatever the active format — the one exception to item 1's
+    // author-under-the-active-format rule. The granter reference we mint is
+    // therefore the same bytes the remote derives from our peer-id, on this
+    // connection and every other.
+    let active_format = *active_hash_format;
+    let local_identity = shared
+        .keypair
+        .peer_entity()
+        .map_err(|e| PeerError::ConnectionError(format!("build identity: {}", e)))?;
+
+    // V7 §1.8 (v7.69): the cap `grantee` is the remote's **authored**
+    // identity `content_hash` — the `signature.signer` we just verified in
+    // `process_authenticate` — NOT a re-derivation under our local format.
+    // Re-deriving would manufacture a second content_hash for one identity
+    // and break the `grantee == author` equality on a cross-format
+    // connection (the precise §1.8 violation v7.69 names). Under §4.5a the
+    // active format is one value for the connection, so the authored remote
+    // identity is already in `active_format`.
+    let grantee_hash = *remote_identity_hash;
+
+    // ⛔ **S-9's `401 peer_revoked` gate at `authenticate` is DELETED** —
+    // revision 12 withdrew S-9 entirely. Revision 14's §1.12 puts it in the
+    // threat model instead, under *Not provided*: *"protection from a stolen
+    // identity key — to whoever dials its `peer_id` or verifies its signatures
+    // the thief IS that peer (P-1 authenticates it), until each counterparty's
+    // operator withdraws what its policy and tokens grant that identity."*
+    //
+    // So `authenticate` asks §4.7's four questions and nothing about the key's
+    // standing. What bounds a stolen key is the operator's policy entry and
+    // `revoke` of the tokens it holds.
+
+    // ⛔ **A MINT STAMPS BY THE CLOCK ITS VALIDITY IS JUDGED ON `[MUST]`**
+    // (S-8; go's trap T-1, which it hit building rev 9).
+    //
+    // `F`, not the raw wall clock — `entity_capability::wall_clock_ms()` is the
+    // wall clock **through the declared seam's offset**, which is what §5.5's
+    // predicate reads. ⚠ **Invisible until a seam moves `F`, and then it is a
+    // live defect**: with `expires_at` now mandatory below, a token minted at
+    // raw-wall-clock `t` on a peer whose `F` is ten years ahead is **already
+    // expired** the moment it is used, and the renewal that would fix it
+    // re-issues the same already-expired token. go measured exactly that.
+    let now_ms = entity_capability::wall_clock_ms();
+
+    // Connection grants — the §4.4 assembly, shared with the §6.5 (b)
+    // reciprocal mint (see `assemble_inbound_grants`), which also answers what
+    // lifetime the matched policy gives them (S-7 rev 10). **Assembled after
+    // `now_ms`**, because the lifetime is a function of it.
+    let InboundGrant {
+        grants,
+        expires_at: policy_expiry,
+    } = assemble_inbound_grants(shared, &grantee_hash, &remote_peer_id, now_ms).await?;
+
+    // R6 (PROPOSAL §9 rulings) — session+capability as tree entity.
+    //
+    // Granter side: I'm being dialed. After authenticating remote, I
+    // mint (or reuse, per R3a) the connection-handshake cap and record
+    // it as `minted_capability` on
+    // `/{local_peer_id}/system/peer/session/{remote_peer_id}`.
+    //
+    // Flow: probe the session path; on hit with `minted_capability`
+    // pointing to a live cap whose grants match what we'd grant now,
+    // reuse the cap entity. Otherwise mint fresh + write/update the
+    // session entity (preserving any pre-existing `held_capability`
+    // from a prior outbound dial to this peer).
+    //
+    // §9.1 R6-a (reconciliation with §7.1 #2, load-bearing):
+    // `minted_capability` is granter bookkeeping (R3a idempotency
+    // anchor), NOT a back-delivery cap. Back-direction delivery uses
+    // `deliver_token`, unchanged.
+    // v7.64 §1.4: path-segment is hex of remote's `system/peer` content_hash.
+    // -P: one slot and one rule for every handshake token this peer delivers
+    // to a remote, at either end of the handshake.
+    let cap_entity = mint_or_reuse_handshake_token(
+        shared,
+        grantee_hash,
+        remote_peer_id.as_str(),
+        remote_public_key.clone(),
+        active_format,
+        InboundGrant {
+            grants,
+            expires_at: policy_expiry,
+        },
+        now_ms,
+    )
+    .await?;
+
     crate::liveness::write_connected_status(
         shared.content_store.as_ref(),
         shared.pipeline.as_ref(),
@@ -5628,34 +5728,61 @@ async fn deliver_result(
                 .await;
             }
         }
-    } else {
-        // Local delivery: dispatch through `delivery_execute_fn`, whose ceiling
-        // is the caller's `deliver_token` — the same authority the remote branch
-        // above presents on the wire. Reading the serving handler's grant here
-        // asks the wrong principal: it makes a delivery to *the caller's* inbox
-        // depend on what the *serving* handler may reach.
-        //
-        // `capability` carries the token as §6.8 row 1's standing principal, and
-        // `included` carries its chain, so a row-1 check on this path resolves
-        // the same material the wire delivered. A D1 handler-initiated
-        // `deliver_to` carries no token: both are absent and the dispatch is
-        // unchanged.
-        let (principal, chain) = match delivery_auth {
-            Some((token, bundle)) => {
-                let mut chain: Vec<entity_entity::Entity> = bundle.into_values().collect();
-                chain.push(token.clone());
-                (Some(token), chain)
-            }
-            None => (None, Vec::new()),
+    } else if let Some((token, bundle)) = delivery_auth {
+        // ⛔ **Local delivery presents the caller's `deliver_token` to this
+        // peer's dispatch chain** (DRAFT 2 §2.4, INBOX §4.3 as replaced): a
+        // token this peer did not root, that has expired or been revoked, or
+        // that does not cover the inbox the uri resolves to is refused here, as
+        // it would be at a remote inbox's peer.
+        tracing::debug!(
+            request_id = %original_request_id,
+            deliver_uri = %deliver_to.uri,
+            deliver_operation = %deliver_to.operation,
+            "async delivery: local delivery, presenting the deliver token"
+        );
+        let resource = entity_capability::ResourceTarget {
+            targets: vec![deliver_to.uri.clone()],
+            exclude: vec![],
         };
+        match crate::local_arrival::dispatch_local_presenting(
+            &shared,
+            &format!("dlv-{}", original_request_id),
+            &deliver_to.uri,
+            &deliver_to.operation,
+            &delivery_entity,
+            Some(&resource),
+            &token,
+            &bundle,
+        )
+        .await
+        {
+            Ok(r) if r.status < 400 => tracing::debug!(
+                request_id = %original_request_id,
+                status = r.status,
+                "async delivery: inbox delivery completed"
+            ),
+            Ok(r) => tracing::warn!(
+                request_id = %original_request_id,
+                status = r.status,
+                "async delivery: the local inbox refused the delivery on arrival"
+            ),
+            Err(e) => tracing::warn!(
+                request_id = %original_request_id,
+                error = %e,
+                "async delivery: inbox delivery failed"
+            ),
+        }
+    } else {
+        // ⚠ **No deliver token: a handler-initiated `deliver_to`** (D1), the
+        // peer's own act. A wire EXECUTE naming `deliver_to` carries its token
+        // (`missing_deliver_token` otherwise), so no caller reaches this arm.
+        // It dispatches under `delivery_execute_fn` as before.
         let opts = ExecuteOptions {
             resource: Some(entity_capability::ResourceTarget {
                 targets: vec![deliver_to.uri.clone()],
                 exclude: vec![],
             }),
             request_id: Some(format!("dlv-{}", original_request_id)),
-            capability: principal,
-            included: chain,
             ..Default::default()
         };
 
@@ -6874,11 +7001,6 @@ async fn presented_credential_relaxes_peers(
     included: &HashMap<entity_hash::Hash, entity_entity::Entity>,
     target_peer: &str,
 ) -> Result<bool, entity_store::StoreError> {
-    let token = match entity_capability::CapabilityToken::from_entity(cap_entity) {
-        Ok(t) => t,
-        Err(_) => return Ok(false),
-    };
-
     // (a) The authority `granter`-roots at the TARGET peer (§3.6).
     //
     // §1.4 says *"granter resolves to the target peer's identity"*, and read at
@@ -6905,10 +7027,8 @@ async fn presented_credential_relaxes_peers(
     // is how the standing handshake credential is located, so an underivable
     // target identity yields no session candidate at all.
 
-    // (b) `grantee` resolves to the LOCAL peer's identity.
-    if token.grantee != shared.identity_hash {
-        return Ok(false);
-    }
+    // (b) `grantee` resolves to the LOCAL peer's identity — inside
+    // `entity_protocol::minted_for`, with (c) and (c2).
 
     // (c) The chain's STRUCTURE verifies: signatures, linkage, attenuation
     //     (§5.5) — and nothing about the credential's own validity.
@@ -6993,103 +7113,18 @@ async fn presented_credential_relaxes_peers(
     // direction for this arm, which exists to accept *single-sig*
     // target-minted credentials; a multi-sig one gets its own check at (c2).
     //
-    // ⛔ **EVERY CANDIDATE IS TRIED — F160, AT THE SHAPE A SIGNATURE SWEEP
-    // CANNOT SEE `[MUST]`** (post-`0.8.3.29` F160; found by asking go's
-    // question of this tree).
-    //
-    // This used to `.find()` the **first** matching `system/peer` and verify
-    // the chain under that one hash. The signature loop below it was already
-    // any-candidate, so every F159/F160 sweep this seat ran — both the
-    // locator grep and `signature_lookup_sites.rs` — read it as clean. **The
-    // selection was one step ABOVE the verify.**
-    //
-    // The attack: `bundle` is a `BTreeMap<Hash, _>` and the wire's `included`
-    // is merged into it four statements up, so an on-path party or the far
-    // side plants a second `system/peer` carrying the **same `public_key` and
-    // `key_type`** plus one extra data member. It derives to the same
-    // `peer_id` — `canonical_peer_id()` reads the key, not the whole entity —
-    // under a **different content hash**. Grind that hash below the honest
-    // one and `.find()` returns the decoy; M6 compares the decoy's hash
-    // against an `audience` naming the honest one, the chain fails, and a
-    // correctly-minted target-issued credential is **refused every time**.
-    // Content-hash order is fixed, so this is deterministic here, not a coin
-    // flip (`AGENTS.md`'s note on why go's *"about half the time"* is the
-    // wrong calibration for this tree).
-    //
-    // ⚠ **Only the attack's answer changes, which is why nothing went red.**
-    // A legitimate bundle carries one `system/peer` per peer, so `.find()` and
-    // `.any()` agree on every honest input and every existing row passes under
-    // both.
-    let target_identities: Vec<entity_hash::Hash> = bundle
-        .values()
-        .filter(|e| e.entity_type == entity_types::TYPE_PEER)
-        .filter(|e| {
-            entity_types::PeerData::from_entity(e)
-                .ok()
-                .and_then(|p| p.canonical_peer_id())
-                .as_deref()
-                == Some(target_peer)
-        })
-        .map(|e| e.content_hash)
-        .collect();
-    // No candidate at all is the fails-closed case described above, and it is
-    // driven by the zero sentinel rather than by an early return so that the
-    // refusal still comes out of `verify_capability_chain` — one refusal site,
-    // one diagnostic.
-    let candidates = if target_identities.is_empty() {
-        vec![entity_hash::Hash::zero()]
-    } else {
-        target_identities
-    };
-    if !candidates.iter().any(|identity| {
-        entity_protocol::verify_capability_chain_structure(
-            &cap_entity.content_hash,
-            &bundle,
-            &entity_protocol::LocalPeer::new(
-                target_peer,
-                *identity,
-                entity_protocol::Issuance::TheFramePeers,
-            ),
-        )
-        .is_ok()
-    }) {
-        return Ok(false);
-    }
-
-    // (c2) §1.4 *"Root granter under multi-signature"* `[MUST]` (0.8.2.19 / E3).
-    //
-    // The root-granter rule — *"the chain's ROOT `granter` resolves to the
-    // target peer's identity"* — is undefined for a §3.6 `multi-granter`, and
-    // M3 makes multi-signature root-ONLY, so a K-of-N-rooted credential is
-    // exactly where it lands. Passing `target_peer` as the frame above does not
-    // answer it: on a multi-sig root §5.5's root-trust becomes M6, which asks
-    // whether the frame peer is *among* the signers and signed — i.e. *"the
-    // target is one constituent of the group"*. 0.8.2.19 rules that
-    // insufficient. **A K-of-N root is a GROUP's authority, and treating a
-    // constituent as the granter would let any one signer's target confer the
-    // group's grant.** The credential satisfies the check only when the target's
-    // identity IS the multi-granter, which no `system/peer` identity can be — so
-    // this is deliberate under-acceptance, stated at the code because a reader
-    // who finds M6 already passing will otherwise conclude the case is handled.
-    //
-    // Fails closed on an unwalkable chain for the same reason `is_revoked` does:
-    // "relaxes nothing" is the safe answer, and `verify_capability_chain` has
-    // already walked this chain successfully one statement up.
-    match entity_protocol::collect_authority_chain(&cap_entity.content_hash, |h| {
-        bundle.get(h).cloned()
-    }) {
-        Ok(chain) => match chain.last() {
-            Some((_, root_fields)) => {
-                if matches!(root_fields.granter, entity_capability::Granter::Multi(_)) {
-                    return Ok(false);
-                }
-            }
-            None => return Ok(false),
-        },
-        Err(_) => return Ok(false),
-    }
-
-    Ok(true)
+    // ⛔ **EVERY CANDIDATE IS TRIED** (F160), and (c2)'s single-signature root
+    // (0.8.2.19 E3): both inside the one predicate `subscribe` asks too
+    // (deliver-token DRAFT 2 §2). It decides from the bytes alone.
+    bundle
+        .entry(cap_entity.content_hash)
+        .or_insert_with(|| cap_entity.clone());
+    Ok(entity_protocol::minted_for(
+        &cap_entity.content_hash,
+        &bundle,
+        target_peer,
+        &shared.identity_hash,
+    ))
 }
 
 /// `ceiling` bounds §5.2's resource dimension for sub-dispatches made through
@@ -9269,7 +9304,7 @@ mod reentry_grant_tests {
     /// ruling is measured on the wire instead, by
     /// `test_s65_reciprocal_grant_is_the_assembled_inbound_grant`.
     fn grant_from(dialer: &IdentityKeypair, grantee: entity_hash::Hash) -> Envelope {
-        crate::remote::build_reentry_grant_envelope(
+        crate::remote::tests::build_reentry_grant_envelope(
             dialer,
             grantee,
             FMT,

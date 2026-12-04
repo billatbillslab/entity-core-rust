@@ -254,7 +254,7 @@ post-`0.8.3.25`). `is_revoked` checks **every link's** marker and reads no stora
 **every operation that revokes owes a marker write** — `revoke`, ROLE's
 unassign/exclude/re-derive, IDENTITY's cascade; all four of ours revoked by unbinding alone with
 **every role test still green**. ⚠ `revoked_by` is rev 8's, **withdrawn by rev 12** (R-14a-3). Helper:
-`entity_handler::write_revocation_marker`; gate
+`entity_handler::write_revocation_marker_async`; gate
 `every_role_revocation_path_writes_a_marker_not_only_an_unbind`. **Grep before touching a
 revocation path: an unbind with no marker write.** `AUTHORIZATION-AND-CAPABILITY.md`.
 
@@ -351,25 +351,26 @@ binding that RAN — thread `link.channel`, never a literal (a literal made `is_
 has no failing row** (our declined `tls13` printed NOT RUN for weeks, all verbs green).
 `WIRE-AND-ENCODING.md`; gates `one_write_per_frame_so_one_transport_message_per_frame`,
 `channel_binding_vectors.rs`.
-⛔ **ONE VALUE, EVERY CONSUMER — AND ONE RULE, EVERY STATEMENT.** *(Ratified: S-26's split value,
-then F167's duplicated predicate.)* S-26: a split value reached a second consumer that did not
-split it, and **a row asserting a function's RETURN VALUE cannot see one**. F167 is it
-transposed: *"the occupant verifies"* was **stated twice** (S-10's choke point and
-`core/tree`'s D-17 arm 4), we fixed one, and go's wire row failed the other. ⭐ **Every
-predicate the spec NAMES is called through one function**; a rule restated is a rule that will
-drift. Grep every consumer of a value whose meaning you change, and every **statement** of a rule
-you correct. ⚠ **A default that NARROWS breaks every consumer that leaned on it**: C's verifying
-liveness default refused quorum K-of-N statements in 2 walks, seen only by go — pass the
-consumer's own predicate (`*_with`). *Who holds F under Q* had four lookups;
-gate `holder_lookup_sites`. Gate:
-`signature_bind_sites.rs`'s `a_signer_hash_equality_is_named_and_says_which_question_it_asks` —
-⚠ **a signer-HASH equality asks *is this the same identity entity*, never *is this the same
-peer*** (§1.5's two questions).
+⛔ **ONE VALUE, EVERY CONSUMER — AND ONE RULE, EVERY STATEMENT.** *(Ratified: S-26's split value;
+F167's duplicated predicate.)* **A row asserting a function's RETURN VALUE cannot see a second
+consumer**, and a rule stated twice drifts (we fixed one, go's row failed the other). ⭐ **Every
+predicate the spec NAMES is called through one function** (`minted_for`: subscribe's provenance
+and the outbound gate). Grep every consumer of a value whose meaning you change and every
+**statement** of a rule you correct. ⚠ **A default that NARROWS breaks every consumer that leaned
+on it** — pass the consumer's own predicate (`*_with`); gate `holder_lookup_sites`. ⚠ **A
+signer-HASH equality asks *same identity entity*, never *same peer*** (§1.5); gate
+`signature_bind_sites.rs`.
+⛔ **A LOCAL ARRIVAL IS AN ARRIVAL** (DRAFT 2 §2.4): a delivery into an inbox on this
+peer — a subscription's, a `deliver_to`'s — presents its deliver token through
+`local_arrival::dispatch_local_presenting` (the §5.2 order), never under `PeerRoot` or the
+deliverer's grant; `subscribe` checks provenance and MUST NOT judge coverage. ⛔ **A tracked root
+is this peer's only if `OwnRoots` holds it** (G-24a-2): sign, serve, build on, version only
+that. Gates `a_local_delivery_presents_its_deliver_token.rs`,
+`a_peer_signs_and_serves_only_a_root_it_computed.rs`.
 ⛔ **A ROW THAT CALLS THE CHECKED FUNCTION DIRECTLY CANNOT WITNESS THE CALL SITE.** *(Candidate;
-same session, R-1.)* Two unit rows drove `hop_authorized` and stayed green when the call was
-deleted from `forward` — measuring a gate nobody must call. ⚠ **And the escape was INVISIBLE: the
-next hop refused with the same `(403, capability_denied)`**, so only *which site answered*
-discriminates. Drive the real entry point; assert something only your own site produces.
+R-1.)* Two rows drove `hop_authorized` and stayed green with the call deleted from `forward`, and
+the next hop refused with the same pair. Drive the real entry point; assert what only your site
+produces.
 ⛔ **AN ORDER IS A PASS STRUCTURE, NOT A COMMENT — AND AN ORDER ROW MUST FAIL TWO STEPS.**
 *(Ratified: §5.2's ladder, where this tree had the `handlers` check above `resolve_handler`, the
 `once` step above operation-existence, and a receive boundary that was **entry**-major so the
@@ -379,11 +380,11 @@ codes are `400`/`404` — assert the PAIR.** §5.2 = §6.5's chain: member types
 structure → signature → deadline → chain → admission → resolution → scope → validity →
 revocation → handler grant → operation-existence → `once` → the handler. Gates:
 `fold_refusal_order.rs` (wire, 12 rows), `closed_wire_wrapper.rs`'s three cause-order rows.
-⛔ **A STEP WIRED INTO ONE ROAD DOES NOT RUN ON ANOTHER.** *(Ratified, four shapes, all rows green
-as all came in by the wired road.)* Member types ran in the dispatcher, never on `authenticate`
-(D-1); §6.3 ran when invoked, not on a merge, then not on a local create (G-R09k-2); a dial's
-ingestion ran lazily, not on `connect_to` (K-27). **Name every road in — invoked, local, merge,
-handshake, each dial, boot — and row each.** `TESTING-AND-EVIDENCE.md`.
+⛔ **A STEP WIRED INTO ONE ROAD DOES NOT RUN ON ANOTHER.** *(Ratified, five shapes, all rows on the
+wired road.)* Member types: dispatch, not `authenticate` (D-1). §6.3: invoke, not merge or local
+create (G-R09k-2). Ingestion: lazy, not `connect_to` (K-27). `-L`: `write`, not the reverse write
+(A-23a-4). **Name every road in — invoked, local, merge, handshake, each dial, boot, a later
+consumer — and row each.** `TESTING-AND-EVIDENCE.md`.
 ⛔ **A MUTATION THAT DOES NOT APPLY REPORTS "PASS", WHICH READS AS "THE ROW IS VACUOUS".**
 *(Ratified.)* **Assert the mutation text was found — then require the behaviour to MOVE**, else
 you have measured your edit, not the row. `TESTING-AND-EVIDENCE.md`.

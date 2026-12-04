@@ -83,6 +83,32 @@ pub(crate) fn peer_id_from_uri(uri: &str) -> Option<String> {
 /// Classify a delivery-side `HandlerError::Internal`-shaped failure into a
 /// V7 §6.12 transport code. Mirrors `extensions/continuation::classify_transport_failure`
 /// — pattern strings track the same message shapes used by `send_execute`.
+/// ⛔ **A delivery the inbox's peer REFUSED is a failed delivery, and its
+/// marker's `{reason}` is the refusal's `code`** (§4.7: *"the `code` value from
+/// the responding handler's error appendix"*; deliver-token DRAFT 2 §2.4).
+/// Before DRAFT 2 the delivery function returned `Ok` for any answer, so a `403`
+/// was counted delivered and bound no marker.
+///
+/// [`DeliverFn`](crate::engine::DeliverFn)'s error is a [`HandlerError`], so the
+/// refusal rides as one built here and read back by [`refused_arrival`] — the
+/// text is a private format of this module, written and parsed nowhere else.
+pub fn delivery_refused(status: u32, code: &str) -> entity_handler::HandlerError {
+    entity_handler::HandlerError::Internal(format!("{REFUSED_PREFIX}{status} {code}"))
+}
+
+const REFUSED_PREFIX: &str = "delivery refused on arrival: ";
+
+/// The `(status, code)` [`delivery_refused`] wrote, or `None` for any other
+/// failure (which [`classify_transport_failure`] then names).
+pub(crate) fn refused_arrival(err_text: &str) -> Option<(u32, &str)> {
+    let rest = err_text
+        .strip_prefix("handler error: ")
+        .unwrap_or(err_text)
+        .strip_prefix(REFUSED_PREFIX)?;
+    let (status, code) = rest.split_once(' ')?;
+    Some((status.parse().ok()?, code))
+}
+
 pub(crate) fn classify_transport_failure(err_text: &str) -> &'static str {
     let lower = err_text.to_lowercase();
     if lower.contains("timed out") || lower.contains("timeout") {

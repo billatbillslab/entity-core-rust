@@ -4231,6 +4231,48 @@ impl PeerContext {
         })
     }
 
+    /// ⭐ **Remove the binding at `path` only while it is still bound to
+    /// `expected`** — [`put_cas`](Self::put_cas)'s twin for a removal
+    /// (`entity-browser-rust` B-184). A blind [`remove`](Self::remove) after a
+    /// read removes whatever landed between them; this sends `expected_hash`
+    /// on the dispatched remove, and `TreeHandler` checks it under the write
+    /// (`compare_and_remove`).
+    ///
+    /// `Ok(())` = removed. [`SdkError::Conflict`] (`409 hash_mismatch`) = the
+    /// path is bound to something else, or to nothing: **nothing was
+    /// removed**, and the caller re-reads. ⛔ A zero `expected` is refused
+    /// here without dispatching: the kernel reads zero as *expect absent*,
+    /// which never removes anything (`404` or `409`), so it is a caller bug,
+    /// not a precondition. An **owning** future ([`get`](Self::get)).
+    pub fn remove_cas(&self, path: &str, expected: Hash) -> SdkFuture<()> {
+        if expected.is_zero() {
+            return Box::pin(std::future::ready(Err(SdkError::TreeError(format!(
+                "tree remove_cas: {path}: a zero expected hash means expect-absent, which removes nothing"
+            )))));
+        }
+        let params = match build_remove_params_expecting(Some(expected)) {
+            Ok(p) => p,
+            Err(e) => return Box::pin(std::future::ready(Err(e))),
+        };
+        let path = path.to_string();
+        let generation = self.generation.clone();
+        let dispatched = self.tree_dispatch("put", params, path.clone());
+        Box::pin(async move {
+            let result = dispatched.await?;
+            match result.status {
+                200 => {
+                    generation.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }
+                status => Err(SdkError::from_handler_result(
+                    &result,
+                    format!("tree remove_cas: {}", path),
+                )
+                .unwrap_or_else(|| SdkError::TreeError(format!("unexpected status {status}")))),
+            }
+        })
+    }
+
     /// Remove binding at path — dispatched through system/tree handler.
     ///
     /// Returns `Ok(true)` if something was removed, `Ok(false)` if path wasn't
@@ -4642,15 +4684,91 @@ impl PeerContext {
     }
 
     // -- Escape hatches --
+    //
+    // ⛔ **The kernel road is opt-in, by Cargo feature.** `peer()` and
+    // `peer_shared()` hand over the whole kernel: the signing key, the raw
+    // store, the connection pool, a dispatch with no capability. Without the
+    // `kernel-access` feature they are `pub(crate)`, so a consumer that needs
+    // one names itself in its own `Cargo.toml`, where it can be counted. Every
+    // verb a consumer was found reaching the kernel for has its own method
+    // below (`start_engines`, `listen`, `serve`, `public_key_bytes`, `sign`,
+    // `disconnect`, and the owned futures of `connect_to` / `renew`); add one
+    // there rather than enabling the feature in production code.
 
-    /// Access the underlying kernel Peer directly.
+    /// Access the underlying kernel Peer directly (feature `kernel-access`).
+    #[cfg(feature = "kernel-access")]
     pub fn peer(&self) -> &Peer {
         &self.peer
     }
 
-    /// Access the cached PeerShared state.
+    /// Access the underlying kernel Peer directly (inside the SDK).
+    #[cfg(not(feature = "kernel-access"))]
+    pub(crate) fn peer(&self) -> &Peer {
+        &self.peer
+    }
+
+    /// Access the cached PeerShared state (feature `kernel-access`).
+    #[cfg(feature = "kernel-access")]
     pub fn peer_shared(&self) -> Arc<PeerShared> {
         self.shared.clone()
+    }
+
+    /// Access the cached PeerShared state (inside the SDK).
+    #[cfg(not(feature = "kernel-access"))]
+    pub(crate) fn peer_shared(&self) -> Arc<PeerShared> {
+        self.shared.clone()
+    }
+
+    // -- The kernel verbs a host needs, one method each --
+
+    /// Start this peer's kernel engines (the subscription delivery loop, the
+    /// EXTENSION-NETWORK bind) against this context's persistent shared state.
+    /// Idempotent: the kernel guards per peer. On native it spawns tokio tasks,
+    /// so call it inside a runtime context.
+    pub fn start_engines(&self) {
+        self.peer.start_engines(&self.shared);
+    }
+
+    /// Bind this peer's configured TCP listen address. Hand the listener to
+    /// [`Self::serve`]; its `socket_addr()` is the bound address.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn listen(
+        &self,
+    ) -> Result<entity_peer::transport::TcpTransportListener, entity_peer::PeerError> {
+        self.peer.listen().await
+    }
+
+    /// Run this peer's accept loop over `listener` (TCP, a `MessagePort`, an
+    /// in-memory transport) until it ends. The future owns what it needs, so it
+    /// can be spawned.
+    pub fn serve<L>(
+        &self,
+        listener: L,
+    ) -> impl std::future::Future<Output = Result<(), entity_peer::PeerError>> + 'static
+    where
+        L: entity_peer::transport::Listener + 'static,
+    {
+        let shared = self.shared.clone();
+        async move { entity_peer::server::run(listener, shared).await }
+    }
+
+    /// This peer's raw public key bytes (32 for Ed25519).
+    pub fn public_key_bytes(&self) -> Vec<u8> {
+        self.peer.keypair().public_key_bytes()
+    }
+
+    /// Sign `message` with this peer's identity key. ⚠ A raw signing primitive:
+    /// whoever holds the context can sign as the peer. It is a named method so
+    /// every caller can be found, not a road that is safe to hand to a view.
+    pub fn sign(&self, message: &[u8]) -> Vec<u8> {
+        self.peer.keypair().sign(message)
+    }
+
+    /// Drop the pooled outbound connection to `remote_peer_id`, so the next
+    /// dial handshakes fresh (adopting any grant authored since). Local and
+    /// synchronous; an absent entry is a no-op.
+    pub fn disconnect(&self, remote_peer_id: &str) {
+        self.shared.remote.remove(remote_peer_id);
     }
 
     /// Open a connection to a remote peer at `addr` and pool the
@@ -4678,24 +4796,21 @@ impl PeerContext {
     /// format; `connect_and_pool` uses `shared.config.home_hash_format`, which
     /// defaults to SHA-256 for SDK peers, so the wire advertisement is
     /// unchanged unless a consumer deliberately configured otherwise.)
-    #[cfg(not(target_arch = "wasm32"))]
-    pub async fn connect_to(&self, addr: &str) -> Result<String, SdkError> {
-        let endpoint = entity_peer::remote::connect_and_pool(&self.shared, addr)
-            .await
-            .map_err(|e| SdkError::HandlerError(format!("connect_to({addr}): {e}")))?;
-        Ok(endpoint.remote_peer_id().to_string())
-    }
-
-    /// WASM variant — same shape, no `Send` bound on the returned
-    /// future (matches the cfg-gated pattern used by every other async
-    /// method on `PeerContext`). See the native variant for why this
-    /// routes through `connect_and_pool` (the liveness/keepalive fix).
-    #[cfg(target_arch = "wasm32")]
-    pub async fn connect_to(&self, addr: &str) -> Result<String, SdkError> {
-        let endpoint = entity_peer::remote::connect_and_pool(&self.shared, addr)
-            .await
-            .map_err(|e| SdkError::HandlerError(format!("connect_to({addr}): {e}")))?;
-        Ok(endpoint.remote_peer_id().to_string())
+    ///
+    /// The future owns what it needs (no borrow of `self`), so a host holding
+    /// the context behind a `RefCell` can release the borrow before awaiting.
+    pub fn connect_to(
+        &self,
+        addr: &str,
+    ) -> impl std::future::Future<Output = Result<String, SdkError>> + 'static {
+        let shared = self.shared.clone();
+        let addr = addr.to_string();
+        async move {
+            let endpoint = entity_peer::remote::connect_and_pool(&shared, &addr)
+                .await
+                .map_err(|e| SdkError::HandlerError(format!("connect_to({addr}): {e}")))?;
+            Ok(endpoint.remote_peer_id().to_string())
+        }
     }
 
     /// ⭐ **`connect:renew`** (core §4.4) — ask the already-connected
@@ -4703,10 +4818,19 @@ impl PeerContext {
     /// present it from here on. The answer to *"they shared it after we
     /// connected"*: no re-dial, no address. Returns the renewed token's hash.
     /// See `entity_peer::remote::renew_held_grant`.
-    pub async fn renew(&self, remote_peer_id: &str) -> Result<entity_hash::Hash, SdkError> {
-        entity_peer::remote::renew_held_grant(&self.shared, remote_peer_id)
-            .await
-            .map_err(|e| SdkError::HandlerError(format!("renew({remote_peer_id}): {e}")))
+    ///
+    /// The future owns what it needs, as [`Self::connect_to`]'s does.
+    pub fn renew(
+        &self,
+        remote_peer_id: &str,
+    ) -> impl std::future::Future<Output = Result<entity_hash::Hash, SdkError>> + 'static {
+        let shared = self.shared.clone();
+        let remote_peer_id = remote_peer_id.to_string();
+        async move {
+            entity_peer::remote::renew_held_grant(&shared, &remote_peer_id)
+                .await
+                .map_err(|e| SdkError::HandlerError(format!("renew({remote_peer_id}): {e}")))
+        }
     }
 
     // -- Scoped handles --
@@ -4913,10 +5037,26 @@ pub(crate) fn build_put_params_expecting(
 
 /// Build remove params: `{"entity": null}` (null entity signals removal).
 pub(crate) fn build_remove_params() -> Result<Entity, SdkError> {
-    let params_map =
-        entity_ecf::Value::Map(vec![(entity_ecf::text("entity"), entity_ecf::Value::Null)]);
-    Entity::new("system/tree/put-request", entity_ecf::to_ecf(&params_map))
-        .map_err(|e| SdkError::TreeError(format!("build remove params: {}", e)))
+    build_remove_params_expecting(None)
+}
+
+/// [`build_remove_params`] with the `expected_hash` precondition
+/// ([`PeerContext::remove_cas`]).
+pub(crate) fn build_remove_params_expecting(
+    expected_hash: Option<Hash>,
+) -> Result<Entity, SdkError> {
+    let mut params = vec![(entity_ecf::text("entity"), entity_ecf::Value::Null)];
+    if let Some(expected) = expected_hash {
+        params.push((
+            entity_ecf::text("expected_hash"),
+            entity_ecf::Value::Bytes(expected.to_bytes()),
+        ));
+    }
+    Entity::new(
+        "system/tree/put-request",
+        entity_ecf::to_ecf(&entity_ecf::Value::Map(params)),
+    )
+    .map_err(|e| SdkError::TreeError(format!("build remove params: {}", e)))
 }
 
 /// An L0 write the tree refused, as the SDK's error with the same pair a
@@ -8794,6 +8934,73 @@ mod tests {
                 "round {round}: one binds, the rest are told 409"
             );
         }
+    }
+
+    // -- remove_cas tests (B-184) --
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn remove_cas_removes_only_what_was_read() {
+        let ctx = make_peer_context();
+        let pid = ctx.peer_id().to_string();
+        let path = format!("/{}/app/test/rm_cas", pid);
+        let (v1, _) = ctx.put(&path, make_entity("test/t", "v1")).await.unwrap();
+        let (v2, _) = ctx.put(&path, make_entity("test/t", "v2")).await.unwrap();
+        assert!(
+            matches!(
+                ctx.remove_cas(&path, v1).await,
+                Err(SdkError::Conflict { status: 409, .. })
+            ),
+            "a remove bound to v1 while v2 is bound: refused"
+        );
+        assert_eq!(
+            ctx.get(&path).await.unwrap().map(|e| e.content_hash),
+            Some(v2),
+            "the refused remove removed nothing"
+        );
+        ctx.remove_cas(&path, v2).await.unwrap();
+        assert!(
+            ctx.get(&path).await.unwrap().is_none(),
+            "bound to what it read: removed"
+        );
+        assert!(
+            matches!(
+                ctx.remove_cas(&path, v2).await,
+                Err(SdkError::Conflict { status: 409, .. })
+            ),
+            "already unbound: the precondition does not hold, 409"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn remove_cas_refuses_a_zero_hash_without_dispatching() {
+        let ctx = make_peer_context();
+        let pid = ctx.peer_id().to_string();
+        let path = format!("/{}/app/test/rm_cas_zero", pid);
+        ctx.put(&path, make_entity("test/t", "v1")).await.unwrap();
+        assert!(matches!(
+            ctx.remove_cas(&path, Hash::zero()).await,
+            Err(SdkError::TreeError(_))
+        ));
+        assert!(ctx.get(&path).await.unwrap().is_some(), "nothing removed");
+    }
+
+    #[test]
+    fn remove_cas_params_carry_the_expected_hash_and_a_plain_remove_none() {
+        let key = |p: &Entity| -> Option<Vec<u8>> {
+            let v: ciborium::Value = ciborium::from_reader(p.data.as_slice()).unwrap();
+            v.as_map()?
+                .iter()
+                .find(|(k, _)| k.as_text() == Some("expected_hash"))
+                .and_then(|(_, v)| v.as_bytes().cloned())
+        };
+        assert_eq!(key(&build_remove_params().unwrap()), None);
+        let h = Hash::compute("test/t", b"v");
+        assert_eq!(
+            key(&build_remove_params_expecting(Some(h)).unwrap()),
+            Some(h.to_bytes())
+        );
     }
 
     /// The precondition is on the wire, so the kernel is the one checking it.

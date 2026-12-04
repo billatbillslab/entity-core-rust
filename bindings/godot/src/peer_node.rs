@@ -1248,17 +1248,16 @@ impl EntityPeer {
             .expect("RuntimeRef just set above must yield a handle");
 
         let peer_id = ctx_arc.peer_id().to_string();
-        let shared = ctx_arc.peer_shared();
 
         // start_engines is sync but spawns tokio tasks internally — needs
         // an active runtime context. Enter via the handle for both
         // Owned and Borrowed variants.
         let _guard = handle.enter();
-        ctx_arc.peer().start_engines(&shared);
+        ctx_arc.start_engines();
 
         // Set up event bridge: tokio broadcast → std::sync::mpsc → _process()
         let (event_tx, event_rx) = std::sync::mpsc::channel();
-        let mut events = ctx_arc.peer().subscribe_events();
+        let mut events = ctx_arc.store().subscribe_events();
         handle.spawn(async move {
             while let Ok(evt) = events.recv().await {
                 let hash_bytes = evt.hash.to_bytes().to_vec();
@@ -1279,7 +1278,7 @@ impl EntityPeer {
         //      core/peer's `test_cross_peer_memory_connect`). server::run
         //      is generic over `impl Listener`, so the spawn shape is
         //      identical to the TCP path.
-        //   3. otherwise → TCP path via `ctx.peer().listen()` (today's
+        //   3. otherwise → TCP path via `ctx.listen()` (today's
         //      default; what every standalone test relies on).
         let addr_str = self.listen_address.to_string();
         if addr_str.is_empty() {
@@ -1324,9 +1323,9 @@ impl EntityPeer {
                         endpoint,
                         peer_id
                     );
-                    let shared_for_server = shared.clone();
+                    let serve = ctx_arc.serve(listener);
                     handle.spawn(async move {
-                        let _ = entity_peer::server::run(listener, shared_for_server).await;
+                        let _ = serve.await;
                     });
                 }
                 Err(e) => {
@@ -1342,13 +1341,12 @@ impl EntityPeer {
             // so we use spawn + std::sync::mpsc::recv instead.
             let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<String, String>>();
             let ctx_for_listen = ctx_arc.clone();
-            let shared_for_server = shared.clone();
             handle.spawn(async move {
-                match ctx_for_listen.peer().listen().await {
+                match ctx_for_listen.listen().await {
                     Ok(listener) => {
                         let bound_addr = listener.socket_addr().to_string();
                         let _ = ready_tx.send(Ok(bound_addr));
-                        let _ = entity_peer::server::run(listener, shared_for_server).await;
+                        let _ = ctx_for_listen.serve(listener).await;
                     }
                     Err(e) => {
                         let _ = ready_tx.send(Err(e.to_string()));
@@ -1445,7 +1443,7 @@ impl EntityPeer {
         let Some(ctx) = self.ctx.as_ref() else {
             return out;
         };
-        let bytes = ctx.peer().keypair().public_key_bytes();
+        let bytes = ctx.public_key_bytes();
         out.extend(bytes.iter().copied());
         out
     }
@@ -1490,7 +1488,7 @@ impl EntityPeer {
             godot_error!("EntityPeer.sign: peer not started");
             return out;
         };
-        let sig = ctx.peer().keypair().sign(&message.to_vec());
+        let sig = ctx.sign(&message.to_vec());
         out.extend(sig.iter().copied());
         out
     }
@@ -2097,7 +2095,15 @@ impl EntityPeer {
         let handler_s = handler.to_string();
         let op_s = operation.to_string();
         rt.spawn(async move {
-            let raw = match ctx.peer().execute(&handler_s, &op_s, params).await {
+            let raw = match ctx
+                .execute(
+                    handler_s,
+                    op_s,
+                    params,
+                    entity_handler::ExecuteOptions::default(),
+                )
+                .await
+            {
                 Ok(result) => OpResultRaw::Entity(Some(result.result)),
                 Err(e) => OpResultRaw::Err(e.to_string()),
             };
@@ -2536,8 +2542,12 @@ impl EntityPeer {
         let (tx, rx) = std::sync::mpsc::channel();
         handle.spawn(async move {
             let result = ctx_clone
-                .peer()
-                .execute(&handler_str, &op_str, params)
+                .execute(
+                    handler_str,
+                    op_str,
+                    params,
+                    entity_handler::ExecuteOptions::default(),
+                )
                 .await;
             let _ = tx.send(result);
         });
@@ -4373,9 +4383,9 @@ impl EntityPeer {
         ctx: &Arc<PeerContext>,
         hash: entity_hash::Hash,
     ) -> Result<Option<entity_entity::Entity>, String> {
-        let store = ctx.peer_shared().content_store.clone();
+        let ctx = ctx.clone();
         self.runtime
-            .wait_on(async move { store.load(&hash).await })
+            .wait_on(async move { ctx.store().load_by_hash(&hash).await })
             .ok_or_else(|| "no runtime, or the read was dropped".to_string())?
             .map_err(|e| format!("could not be read: {e}"))
     }

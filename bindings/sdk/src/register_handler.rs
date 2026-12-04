@@ -357,12 +357,34 @@ async fn register_handler_owned(
         let grant_path = format!("/{}/system/capability/grants/{}", pid, bare);
 
         // Collision check — both sides of the invariant.
-        let bound = index.probe(&handler_path).await.map_err(|e| {
+        //
+        // ⭐ **A previous session's registration is not a collision.** The tree
+        // is durable and a page unload never drops the `RegisteredHandler`, so
+        // a browser peer boots holding the handler entity its last session
+        // wrote, with no body behind it: every runtime handler then refused
+        // itself `409` on the second boot of any profile (entity-browser-rust
+        // `e2e-webrtc-doc-app`: the files handler never registered, the §3
+        // filter dropped its grant, every byte read was `403`). So the pattern
+        // is reclaimed when nothing is dispatchable there AND the tree holds
+        // exactly the handler entity this registration writes — which names
+        // only the interface path, so it is the same entity for the same
+        // pattern. Anything else bound there is somebody's, and still `409`.
+        let bound = index.lookup(&handler_path).await.map_err(|e| {
             internal_err(format!(
                 "{handler_path} could not be read for the collision check: {e}"
             ))
         })?;
-        if bound || registry.get(&handler_path).is_some() {
+        let ours_from_before = match bound {
+            Some(h) => {
+                build_handler_entity(&interface_rel)
+                    .map_err(internal_err)?
+                    .content_hash
+                    == h
+            }
+            None => false,
+        };
+        let live = registry.get(&handler_path).is_some();
+        if live || (bound.is_some() && !ours_from_before) {
             return Err(SdkError::Conflict {
                 status: 409,
                 code: Some("pattern_collision".into()),
@@ -793,6 +815,50 @@ mod tests {
             .register_handler(basic_spec("app/test/dup"), noop_body())
             .await
             .expect_err("duplicate should fail");
+        assert!(matches!(err, SdkError::Conflict { status: 409, .. }));
+    }
+
+    /// ⭐ **A registration a previous session left in the durable tree is
+    /// reclaimed, not refused** — the second boot of a browser profile, where
+    /// the handler entity survived and its body did not. The tree is seeded
+    /// with exactly what a registration writes and nothing is put in the
+    /// dispatch registry, which is that boot's state.
+    ///
+    /// ⛔ The control: a different entity bound at the pattern is not ours and
+    /// is still `409`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_registration_left_by_a_previous_session_is_reclaimed() {
+        let ctx = make_peer_context();
+        let pid = ctx.peer_id().to_string();
+        let index = ctx.peer().location_index().clone();
+        let store = ctx.peer().content_store().clone();
+
+        let stale = build_handler_entity("system/handler/app/test/again").unwrap();
+        let hash = store.put(stale).unwrap();
+        index.set(&format!("/{pid}/app/test/again"), hash);
+        let h = ctx
+            .register_handler(basic_spec("app/test/again"), noop_body())
+            .await
+            .expect("the previous session's own registration is reclaimed");
+        assert!(
+            ctx.peer().handler_registry().get(h.pattern()).is_some(),
+            "and the body is dispatchable again"
+        );
+
+        let other = Entity::new(
+            entity_types::TYPE_HANDLER,
+            entity_ecf::to_ecf(&Value::Map(vec![(
+                text("interface"),
+                text("system/handler/somebody/else"),
+            )])),
+        )
+        .unwrap();
+        let hash = store.put(other).unwrap();
+        index.set(&format!("/{pid}/app/test/theirs"), hash);
+        let err = ctx
+            .register_handler(basic_spec("app/test/theirs"), noop_body())
+            .await
+            .expect_err("an entity this registration did not write is a collision");
         assert!(matches!(err, SdkError::Conflict { status: 409, .. }));
     }
 

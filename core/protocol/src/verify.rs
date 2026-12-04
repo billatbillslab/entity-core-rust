@@ -2084,6 +2084,79 @@ pub fn verify_capability_chain_structure(
     Ok(record)
 }
 
+/// ⛔ **Was this credential minted BY `target_peer` FOR `grantee`?** Core §1.4
+/// PD-2 as `-I` amends it, and the provenance check of the deliver-token
+/// proposal (DRAFT 2 §2): **one predicate, every consumer.** The outbound gate
+/// asks it of a credential it relaxes Dimension 4 on; `subscribe` asks it of
+/// a deliver token for the peer its delivery uri names. go's is
+/// `capability.MintedFor`, shared the same way.
+///
+/// All three parts are decided from the bytes alone:
+/// - the leaf `grantee` is `grantee` (an identity-entity hash: *is this the
+///   same identity entity*, §1.5's second question, which is what both callers
+///   hold);
+/// - the chain's **structure** verifies in `target_peer`'s frame — §5.5 root
+///   trust there is *"the single-sig root's granter is the frame peer"*;
+/// - the root is single-signature. A K-of-N root is a group's authority, and
+///   one constituent being the target does not make the target its granter
+///   (0.8.2.19 E3), so it is refused here deliberately.
+///
+/// ⚠ **No clock, no markers, no record.** Validity, revocation and the -K
+/// issuance record are the target's, judged on arrival (`-I` §7); a caller
+/// that reads them here judges an input it may not hold.
+///
+/// ⚠ **Every `system/peer` in `bundle` deriving to `target_peer` is a
+/// candidate** (F160: a selection above the verify is the denial a sender
+/// picks). None is the zero sentinel, which fails root trust.
+pub fn minted_for(
+    capability_hash: &Hash,
+    bundle: &BTreeMap<Hash, Entity>,
+    target_peer: &str,
+    grantee: &Hash,
+) -> bool {
+    let Some(leaf) = bundle
+        .get(capability_hash)
+        .and_then(|e| CapabilityToken::from_entity(e).ok())
+    else {
+        return false;
+    };
+    if &leaf.grantee != grantee {
+        return false;
+    }
+    let mut candidates: Vec<Hash> = bundle
+        .values()
+        .filter(|e| e.entity_type == TYPE_PEER)
+        .filter(|e| {
+            PeerData::from_entity(e)
+                .ok()
+                .and_then(|p| p.canonical_peer_id())
+                .as_deref()
+                == Some(target_peer)
+        })
+        .map(|e| e.content_hash)
+        .collect();
+    if candidates.is_empty() {
+        candidates.push(Hash::zero());
+    }
+    if !candidates.iter().any(|identity| {
+        verify_capability_chain_structure(
+            capability_hash,
+            bundle,
+            &LocalPeer::new(target_peer, *identity, Issuance::TheFramePeers),
+        )
+        .is_ok()
+    }) {
+        return false;
+    }
+    match collect_authority_chain(capability_hash, |h| bundle.get(h).cloned()) {
+        Ok(chain) => matches!(
+            chain.last(),
+            Some((_, root)) if !matches!(root.granter, Granter::Multi(_))
+        ),
+        Err(_) => false,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // EXECUTE field decoding
 // ---------------------------------------------------------------------------

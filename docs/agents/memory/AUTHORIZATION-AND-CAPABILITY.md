@@ -2062,12 +2062,41 @@ off → supplied + wrong-type red; bound arm off → bound row red; ceiling swap
 `check_caller_path_under` in `admit_content_leaf` off → both exclusion rows red (and CONTENT's two); chunk loop off →
 3 red; chunk type check off → `200` with a garbage file; blob type check (both halves) off → `404`.
 `handler_ops.rs`' dedup and streaming rows were re-taken to carry the blob, K-59's to ingest it first (with a `200`
-control). **Not built (residue):** §5.2–§5.3 reverse write follows `file.content` from a caller-written file
-entity under the handler's grant — A-67 §2 lists it as carried by LOCAL-FILES' v1.6 proposal, not this release.
+control). ~~**Not built (residue):** the reverse write~~ — **it was a hole, and our §3.3 classing it *after* read
+arch's §15.7 table correctly while the table was wrong**: built 2026-11-23, next entry.
 **QUERY §4.1 (checked, nothing owed):** every candidate comes from an index row keyed by a binding path
 (`indexing::maintain` from the hook's `event.path` and `rebuild`'s `scan_all`), and `path_is_storable` refuses
 `""` at every backend, so `filter_by_capability`'s pathless `content_store` arm is unreachable. **If an indexer
 ever adds a store-only row, that arm becomes a by-hash read: delete it in the same edit.**
+
+## ⛔ A consumer that runs AFTER the request judges the WRITER, resolved when the write was made (binding-admission Amendment 4 §16.1, 2026-11-23)
+
+**Mechanism.** DOMAIN-LOCAL-FILES §5.2–§5.3: a `system/tree:put` of a `local/files/file` under a mapped prefix made
+`reverse_write_file` `load` `data.content` and write it to disk, so a `put` grant there was a read of the whole
+store: §15.5's hole by another road (arch A-23a-4; go `312266df`). **The rule is the content-mode `write`'s (entry
+above), for the principal whose write placed the binding.** But the consumer runs off the Phase-2 broadcast after
+the request returned, and the event carried only capability HASHES. **A carried capability and a carried supply
+are persisted nowhere** (*carrying persists nothing*), so nothing can be re-resolved later.
+
+**Built.** `TreeHandler::build_execution_context` puts `entity_handler::WriterSnapshot::of(ctx)` (principal,
+granter frame RESOLVED NOW, `peer_root`, `included`) on `ExecutionContext::writer`. It is an opaque
+`entity_store::WriterAuthority`, because the store sits below `entity-capability`. `Attribution::to_consumer`
+**takes it for every Phase-1 consumer**, so a hook's own write carries none. The reverse write calls
+`admit_content_blob(Admitted::Writer(..))`: ONE body for both roads. Its leaf check is
+`admit_content_leaf_for_writer`, which shares `admit_leaf` with `admit_content_leaf`. Row 1 shares `row1_check`,
+and supply shares `supplied_in`. **No writer → nothing written.** A writer with no principal that is not the
+peer admits nothing bound. That is narrower than §16.4's own-grant reading, which arch puts after the tag. A REVISION
+write sets `writer: None`. Gate `extensions/local-files/tests/a_tree_write_names_a_hash.rs`, 7 rows on the real
+road (`tree:put` → pipeline → broadcast → consumer). ⭐ **A refusal is an ABSENCE on disk, so every refusal row
+ends with a BARRIER**: a supplied write to a fresh path that the one consumer loop handles after it. Mutations, each
+text found once: not-admitted return dropped → 4 red. No-writer skip → 2. Writer leaf check off → 2. Supply
+unfiltered → mis-key row. Supply `None` → all 7. Chunk bound check deleted → chunk row only. Consumer keeps the writer
+→ hook row. Tree sets no writer → all 7. ⚠ **The first mis-key row refused under EITHER rule** (a chunk filed
+under the blob's key is wrong-type anyway). The attack that needs the filter is a FORGED blob under the real key:
+it persists under its own hash, and the reassembly then reads the REAL held blob.
+
+**Not built:** §16.1's own-record arm (copying a file within a root needs the blob supplied or bound); the v1.6
+remote fetch.
 
 ## ⛔ A stored record a `put` can write is not authority — the boot road re-decides it, and the fixtures were the attack
 

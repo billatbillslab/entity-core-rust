@@ -405,6 +405,12 @@ before and after and put the floor in the gate.
   half of the frame defect on the first run. Same for `assert!` rows — the §3.1 sender test's row 2
   needed a **second run with row 1 neutered** before "row 2 reddens" was a claim rather than a hope.
 
+
+*(2026-11-24.)* R-23a-2 (b) was "COMPUTE `install` stores a re-encoded grant", and storing it as
+presented read as the fix. go's C1 rows (`v38`/`v310`/`v314`) were re-run against the tip and
+moved not at all: the dispatch path presented a SECOND re-encoding of the same token. **Re-run the
+row that named the defect before calling it fixed.** `CONFORMANCE-GATES.md` has the A/B recipe.
+
 ## A fixture an AUTHORIZATION FILTER drops makes the row pass for a reason unrelated to its subject
 
 - ⛔ **§3's advertisement filter reaches test fixtures, and a filtered policy
@@ -1268,7 +1274,15 @@ answered:
 
 ---
 
-## A mid-file `#[cfg(test)]` blinds every scanner that truncates at the first one
+## ⛔ A mid-file `#[cfg(test)]` blinds every scanner that truncates at the first one
+
+*(Ratified 2026-11-24: the second instance, in a different shape — a test-only FUNCTION, not a
+module. -P moved the §6.5 reciprocal mint out of `core/peer/src/remote.rs` and left its fresh-mint
+builder behind under `#[cfg(test)]`, beside production code. Both pinned-count gates
+(`mint_site_authority.rs`, `issuance_record_sites.rs`) then read the deliver-token mint below it as
+GONE. The builder now lives in the file's `mod tests`.)* **Rule: test-only code goes in the
+file's test module, never `#[cfg(test)]` beside production code.** Enforcement: the pinned-count
+scanners, which fail loudly on exactly this — a search-only scanner would have reported clean.
 
 **Symptom.** A pinned-count gate reports that a site in an unrelated file *"vanished"*, after an
 edit that added only a test.
@@ -1289,6 +1303,23 @@ silent blinding into a build failure — a scanner that merely *searched* would 
 clean and been wrong about three dozen sites.
 
 **Provenance.** post-`0.8.3.29` DRAFT 1 build, 2026-10-19.
+
+---
+
+## Four rows of one round passed with their guard off, each for a reason only the mutation showed (2026-11-24)
+
+*(Instances of the ratified mutation rule — `AGENTS.md`'s *"assert the mutation text was found,
+then require the behaviour to MOVE"*. Deliver-token DRAFT 2, -P, G-24a-2 and the §4.7 marker
+loop, one session; every row below was green with its fix reverted until re-rigged.)*
+
+| row | why it passed with the guard off | re-rig |
+|---|---|---|
+| `a_token_whose_leaf_grantee_is_not_the_publisher_is_refused` | the other grantee's `system/peer` was not in `included`, so the chain did not ASSEMBLE and provenance refused on that | carry the identity; only the grantee differs |
+| `a_head_this_peer_did_not_sign_is_not_served_or_chained_from` | (1) the forged head's `root_hash` was the secret itself, no trie node, so a closure walk reaches nothing under either rule; (2) under the universal prefix a write at the head path moves the tracked root and the publisher REPLACES the head in the same cascade — even a direct `set`, because `shared.location_index` notifies | a trie node naming the secret; track `app/`, not `/` |
+| `the_engines_own_lost_marker_notifies_no_subscription` | (1) the token did not decode, so the engine ended the subscription with a sync marker and never reached the deliverer; (2) the row counted MARKERS: a second identical marker re-binds the same path and fires nothing, so the count stays 1 while the loop ran | a token that decodes; assert the DELIVERIES (measured: 2 before the fix) |
+
+⭐ **Each was green for a reason one step away from its subject.** The discriminator was the
+same every time: break the guard and look at what still refuses.
 
 ---
 
@@ -1442,7 +1473,11 @@ on, and pair it with the negative that differs by exactly that signature
 (`recognition_refuses_an_unsigned_{agent,controller}_cert`). *(Second instance, 2026-11-07: the
 `rz_level2` fixtures armed unsigned principals, and the moment a standing capability had to
 verify, both positive controls refused for the wrong reason. They now sign and keep at the
-pointer.)* **Enforcement:**
+pointer.)* *(Third, 2026-11-24, deliver-token DRAFT 2: while a same-peer delivery presented no
+token, nothing checked what any producer minted. The day an arrival checked it, the SDK's token
+named `system/inbox` for a handler at `system/sdk/subs/{id}` and travelled without its signature,
+and 18 fixture rows here — py counted 33 of its own — held tokens rooted at the wrong peer. **A
+shortcut that never checked hides every producer it never checked.**)* **Enforcement:**
 `core/handler/tests/liveness_is_not_validity.rs` fails any reader that keeps a live statement
 without verifying it, and the row pairs in `extensions/{identity,role}/src/tests.rs` move under
 the plant of removing each verify (measured 2026-11-02).

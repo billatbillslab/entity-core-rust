@@ -12,8 +12,11 @@ use entity_crypto::Keypair;
 use entity_entity::Entity;
 use entity_hash::Hash;
 #[cfg(feature = "native-ws")]
+#[cfg(all(feature = "native-ws", feature = "kernel-access"))]
 use entity_peer::Peer;
-use entity_peer::{PeerConfig, PeerShared};
+use entity_peer::PeerConfig;
+#[cfg(feature = "kernel-access")]
+use entity_peer::PeerShared;
 use entity_store::LocationEntry;
 
 use crate::sdk::{EntitySDK, PeerContext, PeerMetadata, QueryResults, SdkError};
@@ -371,13 +374,16 @@ impl PeerManager {
             .unwrap_or_else(|| self.sdk.default_peer())
     }
 
-    /// Direct access to a kernel Peer by ID.
-    #[cfg(feature = "native-ws")]
+    /// Direct access to a kernel Peer by ID. ⛔ The kernel road: feature
+    /// `kernel-access`, as [`PeerContext::peer`].
+    #[cfg(all(feature = "native-ws", feature = "kernel-access"))]
     pub fn peer(&self, peer_id: &str) -> Option<&Peer> {
         self.sdk.peer(peer_id).map(|ctx| ctx.peer())
     }
 
     /// Get the shared state for a peer (created once, reused for all operations).
+    /// ⛔ The kernel road: feature `kernel-access`, as [`PeerContext::peer_shared`].
+    #[cfg(feature = "kernel-access")]
     pub fn peer_shared(&self, peer_id: &str) -> Option<Arc<PeerShared>> {
         self.sdk.peer(peer_id).map(|ctx| ctx.peer_shared())
     }
