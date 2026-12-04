@@ -1254,7 +1254,9 @@ impl PeerContextBuilder {
     /// go through [`PeerContext::register_handler`].
     ///
     /// Forwarded verbatim to `PeerBuilder::handler`: registered after the core
-    /// handlers and before extensions, in the order added here.
+    /// handlers and before extensions, in the order added here. `pattern()`
+    /// may be bare (`app/echo`) or qualified with this peer; any other prefix
+    /// refuses the build.
     ///
     /// ⛔ **If the handler must be reachable by a remote peer, it needs its
     /// admission grant too** — pass that to
@@ -3046,9 +3048,9 @@ impl EntitySDKBuilder {
     }
 
     /// Register a custom handler on the default peer. Forwarded to
-    /// [`PeerContextBuilder::handler`] — read that doc before using it: the
-    /// pattern must be **peer-qualified** or the registry never answers for
-    /// it.
+    /// [`PeerContextBuilder::handler`]. `pattern()` may be bare or qualified
+    /// with this peer; any other prefix refuses the build
+    /// (`PeerBuilder::handler`).
     pub fn handler(mut self, handler: Arc<dyn entity_handler::Handler>) -> Self {
         self.custom_handlers.push(handler);
         self
@@ -5048,10 +5050,13 @@ impl PeerContext {
     // ALREADY starts it** (`core/peer/src/lib.rs`, the `DOMAIN-LOCAL-FILES §5
     // reverse write` block, unconditional under `local-files` + non-wasm). So
     // **tree → disk is live on any peer with the feature on the moment
-    // [`Self::start_engines`] is called** — and `local-files` is in
-    // `entity-peer`'s DEFAULT set, so a consumer that never named the feature
-    // has it. A verb here would have been a second road to a loop already
-    // running, i.e. two reverse writers on one handler.
+    // [`Self::start_engines`] is called. ⚠ This crate takes `entity-peer` with
+    // `default-features = false`, so that is a consumer naming `local-files`
+    // here — OR any other crate in its build taking `entity-peer`'s default set
+    // (which carries `local-files`): Cargo unifies the feature, and the reverse
+    // write then runs while the two verbs above stay compiled out. A verb here
+    // would have been a second road to a loop already running, i.e. two
+    // reverse writers on one handler.
     //
     // What is NOT automatic is the other direction: [`Self::start_local_watcher`]
     // (disk → tree) is per-root and opt-in, because watching costs inotify

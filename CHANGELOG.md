@@ -16,7 +16,7 @@ Development lands on `dev`; `master` carries the last release.
 This section is the net change from `0.10.0` to the next release. Each item is stated once, in its final
 form. An item whose effect was later undone is not listed.
 
-The release is built to `ENTITY-CORE-PROTOCOL` 0.8.3.33 and `EXTENSION-ROLE` 2.9. **It does not
+The release is built to `ENTITY-CORE-PROTOCOL` 0.8.3.33 (with its post-0.8.3.33 proposals through 0.8.3.40, which removes `once`) and `EXTENSION-ROLE` 2.9. **It does not
 interoperate with 0.10.0 on the wire**: the connection handshake changed (see
 [Session and handshake](#session-and-handshake)).
 
@@ -241,8 +241,8 @@ later:
   `400 invalid_request`). New variant `ProtocolError::UnsupportedHashType`.
 - The refusal order is structure, then `protocols`, then `hash_formats`, then key types. An input failing
   several now gets the first of these.
-- A connect EXECUTE carrying `author`, `capability`, `audience`, `expires_at` or `once: true` is
-  `400 invalid_request`. This peer sends its own connect operations (including `ping`) bare.
+- A connect EXECUTE carrying `author`, `capability`, `audience` or `expires_at` is
+  `400 invalid_request`; any other member is ignored, `once` included. This peer sends its own connect operations (including `ping`) bare.
 
 **Breaking: yes.** `TcpProfileData` and `HttpProfileData` gain a public `channel` field (§3.13), so a
 struct literal needs it.
@@ -279,10 +279,23 @@ struct literal needs it.
 
 #### Fixed
 
+- **Concurrent handshakes for one identity leave one live token.** Recording a fresh handshake token
+  revokes the one it replaces in the same step (core `PROPOSAL-POST-0.8.3.39-B` B1): the session record
+  naming the live token is now read, revoked against, written and committed under one per-record lock,
+  so two `authenticate` exchanges racing no longer both keep their tokens. Evidence: entity-core-go's
+  `security.handshake_tokens_from_concurrent_authenticates_leave_one_live`, PASS 10 of 10.
 - **A dispatch refused before sending no longer drops a live connection.** New variant
   `PeerError::NoOriginatingAuthority`. A dispatch over a connection holding no authority granted by the
   remote failed as a `ConnectionError`, so the peer evicted the connection and marked the remote
   `suspect`. The connection and the remote's liveness are now left alone. **Breaking: yes.**
+- **A dial into a counterpart that stops answering ends.** Opening a connection — the transport connect
+  and the handshake over it — now completes or fails within `remote::DEFAULT_ESTABLISH_TIMEOUT` (10 s,
+  new), on every road that dials: a dispatch's lazy dial, `connect_to`, the handshake after a traversal,
+  and `perform_connect*`. Before, a counterpart that accepted the connection and never answered held the
+  dial forever, and every later dispatch to that peer waited behind it on the per-peer dial gate. A
+  dispatch queued behind a dial that fails now fails with it, rather than starting a dial of its own; a
+  dispatch that arrives after the failure dials again. The error is the existing
+  `PeerError::ConnectionError`.
 - **A frame is written in one call**, so it is one transport message. Each frame used to cross as two, the
   first carrying only the length prefix. Receive behaviour is unchanged.
 
@@ -293,14 +306,14 @@ struct literal needs it.
 **Breaking: yes.** Requests (§4.2a, §5.2):
 - **An EXECUTE carrying `author` must carry `audience`**, and a peer refuses one that does not name it:
   `400 invalid_request`, at the address gate. Absent is refused the same as foreign. This peer now emits
-  `audience` on every authored EXECUTE. `ExecuteFields` gains `audience`, `expires_at` and `once`.
+  `audience` on every authored EXECUTE. `ExecuteFields` gains `audience` and `expires_at`.
   `entity_peer::remote::build_authenticated_execute` takes a required `audience: &str` after `uri`.
 - **A session carries any authored request**, verified on its own signature, `audience` and capability
   chain, whoever sent it.
 - **An unprotected request must carry `expires_at`.** Over a binding that is not secure, an authored
   request without one is refused at the structure step. **An expired request is `403 request_expired`**,
   checked right after the signature. New variant `ProtocolError::RequestExpired`.
-- **`once: true` on a peer that does not offer it is `501 once_unsupported`**, after operation-existence.
+- **`once` is not a core member** (0.8.3.40): on any EXECUTE it is an unknown member and is ignored.
 - `request_id` is 16 random bytes per call (it was a per-connection counter that restarted).
 
 **Breaking: yes.** Responses (§3a, §3.3):
@@ -339,7 +352,7 @@ struct literal needs it.
   `audience`, `targets: []`, `request_id: ""`, or a `params` whose hash does not bind is refused. Only
   §3.2's members are judged; an extension's member is never a core `400`.
 - **The order is §5.2's:** resource admission (`400 invalid_path`), then handler resolution (`404`), then
-  scope (`403`). The `once` step runs after operation-existence.
+  scope (`403`); operation-existence (`501 unsupported_operation`) is the last step before the handler.
 - **Resource admission** is `400 invalid_path` (was `400 invalid_resource_path`). It covers `exclude` too,
   tests §1.4's rules on the normalized entry, and refuses C0 control characters and DEL in a path (not
   C1). `entity:///x` is `400 invalid_path`. The scheme is not a path segment: `entity://{peer}/x` is
@@ -533,6 +546,12 @@ past `expires_at` plus its clock-skew allowance, at start and every ten minutes;
   - The subscription engine's own `lost` markers notify no subscription. A subscription whose pattern
     covered `system/runtime/chain-errors/lost/` was notified of each marker, and a failing delivery of that
     notification bound another.
+
+  - **The subscriber's stored capability is checked live at every delivery** (A-67 DRAFT 3 Amendment 1
+    §13.1). A subscriber whose capability was revoked, has expired, or whose root's issuance record is gone
+    is delivered nothing more: the subscription ends, and its `lost` marker's `{reason}` is the failed
+    check's code (`capability_revoked`, …). A notification still queued for a subscription that has ended
+    is dropped. A reader whose share was taken back used to keep receiving every edit, payloads included.
 
   `SubscriptionHandler::with_local_identity` is added, and a handler built without it refuses every
   `subscribe`. `entity_protocol::minted_for` is added: the provenance test, shared with the outbound
@@ -1149,6 +1168,16 @@ handler or installing a subgraph admits no node by itself.
 
 #### Fixed
 
+- **A merge applies a strategy only to a path both sides changed.** A path only one side changed takes
+  that side's change, whatever the strategy, as `EXTENSION-REVISION` §4.4.4 classifies it. Before, two
+  real entities at one path went straight to the strategy: under `keep-both` (the FILES default) an
+  edit on one side, merged with any change on the other, put the old bytes back at the path and moved
+  the edit to `{path}.keep-both-…`; `source-wins`/`target-wins` could drop a one-sided edit; `manual`,
+  `lww` and `handler` raised a conflict nobody made.
+- **A merge of two versions with one root now converges on one head.** The head moves to the larger
+  of the two version hashes, as `EXTENSION-REVISION` §4.4.4's content-identity tie-break says; it used to
+  answer `converged_identical` and leave each side's head where it was, so members that reached the same
+  folder by different histories kept different heads indefinitely.
 - `pull` keeps asking `fetch-entities` while each round receives something, instead of stopping after 32
   rounds, so a remote that answers in parts no longer fails a large pull with `502 remote_fetch_failed`.
   An entity the remote lists as `too_large` (larger by itself than the connection's frame budget) ends
@@ -1162,6 +1191,14 @@ handler or installing a subgraph admits no node by itself.
 - Retention: a hold begun before a bind survives a concurrent write at the path, and a bind the index
   refused releases it.
 - `local/files` unbinds a deleted file only when the root is present and readable and the file is not found.
+- **A pulled file reaches a mounted directory.** Every working-tree write a revision operation makes
+  (`pull`, `merge`, `checkout`, `revert`, `resolve`) names its caller as the writer, which is the
+  principal a LOCAL-FILES reverse write admits the bytes for. They named none, so a folder pulled into a
+  mount never reached disk.
+- **A prefix configured for auto-version keeps versioning.** A config load that was waiting on the store
+  while a `system/revision:config` set landed wrote its older listing back, and the new prefix minted no
+  version until the next config change. The listing is now kept only if nothing invalidated it during the
+  load, and a config write invalidates again when it commits.
 
 - **REVISION config CAS conflicts name no current hash.** `config` set and delete (`409 config/concurrent-modification`) and `merge-config` (`409 stale_expected_hash`) answered `expected …, actual <hash>`, disclosing the bound value to a caller that may only write it. The status/code pairs are unchanged; a caller that may `get` the path asks `system/tree:get`.
 
@@ -1248,6 +1285,18 @@ handler or installing a subgraph admits no node by itself.
   `value_to_u64` are re-exported at the crate root.
 - The worker protocol is version 16: `ContentGet`, `ContentHas`, `ContentPut`, `MemoryStats` and
   `RenewPeer` requests.
+- **Composing an extension through the SDK.** `PeerContextBuilder` and `EntitySDKBuilder` gain
+  `handler()` (an extension's own `dyn Handler`, which has no `HandlerSpec`/`HandlerBody` form) and
+  `with_seed_policy()` (its admission grant; accumulates across calls). `EntitySDKBuilder::sqlite()` makes
+  the SDK's *default* peer durable on native, which no constructor could do before.
+  `PeerManager::from_sdk(sdk, connector_override)` manages an `EntitySDK` the caller built; it is the one
+  road to a durable native default peer, and there is no per-combination constructor beside it.
+- `PeerContext::add_local_root` and `PeerContext::start_local_watcher` (feature `local-files`, native):
+  mount a directory, and watch it disk → tree. Tree → disk needs no verb: `start_engines` already runs it
+  wherever `entity-peer/local-files` is compiled in.
+- `entity_sdk::build_put_params` is public, for a `put` at another peer's tree.
+- A subscription cancel that is refused, fails or is never sent (no runtime) is logged at `warn`; the raw
+  handle reads the cancel's answer instead of discarding it.
 
 ### EXTENSION-DURABILITY removed
 
@@ -1280,8 +1329,8 @@ the `409` on a replayed durable request and the `412` are gone, and nothing is p
   `system/durability-advertisement`.
 - **Changed:** `system/peer/inbox-relay` (`inbox?`, `carried_horizon_ms?`), `system/signature` (no
   `algorithm`), `system/quorum/verify-result` (`reason?`), the connect
-  types (session proof `channel` and `declarations` required, `once_max_ms`),
-  `system/protocol/execute` (`audience`, `expires_at`, `once`; no `durability_request`),
+  types (session proof `channel` and `declarations` required),
+  `system/protocol/execute` (`audience`, `expires_at`; no `durability_request`),
   `system/subscription` (`subscriber_capability?`, `disclosure?`), and
   `system/subscription/notification` (`uri` is optional).
 - **Changed at a SHA-384 home format only:** the five built-ins that carry inline field
@@ -1515,6 +1564,13 @@ been true at this seat. Pass 1 **1611 · 1601P · 10W · 0F · 0S**; pass 1b **7
 
 ### Fixed
 
+- **A custom handler with a bare pattern is dispatchable.** `PeerBuilder::handler` (and the SDK builders'
+  `handler()`, which forward to it) registered `pattern()` verbatim, while its manifest was written at
+  `/{peer_id}/{pattern}` and resolution asks the registry at that qualified prefix. A bare `app/echo` was
+  therefore never found, and every dispatch to it was refused `501 unsupported_operation` as a
+  tree-only handler with no runnable body. A bare pattern and one qualified with this peer now both
+  register at the qualified key (`HandlerRegistry::register_at`, new). **A pattern qualified with another
+  peer, or absolute under no peer, now refuses `build()`**; before, it built and could never be reached.
 - **Hashes a peer authors or checks follow its format, not SHA-256.** On a SHA-384 home format, a
   substitute-source fetch is checked under the format of the hash it was asked for (it could never
   match before, so every fetch was discarded), and the `202` acknowledgement's null result is hashed

@@ -1542,7 +1542,21 @@ impl HandlerRegistry {
     /// Register a handler at its pattern.
     pub fn register(&self, handler: Arc<dyn Handler>) {
         let pattern = handler.pattern().to_string();
-        self.handlers.write().unwrap().insert(pattern, handler);
+        self.register_at(pattern, handler);
+    }
+
+    /// Register a handler under `pattern`, which may differ from
+    /// `handler.pattern()`.
+    ///
+    /// Resolution looks the registry up at the fully-qualified prefixes it
+    /// walks the tree at (`/{peer_id}/…`), so a caller holding a handler whose
+    /// `pattern()` is bare qualifies it here rather than registering a key
+    /// nothing asks for (BR-26d-1; `PeerBuilder`'s custom-handler arm).
+    pub fn register_at(&self, pattern: impl Into<String>, handler: Arc<dyn Handler>) {
+        self.handlers
+            .write()
+            .unwrap()
+            .insert(pattern.into(), handler);
     }
 
     /// Unregister a handler by pattern.

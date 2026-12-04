@@ -13,12 +13,12 @@
 //! ⛔ **THE ROWS HERE DRIVE AN INPUT THAT FAILS TWO STEPS**, which is the whole
 //! discipline of an order file (`fold_refusal_order.rs`'s margin, and go's note
 //! that *"an order row has to drive the input a wrongly placed earlier check
-//! would refuse"*). A frame with a **mistyped `once`** is `400 invalid_request`
+//! would refuse"*). A frame with a **mistyped `audience`** is `400 invalid_request`
 //! at member types; on a closing session it must be `503 session_closing`
 //! instead. A row that drove a well-formed frame would pass with the closing
 //! step anywhere in the ladder.
 //!
-//! ⚠ **`once` rather than `uri`, for `fold_refusal_order.rs`'s reason:** a
+//! ⚠ **`audience` rather than `uri`, for `fold_refusal_order.rs`'s reason:** a
 //! malformed `uri` and a foreign `uri` are both `400 invalid_request`, so the
 //! two steps would be indistinguishable. Here the codes differ at every step.
 //!
@@ -129,17 +129,19 @@ async fn drive(link: &Linked, request_id: &str, envelope: entity_entity::Envelop
     }
 }
 
-/// An EXECUTE with no `author` and a `once` of the caller's choosing.
+/// An EXECUTE with no `author` and an `audience` of the caller's choosing.
+/// (It was a mistyped `once` until `once` left the core at `0.8.3.40`, when it
+/// became an unknown member that member types ignores.)
 /// Hand-built because no builder in this tree can express a malformed member —
 /// which is the enforcement point working, not an inconvenience.
-fn unauthored_execute_with_once(
+fn unauthored_execute_with_audience(
     uri: &str,
     request_id: &str,
-    once: entity_ecf::Value,
+    audience: entity_ecf::Value,
 ) -> entity_entity::Envelope {
     let data = entity_wire::cbor_map_set_raw(
         &entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-            (entity_ecf::text("once"), once),
+            (entity_ecf::text("audience"), audience),
             (entity_ecf::text("operation"), entity_ecf::text("get")),
             (entity_ecf::text("request_id"), entity_ecf::text(request_id)),
             (entity_ecf::text("uri"), entity_ecf::text(uri)),
@@ -179,14 +181,14 @@ async fn session_closing_is_above_member_types_and_the_same_frame_moves() {
         drive(
             &link,
             "clo-open",
-            unauthored_execute_with_once(&uri, "clo-open", entity_ecf::text("yes")),
+            unauthored_execute_with_audience(&uri, "clo-open", entity_ecf::integer(5)),
         )
         .await,
         Answer::Refused {
             status: 400,
             code: "invalid_request".to_string()
         },
-        "control: on an OPEN session a mistyped `once` is member types' 400 — which is \
+        "control: on an OPEN session a mistyped `audience` is member types' 400 — which is \
          the step the closing refusal has to beat"
     );
 
@@ -208,7 +210,7 @@ async fn session_closing_is_above_member_types_and_the_same_frame_moves() {
         drive(
             &link,
             "clo-closing",
-            unauthored_execute_with_once(&uri, "clo-closing", entity_ecf::text("yes")),
+            unauthored_execute_with_audience(&uri, "clo-closing", entity_ecf::integer(5)),
         )
         .await,
         Answer::Refused {

@@ -39,18 +39,14 @@
 //! ```text
 //! address gate (400) → STRUCTURE (400) → signature (401) → THE AUTHOR'S
 //! DEADLINE (403 request_expired) → chain → scope → validity → revocation →
-//! … every refusal before the handler … → THE `once` STEP (501/409/503) →
-//! the handler
+//! … every refusal before the handler … → the handler
 //! ```
 //!
 //! ⛔ **The deadline comes AFTER the signature** because `expires_at` is the
 //! author's only once the signature says the author wrote it: *"a request that
 //! is both forged and expired is a forgery first."*
 //!
-//! ⛔ **The `once` step comes LAST**, after every refusal that could stop the
-//! handler: §3.3 makes every `501` reachable only after `check_permission`, and
-//! a record written for a request that is then refused would make a later `409`
-//! say *"it was admitted"* when it was not.
+//! (§4.2b's `once` step, which came last, left the core at `0.8.3.40`.)
 //!
 //! ⚠ **Structure needs no signature to judge**, so it is first — and that is
 //! what lets *"an unprotected request with no `expires_at`"* be one code at
@@ -220,89 +216,6 @@ pub fn deadline_refusal(
     ))
 }
 
-/// **§6's structural refusals for `once`**, which sit with §3's other structure
-/// refusals — before the signature and before the capability.
-///
-/// ⛔ **These fire whether or not this peer offers `once`.** A `once` request
-/// with no key (`author`) or no deadline (`expires_at`) is malformed on its
-/// face, and go's `session_once_without_expires_at_400` reads `400
-/// invalid_request` from every peer, including one whose answer to an otherwise
-/// well-formed `once` is `501`.
-///
-/// `offers_once_max_ms` is this peer's declared longest lifetime, `None` when
-/// it does not offer `once` — in which case item 4's arm cannot apply, because
-/// there is no bound to exceed.
-pub fn once_structural_refusal(
-    once: Option<bool>,
-    author: Option<Hash>,
-    expires_at: Option<u64>,
-    offers_once_max_ms: Option<u64>,
-    now_ms: u64,
-) -> Option<StepRefusal> {
-    if once != Some(true) {
-        return None;
-    }
-    if author.is_none() {
-        return Some((
-            400,
-            "invalid_request",
-            "`once` on an EXECUTE with no `author` has no key: the record is \
-             `(author, request_id)` (§4.2b item 1, keystone O-7)"
-                .to_string(),
-        ));
-    }
-    let Some(exp) = expires_at else {
-        return Some((
-            400,
-            "invalid_request",
-            "`once` requires `expires_at`: the record's lifetime is the author's signed \
-             deadline and there is nothing else to bound it (§4.2b item 1)"
-                .to_string(),
-        ));
-    };
-    if let Some(max) = offers_once_max_ms {
-        if exp > now_ms && exp - now_ms > max {
-            return Some((
-                400,
-                "invalid_request",
-                format!(
-                    "`expires_at` is {} ms ahead; this peer accepts `once` requests up to {} \
-                     ms (§4.2b item 4)",
-                    exp - now_ms,
-                    max
-                ),
-            ));
-        }
-    }
-    None
-}
-
-/// **The `once` STEP at a peer that does not offer `once`** — `501
-/// once_unsupported`, and the request is **not executed** (§4.2b item 2).
-///
-/// ⛔ **LAST, after `check_permission`** (F110, and §3.3's one-line rule that
-/// every `501` follows it). go's
-/// `session_order_once_outside_capability_403_not_501` is the row: a `once`
-/// request outside its capability answers the capability's `401`/`403`, never
-/// this.
-///
-/// ⛔ **It MUST NOT execute the request as if the field were absent** — *"an
-/// ignored `once` is a guarantee the author was told it had."* That is why the
-/// field is core and not an extension's: an unknown field is MUST-ignore
-/// ([ADR-0002]), so only a core field can oblige a refusal.
-pub fn once_unsupported_refusal(once: Option<bool>, offers_once: bool) -> Option<StepRefusal> {
-    if once != Some(true) || offers_once {
-        return None;
-    }
-    Some((
-        501,
-        "once_unsupported",
-        "this peer does not offer `once`; it refuses rather than run the request without \
-         the guarantee its author asked for (§4.2b item 2)"
-            .to_string(),
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,54 +274,5 @@ mod tests {
         assert_eq!((st, code), (400, "invalid_request"));
         // Carried WITH a deadline → no refusal.
         assert!(structure_refusal(h(2), Some(1), Some(&ecs)).is_none());
-    }
-
-    /// ⛔ **The `once` structural arms fire at a peer that does not offer
-    /// `once`** — go reads `400` for a `once` request with no `expires_at` from
-    /// every peer, and the `501` is a different step.
-    #[test]
-    fn once_without_a_deadline_is_400_even_where_once_is_not_offered() {
-        let (st, code, _) =
-            once_structural_refusal(Some(true), Some(h(1)), None, None, 1_000).expect("refused");
-        assert_eq!((st, code), (400, "invalid_request"));
-
-        let (st, code, _) =
-            once_structural_refusal(Some(true), None, Some(5_000), None, 1_000).expect("refused");
-        assert_eq!(
-            (st, code),
-            (400, "invalid_request"),
-            "`once` with no author has no record key"
-        );
-
-        // Well-formed: the structural step passes it through, and the `once`
-        // step is what refuses at a peer that does not offer the guarantee.
-        assert!(
-            once_structural_refusal(Some(true), Some(h(1)), Some(5_000), None, 1_000).is_none()
-        );
-        let (st, code, _) = once_unsupported_refusal(Some(true), false).expect("refused");
-        assert_eq!((st, code), (501, "once_unsupported"));
-        assert!(
-            once_unsupported_refusal(None, false).is_none(),
-            "a request that did not ask for `once` is never touched by its step"
-        );
-        assert!(
-            once_unsupported_refusal(Some(false), false).is_none(),
-            "`once: false` is *the author did not ask*, not *the author asked for no*"
-        );
-    }
-
-    /// ⚠ **Item 4's bound only applies where there IS a bound.** A peer that
-    /// does not offer `once` has no longest lifetime, so a far-future
-    /// `expires_at` is not its `400` to make — its answer is the `501`.
-    #[test]
-    fn the_longest_lifetime_arm_needs_a_declared_lifetime() {
-        assert!(
-            once_structural_refusal(Some(true), Some(h(1)), Some(10_000_000), None, 1_000)
-                .is_none()
-        );
-        let (st, _, _) =
-            once_structural_refusal(Some(true), Some(h(1)), Some(10_000_000), Some(3_000), 1_000)
-                .expect("refused");
-        assert_eq!(st, 400);
     }
 }

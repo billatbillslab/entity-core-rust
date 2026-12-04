@@ -47,7 +47,7 @@ pub struct RevisionEngine {
     /// Cached auto-version configs. Populated lazily from `None`. Invalidated
     /// when an event arrives at any `{revision_prefix}{66hex}/config` path so
     /// the hot path doesn't scan + decode the revision subtree per put.
-    cached_configs: RwLock<Option<Vec<RevisionConfig>>>,
+    cached_configs: Arc<RwLock<ConfigCache>>,
     /// The roots this peer's tracker computed: a version names only one of
     /// them (G-24a-2). `None` trusts the binding.
     own_roots: Option<Arc<entity_tree::root_tracker::OwnRoots>>,
@@ -69,7 +69,7 @@ impl RevisionEngine {
             revision_path_prefix,
             root_path_prefix,
             root_path_exact,
-            cached_configs: RwLock::new(None),
+            cached_configs: Arc::new(RwLock::new(ConfigCache::default())),
             own_roots: None,
         }
     }
@@ -80,8 +80,18 @@ impl RevisionEngine {
         self
     }
 
+    /// ⛔ **Twice: now, and again when the config write is KEPT** (K-71). A
+    /// deferred store (SQLite, IndexedDB) shows the new config binding to
+    /// other readers only at commit, so a load between this write and its
+    /// commit scans a listing without it — and, invalidated only now, would
+    /// cache that listing for good. The second invalidation, at commit, is
+    /// what a load in that window is measured against.
     fn invalidate_config_cache(&self) {
-        *self.cached_configs.write().unwrap() = None;
+        self.cached_configs.write().unwrap().invalidate();
+        let cache = self.cached_configs.clone();
+        entity_store::scope::after_commit(Box::new(move || {
+            cache.write().unwrap().invalidate();
+        }));
     }
 
     /// Storage path for a config's tracked root: the tracker's own key,
@@ -116,9 +126,13 @@ impl RevisionEngine {
     async fn loaded_auto_version_configs(
         &self,
     ) -> Result<Vec<RevisionConfig>, entity_store::StoreError> {
-        if let Some(ref cached) = *self.cached_configs.read().unwrap() {
-            return Ok(cached.clone());
-        }
+        let generation = {
+            let cache = self.cached_configs.read().unwrap();
+            if let Some(ref cached) = cache.configs {
+                return Ok(cached.clone());
+            }
+            cache.generation
+        };
         let mut result = Vec::new();
         let entries =
             entity_store::scan_all(self.location_index.as_ref(), &self.revision_path_prefix)
@@ -131,7 +145,15 @@ impl RevisionEngine {
                 result.extend(auto_version_config(&entity));
             }
         }
-        *self.cached_configs.write().unwrap() = Some(result.clone());
+        // ⛔ **Filled only if nothing invalidated it while this load was
+        // suspended in its reads** (K-71, browser-rust): a config write in
+        // that window would otherwise be overwritten by the listing taken
+        // before it, and its prefix would stop versioning until the next
+        // config change — silently.
+        let mut cache = self.cached_configs.write().unwrap();
+        if cache.generation == generation {
+            cache.configs = Some(result.clone());
+        }
         Ok(result)
     }
 
@@ -435,6 +457,22 @@ impl RevisionEngine {
             return false;
         }
         !(event.path == self.root_path_exact || event.path.starts_with(&self.root_path_prefix))
+    }
+}
+
+/// [`RevisionEngine`]'s read-through config cache: the listing, and a
+/// generation every invalidation bumps, so a load fills only the generation
+/// it read under.
+#[derive(Default)]
+struct ConfigCache {
+    generation: u64,
+    configs: Option<Vec<RevisionConfig>>,
+}
+
+impl ConfigCache {
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.configs = None;
     }
 }
 
@@ -3345,5 +3383,200 @@ mod tests {
                 assert!(tracking.is_some(), "control: coordinated");
             }
         }
+    }
+
+    /// An index whose FIRST scan of the revision subtree reads its listing and
+    /// then waits to be released — a load suspended in `scan_all`, as an
+    /// IndexedDB read suspends, after it has read.
+    struct HeldScan {
+        inner: Arc<MemoryLocationIndex>,
+        armed: std::sync::atomic::AtomicBool,
+        read: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl LocationIndex for HeldScan {
+        fn set(&self, path: &str, hash: Hash) {
+            self.inner.set(path, hash)
+        }
+        fn get(&self, path: &str) -> Option<Hash> {
+            self.inner.get(path)
+        }
+        fn has(&self, path: &str) -> bool {
+            self.inner.has(path)
+        }
+        fn remove(&self, path: &str) -> Option<Hash> {
+            self.inner.remove(path)
+        }
+        fn list(&self, prefix: &str) -> Vec<entity_store::LocationEntry> {
+            self.inner.list(prefix)
+        }
+        fn len_prefix(&self, prefix: &str) -> usize {
+            self.inner.len_prefix(prefix)
+        }
+        fn scan<'a>(
+            &'a self,
+            prefix: &'a str,
+            after: Option<&'a str>,
+            limit: usize,
+        ) -> entity_store::IndexFuture<'a, entity_store::ScanPage> {
+            Box::pin(async move {
+                let page = self.inner.scan(prefix, after, limit).await;
+                if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    self.read.notify_one();
+                    self.release.notified().await;
+                }
+                page
+            })
+        }
+    }
+
+    /// ⛔ **K-71 (browser-rust `-28-f`): a load suspended across a config
+    /// write does not cache the listing it read before it.** The load reads
+    /// the revision subtree (no config yet) and suspends; a config `set` binds
+    /// and its event invalidates; the load resumes. It wrote its stale listing
+    /// back unconditionally, so every later load read a cache without the new
+    /// config and the prefix minted nothing until the next config change.
+    ///
+    /// Mutation: the generation check in `loaded_auto_version_configs` deleted
+    /// (fill unconditionally) → the new config is missing from the next load.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_load_suspended_across_a_config_write_does_not_cache_the_stale_listing() {
+        let store = Arc::new(MemoryContentStore::new());
+        let index = Arc::new(HeldScan {
+            inner: Arc::new(MemoryLocationIndex::new()),
+            armed: std::sync::atomic::AtomicBool::new(true),
+            read: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let peer_id = test_peer_id();
+        let engine = Arc::new(RevisionEngine::new(
+            store.clone(),
+            entity_store::Unhooked::over(index.clone()),
+            peer_id.clone(),
+        ));
+
+        // A tree write elsewhere starts the load, which suspends after reading.
+        let loading = {
+            let engine = engine.clone();
+            tokio::spawn(async move { engine.loaded_auto_version_configs().await.unwrap() })
+        };
+        index.read.notified().await;
+
+        // The config `set` lands while the load is suspended.
+        let cfg_hash = store
+            .put(make_config_entity(&base_config("files/f1/", true)))
+            .unwrap();
+        let cfg_path = crate::rev_config_path(&peer_id, &test_ph(&peer_id, "files/f1/"));
+        index.inner.set(&cfg_path, cfg_hash);
+        assert!(!engine.versions_on(&TreeChangeEvent {
+            path: cfg_path,
+            hash: cfg_hash,
+            previous_hash: None,
+            new_hash: Some(cfg_hash),
+            change_type: ChangeType::Created,
+            context: None,
+        }));
+
+        index.release.notify_one();
+        let raced = loading.await.unwrap();
+        assert!(
+            raced.is_empty(),
+            "control: the suspended load read before the config"
+        );
+
+        let next = engine.loaded_auto_version_configs().await.unwrap();
+        assert!(
+            next.iter().any(|c| c.prefix == "files/f1/"),
+            "K-71: the stale listing was cached over the invalidation; the new \
+             prefix will never version: {:?}",
+            next.iter().map(|c| &c.prefix).collect::<Vec<_>>()
+        );
+    }
+
+    /// A store whose config binding becomes visible only when its scope
+    /// COMMITS — the SQLite / IndexedDB shape `invalidate_config_cache`'s
+    /// second invalidation exists for.
+    struct VisibleAtCommit {
+        index: Arc<MemoryLocationIndex>,
+        binding: (String, Hash),
+    }
+
+    impl entity_store::scope::Deferred for VisibleAtCommit {
+        fn commit(
+            &self,
+            _scope: entity_store::scope::ScopeId,
+        ) -> entity_store::scope::CommitFuture {
+            self.index.set(&self.binding.0, self.binding.1);
+            Box::pin(std::future::ready(Ok(())))
+        }
+        fn discard(&self, _scope: entity_store::scope::ScopeId) {}
+    }
+
+    /// ⛔ **K-71's second half: a load between a config write and its COMMIT
+    /// does not keep the listing it read** (browser-rust `-28-f`, answered in
+    /// our `-28-d`; their `B-219` named this half as rowless). On a deferred
+    /// store the config's event fires inside the scope, but the binding is
+    /// visible to a scan only once the scope commits. A load in between reads
+    /// no config under the generation the event already bumped, so the
+    /// generation check passes and the stale listing is cached — until the
+    /// invalidation queued with `scope::after_commit` clears it.
+    ///
+    /// ⚠ The racing load runs inside the writing scope for the harness's
+    /// sake: it stands for ANOTHER scope's reader, which the memory index
+    /// cannot separate. What the row pins is the engine's half — a listing
+    /// read before the commit does not survive it.
+    ///
+    /// Mutation: the `after_commit` re-invalidation in
+    /// `invalidate_config_cache` deleted → the new config is missing from the
+    /// next load, and its prefix never versions.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_load_before_the_config_write_commits_does_not_keep_the_stale_listing() {
+        let store = Arc::new(MemoryContentStore::new());
+        let index = Arc::new(MemoryLocationIndex::new());
+        let peer_id = test_peer_id();
+        let engine = Arc::new(RevisionEngine::new(
+            store.clone(),
+            entity_store::Unhooked::over(index.clone()),
+            peer_id.clone(),
+        ));
+        let cfg_hash = store
+            .put(make_config_entity(&base_config("files/f2/", true)))
+            .unwrap();
+        let cfg_path = crate::rev_config_path(&peer_id, &test_ph(&peer_id, "files/f2/"));
+        let deferred: Arc<dyn entity_store::scope::Deferred> = Arc::new(VisibleAtCommit {
+            index: index.clone(),
+            binding: (cfg_path.clone(), cfg_hash),
+        });
+
+        let (raced, committed) = entity_store::scope::run(async {
+            entity_store::scope::enlist(&deferred);
+            // The config `set`'s event, inside the scope that holds it.
+            assert!(!engine.versions_on(&TreeChangeEvent {
+                path: cfg_path.clone(),
+                hash: cfg_hash,
+                previous_hash: None,
+                new_hash: Some(cfg_hash),
+                change_type: ChangeType::Created,
+                context: None,
+            }));
+            // A load before the commit: the binding is not visible yet.
+            engine.loaded_auto_version_configs().await.unwrap()
+        })
+        .await;
+        committed.expect("the scope commits");
+        assert!(
+            raced.is_empty(),
+            "control: the pre-commit load could not see the config"
+        );
+        assert_eq!(index.get(&cfg_path), Some(cfg_hash), "control: committed");
+
+        let next = engine.loaded_auto_version_configs().await.unwrap();
+        assert!(
+            next.iter().any(|c| c.prefix == "files/f2/"),
+            "K-71 (after commit): the listing read before the commit was kept; \
+             the new prefix will never version: {:?}",
+            next.iter().map(|c| &c.prefix).collect::<Vec<_>>()
+        );
     }
 }

@@ -526,7 +526,7 @@ pub fn verify(
             return Err(ProtocolError::AuthenticationFailed(
                 "session-proof.declarations is absent — a proof with no `declarations` \
                  fails §4.6 step 1 on every binding, so `protocols`, `hash_formats`, \
-                 `key_types`, `skew_ms` and `once_max_ms` rest on nothing (K-2, 0.8.3.27)",
+                 `key_types` and `skew_ms` rest on nothing (K-2, 0.8.3.27)",
             ));
         }
         _ => {}

@@ -7,10 +7,8 @@ ecosystem-wide conventions and wins on those; this file wins on entity-core-rust
 `METHODOLOGY.md` sits beside them, carried but **not** loaded: open it by trigger (below).
 `CLAUDE.md` is a shim to this file and nothing else.
 
-⚠ **The overlay carries the routing and watermark rules**, so only the rust-specific halves are
-below. **Do not re-sync it unilaterally**: it is byte-identical fleet-wide and owned at the
-release boundary. A repo **MAY** edit it locally when it judges a change justified — the next
-publish reconciles — but that is a deliberate act, not tidying.
+⚠ **The overlay carries the routing and watermark rules**; only the rust-specific halves are below.
+It is byte-identical fleet-wide: edit it only as a deliberate act (the next publish reconciles).
 
 ## Overview
 
@@ -52,6 +50,11 @@ our commits; an uncommitted tree is an unciteable one. The golden rules still bi
 force-push**, never rewrite shared history, never push to the `codeberg` mirror (append-only,
 ADR-0014). Ask only on a non-fast-forward, or when the work is genuinely unfinished.
 
+⛔ **Decide what is ours** (operator, 2026-11-28). A choice in our tree (a road, a fix's shape,
+keep-or-decline) is decided on the merits, built and its reason written — **never a multiple-choice
+for the operator**. A spec reading we can argue goes up as a **recommendation with reasons**, never
+*"tell us and we change it"*.
+
 ## Our addressable name, and where packets go
 
 **This repo's addressable name is `entity-core-rust`** — its directory name, what other seats
@@ -70,11 +73,8 @@ counterpart cutting several packets a day. What is ours:
   then files the packet as **UNKNOWN rather than "not ours"** — our four `.26` asks reached the
   architecture seat only because `entity-core-go` relayed them. The addressee block goes
   **before** the prose title does any addressing.
-- ⛔ **When you CHANGE a scanning rule, re-take every reading made under the old one, in the same
-  session** — fixing a rule does not fix the lines already written, and the dangerous residue is a
-  **confident negative claim in prose**, which is what stops the next session looking.
-  `grep -l 'Last read' docs/status/TRACKER-*.md` is the closed list.
-  `SPEC-RULINGS-AND-ROUTING.md`.
+- ⛔ **Changing a scanning rule re-takes every reading made under the old one, same session** — the
+  residue is a confident negative in prose. `SPEC-RULINGS-AND-ROUTING.md`.
 
 ## How we work here — tier **CORE**
 
@@ -93,8 +93,6 @@ discipline quietly eaten by a competing legitimate pressure. Those need the ratc
 - **The promotion ladder** (§3) — bit us once → anti-pattern entry; a second time in a different
   shape → ratified discipline. **A discipline with no enforcement point is theater** — name the
   grep, the lint rule or the gate test.
-
-**Owed:** a standing discipline charter — `docs/agents/memory/INDEX.md`.
 
 ## Memory — where the rest of what we know lives
 
@@ -149,9 +147,9 @@ flags, and the SELinux relabel race that presents as podman `Permission denied (
   `tokio` + `Arc<RwLock<>>`.
 - **WASM handler impls** use cfg-gated `async_trait` and `web_time`, never `std::time` —
   `ARCHITECTURE-WASM-AND-TRANSPORT.md` has the pattern and worker-boundary rules.
-- **Hot paths, concurrency and shared state** have their own enforcement-bearing rules:
-  `CONCURRENCY-AND-STATE.md` (`SyncTreeHook` config caching, read-modify-write under a cascade, a
-  MUST-write owing a collector).
+- **Hot paths, concurrency and shared state:** `CONCURRENCY-AND-STATE.md`. ⛔ **A wait on a SHARED
+  point (a sequence, a single-flight gate) waits on its worst member** *(ratified: K-49, K-73)*:
+  bound the member, and the queue ends with it. Gate `a_dial_into_a_silent_counterpart_ends.rs`.
 - **Before writing an authorization check, a test you intend to cite as evidence, or a reply
   to a routed item**, open the matching memory file — the failure modes there are ours,
   measured, with the grep and gate named: `AUTHORIZATION-AND-CAPABILITY.md` ·
@@ -375,10 +373,10 @@ produces.
 *(Ratified: §5.2's ladder, where this tree had the `handlers` check above `resolve_handler`, the
 `once` step above operation-existence, and a receive boundary that was **entry**-major so the
 SENDER chose the code.)* A row failing one step passes under every ordering; drive an input that
-fails two and assert one answer. ⚠ **Both `once` codes are `501` and both admission/resolution
-codes are `400`/`404` — assert the PAIR.** §5.2 = §6.5's chain: member types → address →
+fails two and assert one answer. ⚠ **Both admission/resolution codes are `400`/`404` — assert
+the PAIR.** §5.2 = §6.5's chain: member types → address →
 structure → signature → deadline → chain → admission → resolution → scope → validity →
-revocation → handler grant → operation-existence → `once` → the handler. Gates:
+revocation → handler grant → operation-existence → the handler (`once` gone, `0.8.3.40`). Gates:
 `fold_refusal_order.rs` (wire, 12 rows), `closed_wire_wrapper.rs`'s three cause-order rows.
 ⛔ **A STEP WIRED INTO ONE ROAD DOES NOT RUN ON ANOTHER.** *(Ratified, five shapes, all rows on the
 wired road.)* Member types: dispatch, not `authenticate` (D-1). §6.3: invoke, not merge or local

@@ -307,19 +307,23 @@ impl RevisionHandler {
     /// pipeline refused before it bound is `RevError::Refused` with that
     /// refusal's pair — never an operation answered as done.
     async fn bind(&self, path: &str, hash: Hash) -> Result<(), RevError> {
-        let cascade = self
-            .location_index
-            .set_async(path, hash, ExecutionContext::default())
-            .await;
+        self.bind_as(path, hash, ExecutionContext::default()).await
+    }
+
+    /// [`Self::bind`] under `ctx` — a working-tree write names its writer.
+    async fn bind_as(&self, path: &str, hash: Hash, ctx: ExecutionContext) -> Result<(), RevError> {
+        let cascade = self.location_index.set_async(path, hash, ctx).await;
         committed(&cascade, &format!("system/revision: {path}"))
     }
 
     /// Unbind `path` through the awaited write; [`Self::bind`]'s rule.
     async fn unbind(&self, path: &str) -> Result<Option<Hash>, RevError> {
-        let (removed, cascade) = self
-            .location_index
-            .remove_async(path, ExecutionContext::default())
-            .await;
+        self.unbind_as(path, ExecutionContext::default()).await
+    }
+
+    /// [`Self::unbind`] under `ctx`.
+    async fn unbind_as(&self, path: &str, ctx: ExecutionContext) -> Result<Option<Hash>, RevError> {
+        let (removed, cascade) = self.location_index.remove_async(path, ctx).await;
         committed(&cascade, &format!("system/revision: {path}"))?;
         Ok(removed)
     }
@@ -637,7 +641,7 @@ impl RevisionHandler {
             .put(config_entity)
             .map_err(|e| HandlerError::Internal(e.to_string()))?;
 
-        let emit_ctx = build_handler_emit_ctx(ctx);
+        let emit_ctx = build_handler_emit_ctx(ctx, &self.local_peer_id);
         // H-5 rule 1: a foreign prefix is tracked and versioned where it points,
         // so every config has a tracking-config, keyed by its absolute prefix.
         let tracking_path = Some(engine::tracking_config_path_for(
@@ -785,7 +789,7 @@ impl RevisionHandler {
             .map(|c| c.auto_version)
             .unwrap_or(false);
 
-        let emit_ctx = build_handler_emit_ctx(ctx);
+        let emit_ctx = build_handler_emit_ctx(ctx, &self.local_peer_id);
         let mut tracking_action: Option<String> = None;
         let mut tracking_path_out: Option<String> = None;
 
@@ -1233,7 +1237,7 @@ fn decode_config_params(data: &[u8]) -> Result<ConfigParams, HandlerError> {
     })
 }
 
-fn build_handler_emit_ctx(ctx: &HandlerContext) -> ExecutionContext {
+fn build_handler_emit_ctx(ctx: &HandlerContext, local_peer_id: &str) -> ExecutionContext {
     let bare_pattern = entity_entity::EntityUri::strip_peer_prefix(&ctx.pattern);
     ExecutionContext {
         chain_id: ctx.bounds.as_ref().and_then(|b| b.chain_id.clone()),
@@ -1247,9 +1251,26 @@ fn build_handler_emit_ctx(ctx: &HandlerContext) -> ExecutionContext {
         operation: Some(ctx.operation.clone()),
         cascade_depth: 0,
         clock: None,
-        // ⚠ A REVISION write names no writer, so a LOCAL-FILES reverse write
-        // admits nothing from it (binding-admission §16.1 is a tree write's).
-        writer: None,
+        writer: Some(writer_of(ctx, local_peer_id)),
+    }
+}
+
+/// ⛔ **A revision write is the CALLER's write** (REVISION §9.5 checks a
+/// merge, a checkout, a revert as the caller's own `put`), so it names the
+/// caller as its writer — the principal a LOCAL-FILES reverse write admits
+/// the bytes for (binding-admission Amendment 4 §16.1). These wrote with
+/// `writer: None`, and a pulled file record never reached a mounted disk
+/// (arch `-28-a` A-28a-5).
+fn writer_of(ctx: &HandlerContext, local_peer_id: &str) -> entity_store::WriterAuthority {
+    entity_store::WriterAuthority::new(entity_handler::WriterSnapshot::of(ctx, local_peer_id))
+}
+
+/// The context of a working-tree write a revision operation makes for its
+/// caller: unattributed as before, but naming the caller as the writer.
+fn working_tree_ctx(ctx: &HandlerContext, local_peer_id: &str) -> ExecutionContext {
+    ExecutionContext {
+        writer: Some(writer_of(ctx, local_peer_id)),
+        ..ExecutionContext::default()
     }
 }
 
@@ -2218,6 +2239,21 @@ impl RevisionHandler {
 
         if let (Some(ref le), Some(ref re)) = (&local_entry, &remote_entry) {
             if le.root == re.root {
+                // ⛔ **§4.4.4's tie-break: the head moves to `max(local, remote)`**
+                // (browser-rust `-27-d`, K-70). Answered without it, two
+                // members holding different versions of one root each kept
+                // their own head, and every later pull answered this status
+                // again — three members, three heads, for good. One root means
+                // one set of bindings, so only the head (and the active branch,
+                // as a fast-forward moves it) is written.
+                let winner = std::cmp::max(local_head, remote_version);
+                if !dry_run && winner != local_head {
+                    self.bind(&head_path, winner).await?;
+                    if let Some(branch_name) = self.read_active_branch(&ph).await? {
+                        let branch_path = rev_branch_path(&self.local_peer_id, &ph, &branch_name);
+                        self.bind(&branch_path, winner).await?;
+                    }
+                }
                 return Ok(merge_status_result(
                     "converged_identical",
                     None,
@@ -2509,10 +2545,12 @@ impl RevisionHandler {
                     "resolved entity hash not found in content store",
                 ));
             }
-            self.bind(&full_path, hash).await?;
+            self.bind_as(&full_path, hash, working_tree_ctx(ctx, &self.local_peer_id))
+                .await?;
         } else {
             // R2: resolve-by-deletion — unbind the path
-            self.unbind(&full_path).await?;
+            self.unbind_as(&full_path, working_tree_ctx(ctx, &self.local_peer_id))
+                .await?;
         }
 
         // Remove conflict entry
@@ -4606,7 +4644,7 @@ impl RevisionHandler {
         target: &BTreeMap<String, Hash>,
     ) -> Result<Vec<CascadeWarning>, ApplyRefusal> {
         let tree_prefix = self.qualify_tree_prefix(prefix);
-        let ctx = ExecutionContext::default();
+        let ctx = working_tree_ctx(hctx, &self.local_peer_id);
         let mut warnings = Vec::new();
         // EXTENSION-REVISION v3.1 §4.4.4 deletion-marker apply translation:
         // when a path's bound entity in `target` is the canonical
@@ -7608,6 +7646,68 @@ mod tests {
         );
     }
 
+    /// ⛔ **K-70 (browser-rust `-27-d`): two versions of ONE root converge on
+    /// `max(local, remote)`** (§4.4.4's content-identity tie-break). Driven
+    /// from both sides, as two members pulling each other: before, each
+    /// answered `converged_identical` and kept its own head, so a ring of three
+    /// held three heads for good. Both merges must land on one head.
+    #[tokio::test]
+    async fn a_merge_of_one_root_under_two_versions_moves_the_head_to_the_larger() {
+        let (store, li) = make_stores();
+        let handler = Arc::new(make_handler(store.clone(), li.clone()));
+        let peer = test_peer_id();
+        let tph = test_ph("data/");
+        let qp = |p: &str| format!("/{}/{}", peer, p);
+        let commit = |msg: &'static str| {
+            let handler = handler.clone();
+            async move {
+                let ctx = owner_ctx(
+                    "commit",
+                    make_params("data/", vec![("message", entity_ecf::text(msg))]),
+                );
+                extract_version_hash(&handler.handle(&ctx).await.unwrap().result)
+            }
+        };
+        put_entity(store.as_ref(), li.as_ref(), &qp("data/f"), "v0");
+        let base = commit("base").await;
+        // Two members reach the same bytes by different histories (versions
+        // are structural, so one parent and one root would be one version):
+        // member a through an intermediate commit, member b directly.
+        put_entity(store.as_ref(), li.as_ref(), &qp("data/f"), "mid");
+        commit("member a, mid").await;
+        put_entity(store.as_ref(), li.as_ref(), &qp("data/f"), "same");
+        let a = commit("member a").await;
+        li.set(&rev_head_path(&peer, &tph), base);
+        let b = commit("member b").await;
+        assert_ne!(
+            a, b,
+            "two versions of one root, so the relationship is diverged"
+        );
+        let winner = std::cmp::max(a, b);
+
+        let merge = |head: Hash, remote: Hash| {
+            let (handler, li, tph, peer) = (handler.clone(), li.clone(), tph.clone(), peer.clone());
+            async move {
+                li.set(&rev_head_path(&peer, &tph), head);
+                let params_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                    (entity_ecf::text("prefix"), entity_ecf::text("data/")),
+                    (
+                        entity_ecf::text("remote_version"),
+                        entity_ecf::Value::Bytes(remote.to_bytes().to_vec()),
+                    ),
+                ]));
+                let params = Entity::new("system/revision/merge-params", params_data).unwrap();
+                let result = handler.handle(&owner_ctx("merge", params)).await.unwrap();
+                assert_eq!(result.status, STATUS_OK);
+                let status = decode_result_field(&result.result, "status").unwrap();
+                assert_eq!(status.as_text().unwrap(), "converged_identical");
+                li.get(&rev_head_path(&peer, &tph)).unwrap()
+            }
+        };
+        assert_eq!(merge(a, b).await, winner, "member a's head after pulling b");
+        assert_eq!(merge(b, a).await, winner, "member b's head after pulling a");
+    }
+
     #[tokio::test]
     async fn cherry_pick_advances_head_before_bindings() {
         let (store, inner_li) = make_stores();
@@ -8417,11 +8517,14 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// Two branches off `v0 = {a.md: base, b: b0}`: the remote edits `a.md`, the
-    /// local edits `b`. Nothing overlaps, so a three-way merge is clean — and a
-    /// `*.md` `manual` path config makes `a.md` a conflict anyway. Head is left
-    /// at the local branch; returns the remote branch's version.
-    async fn h7_edit_apart(
+    /// Two branches off `v0 = {a.md: base, b: b0}`: BOTH edit `a.md`, the local
+    /// edits `b` too. `a.md` is a real divergence, so the strategy decides it —
+    /// a `*.md` `manual` path config conflicts, `source-wins` merges. ⛔ A path
+    /// only ONE side changed never reaches a strategy (§4.4.4, K-72): this
+    /// fixture was one-sided until K-72, and its control conflicted only
+    /// because of that defect. Head is left at the local branch; returns the
+    /// remote branch's version.
+    async fn h7_diverge_on_md(
         handler: &RevisionHandler,
         store: &MemoryContentStore,
         li: &MemoryLocationIndex,
@@ -8432,7 +8535,7 @@ mod tests {
         put_entity(store, li, "data/a.md", "remote-edit");
         let vr = h7_commit(handler).await;
         li.set(&rev_head_path(&test_peer_id(), &test_ph("data/")), v0);
-        put_entity(store, li, "data/a.md", "base");
+        put_entity(store, li, "data/a.md", "local-edit");
         put_entity(store, li, "data/b", "b-local");
         h7_commit(handler).await;
         vr
@@ -8464,9 +8567,10 @@ mod tests {
     }
 
     /// `REV-PER-CALL-OUTRANKS-PATH` (§3c.4; §3c.3 item 3): a `*.md` path config
-    /// with `strategy: manual` makes a non-conflicting `.md` change a conflict;
-    /// the same merge carrying `strategy: three-way` merges it cleanly. And the
-    /// call wrote nothing: the config binding is unchanged afterwards.
+    /// with `strategy: manual` makes a divergent `.md` edit a conflict; the same
+    /// merge carrying `strategy: source-wins` merges it (go's
+    /// `rev_per_call_outranks_path` shape). And the call wrote nothing: the
+    /// config binding is unchanged afterwards.
     ///
     /// Falsified: `merge::merge_snapshots_with_rule`'s edit-vs-edit arm reading
     /// `find_merge_strategy(path, None, …)` regardless of `rule.strategy` → RED
@@ -8475,14 +8579,14 @@ mod tests {
     async fn h7_a_per_call_strategy_outranks_a_path_config_for_that_merge_only() {
         for (rule, want) in [
             (&[][..], "merged_with_conflicts"),
-            (&[("strategy", "three-way")][..], "merged"),
+            (&[("strategy", "source-wins")][..], "merged"),
         ] {
             let (store, li) = make_stores();
             let handler = make_handler(store.clone(), li.clone());
             h7_merge_config(&handler, "*.md", Some("manual"), None).await;
             let cfg_path = format!("/{}/system/revision/config/merge/path/h7", test_peer_id());
             let cfg_before = li.get(&cfg_path);
-            let vr = h7_edit_apart(&handler, &store, &li).await;
+            let vr = h7_diverge_on_md(&handler, &store, &li).await;
             let r = handler.handle(&h7_merge_ctx(vr, rule)).await.unwrap();
             assert_eq!(r.status, STATUS_OK);
             assert_eq!(
@@ -8496,6 +8600,63 @@ mod tests {
                 li.get(&cfg_path),
                 cfg_before,
                 "a per-call rule is never written"
+            );
+        }
+    }
+
+    /// K-72 through `merge` itself (the shape browser-rust's soak found): under
+    /// a match-all `keep-both` config — FILES' default — one side edits `a.md`
+    /// and the other adds `c`. `a.md` only changed on one side, so it takes that
+    /// side's edit, whichever side made it, and no `.keep-both-` copy is made.
+    /// Asserted on the merge version's bindings and on the live tree.
+    #[tokio::test]
+    async fn a_one_sided_edit_under_keep_both_stays_at_its_path_through_merge() {
+        for local_edits in [true, false] {
+            let (store, li) = make_stores();
+            let handler = make_handler(store.clone(), li.clone());
+            let (s, l) = (store.as_ref(), li.as_ref());
+            let head = rev_head_path(&test_peer_id(), &test_ph("data/"));
+            h7_merge_config(&handler, "*", Some("keep-both"), None).await;
+            let h_base = put_entity(s, l, "data/a.md", "round 0");
+            let v0 = h7_commit(&handler).await;
+            // One branch edits `a.md`, the other adds `c` — each from v0.
+            let edit = |s, l| put_entity(s, l, "data/a.md", "round 1");
+            let add = |s, l| put_entity(s, l, "data/c", "added");
+            let h_edit = if local_edits { add(s, l) } else { edit(s, l) };
+            let vr = h7_commit(&handler).await;
+            li.set(&head, v0);
+            li.set(&format!("/{}/data/a.md", test_peer_id()), h_base);
+            li.remove(&format!("/{}/data/c", test_peer_id()));
+            let h_edit = if local_edits { edit(s, l) } else { h_edit };
+            if !local_edits {
+                add(s, l);
+            }
+            h7_commit(&handler).await;
+            let r = handler.handle(&h7_merge_ctx(vr, &[])).await.unwrap();
+            assert_eq!(r.status, STATUS_OK);
+            assert_eq!(h7_status(&r), "merged");
+            let at = if local_edits {
+                "local edited"
+            } else {
+                "remote edited"
+            };
+            let merged = handler
+                .get_version_bindings(h7_head(&li).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(merged.get("a.md"), Some(&h_edit), "{at}: {merged:?}");
+            assert!(merged.contains_key("c"), "{at}: {merged:?}");
+            assert!(
+                !merged.keys().any(|k| k.contains(".keep-both-")),
+                "{at}: a one-sided edit made a kept copy: {merged:?}"
+            );
+            let live = format!("/{}/data/", test_peer_id());
+            assert_eq!(li.get(&format!("{live}a.md")), Some(h_edit), "{at}: live");
+            assert!(
+                !li.entries()
+                    .iter()
+                    .any(|(p, _)| p.starts_with(&live) && p.contains(".keep-both-")),
+                "{at}: a kept copy in the live tree"
             );
         }
     }
@@ -9237,6 +9398,9 @@ mod tests {
         if delete {
             ll.remove(&format!("/{}/{}", test_peer_id(), edited));
         } else {
+            // Both sides edit `a.md`, so a strategy decides it — a one-sided
+            // edit never reaches one (§4.4.4, K-72).
+            put_entity(ls.as_ref(), ll.as_ref(), edited, "local-edit");
             put_entity(ls.as_ref(), ll.as_ref(), other, "local-edit");
         }
         h7_commit(&local).await;
@@ -9525,8 +9689,8 @@ mod tests {
     /// outbound fetch routed to the remote's. Under a match-all
     /// `preserve-on-conflict` config, a `pull` carrying `deletion-wins` resolves
     /// the delete-against-edit as a delete; the same pull without it keeps the
-    /// edit. Under a `*.md` `manual` config, a `pull` carrying `three-way`
-    /// merges a non-conflicting `.md` change; without it, a conflict.
+    /// edit. Under a `*.md` `manual` config, a `pull` carrying `source-wins`
+    /// merges a divergent `.md` edit; without it, a conflict.
     ///
     /// This is the row go's `4e3df87` said it had and did not (`7df2c2c`): the
     /// merge's own override and pull's refusal are each covered above, and
@@ -9566,7 +9730,7 @@ mod tests {
         }
         for (rule, want) in [
             (&[][..], "merged_with_conflicts"),
-            (&[("strategy", "three-way")][..], "merged"),
+            (&[("strategy", "source-wins")][..], "merged"),
         ] {
             let (local, _ll, remote) = h7_two_peers(false).await;
             h7_merge_config(&local, "*.md", Some("manual"), None).await;
@@ -9688,24 +9852,24 @@ mod tests {
         assert_eq!(h7_head(&li), Some(v0), "the head does not move");
     }
 
-    /// A `*.md` path config says `manual`, so an edit-apart merge has a
-    /// conflict at `a.md` (the control). With the config unreadable, the
-    /// cascade skipped it and the merge resolved `a.md` three-way, cleanly
-    /// (`merged`) — by a rule nobody set. Now `(500, storage_error)`.
+    /// A `*.md` path config says `source-wins`, so a merge where both sides
+    /// edited `a.md` resolves it cleanly (the control). With the config
+    /// unreadable, the cascade skipped it and the merge fell to three-way, a
+    /// conflict — by a rule nobody set. Now `(500, storage_error)`.
     #[tokio::test]
     async fn an_unreadable_merge_config_is_a_storage_error_not_a_different_strategy() {
         for unreadable in [false, true] {
             let store = Arc::new(entity_store::testing::ColdBodiesStore::new());
             let li = Arc::new(MemoryLocationIndex::new());
             let handler = cold_handler(store.clone(), li.clone());
-            h7_merge_config(&handler, "*.md", Some("manual"), None).await;
+            h7_merge_config(&handler, "*.md", Some("source-wins"), None).await;
             put_entity(store.as_ref(), li.as_ref(), "data/a.md", "base");
             put_entity(store.as_ref(), li.as_ref(), "data/b", "b0");
             let v0 = h7_commit(&handler).await;
             put_entity(store.as_ref(), li.as_ref(), "data/a.md", "remote-edit");
             let vr = h7_commit(&handler).await;
             li.set(&rev_head_path(&test_peer_id(), &test_ph("data/")), v0);
-            put_entity(store.as_ref(), li.as_ref(), "data/a.md", "base");
+            put_entity(store.as_ref(), li.as_ref(), "data/a.md", "local-edit");
             put_entity(store.as_ref(), li.as_ref(), "data/b", "b-local");
             h7_commit(&handler).await;
             if unreadable {
@@ -9729,7 +9893,7 @@ mod tests {
                 // Status and result literal asserted apart: a `(STATUS_X, "…")`
                 // tuple reads as an emitted code to `status_code_vocabulary.rs`.
                 assert_eq!(r.status, STATUS_OK);
-                assert_eq!(h7_status(&r), "merged_with_conflicts", "control");
+                assert_eq!(h7_status(&r), "merged", "control");
             }
         }
     }

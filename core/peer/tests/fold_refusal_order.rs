@@ -412,9 +412,11 @@ async fn row6_member_types_beats_the_connect_409() {
 
 /// ⛔ **ROW 7 — MEMBER TYPES IS AHEAD OF THE SIGNATURE STEP.** An EXECUTE
 /// carrying **no `author`**, which is `401 authentication_failed` at §5.2's
-/// signature step (B C-14), and a `once` that is not a boolean. The `400` wins.
+/// signature step (B C-14), and an `audience` that is not a text string. The
+/// `400` wins. (It was a mistyped `once` until `0.8.3.40` made `once` an
+/// unknown member, which member types ignores.)
 ///
-/// ⚠ **`once` rather than `uri`, deliberately:** a malformed `uri` and a
+/// ⚠ **`audience` rather than `uri`, deliberately:** a malformed `uri` and a
 /// foreign `uri` are both `400 invalid_request`, so a row built on the address
 /// gate could not tell which step answered. The two codes here differ.
 #[tokio::test]
@@ -422,7 +424,11 @@ async fn row7_member_types_beats_the_signature_step() {
     let link = linked(155, 156).await;
     let uri = format!("/{}/system/tree", link.server_pid);
 
-    let malformed = unauthored_execute_with_once(&uri, "ord-row7", entity_ecf::text("yes"));
+    let malformed = unauthored_execute_with(
+        &uri,
+        "ord-row7",
+        vec![("audience", entity_ecf::Value::Integer(5.into()))],
+    );
     assert_eq!(
         drive(&link, "ord-row7", malformed).await,
         Answer::Refused {
@@ -432,22 +438,17 @@ async fn row7_member_types_beats_the_signature_step() {
         "§5.2: member types is the FIRST step, ahead of the signature"
     );
 
-    // ⭐ **The control, and it pins a second rule for free.** `once: FALSE`, not
-    // `true`: `once: true` with no `author` is itself `400 invalid_request`
-    // (§4.2b item 1 — the record's key is `(author, request_id)`, so there is
-    // none), which would make the control measure that step instead. And
-    // `once: false` **is the same request as no `once`** (§3.2, §4.2b), so this
-    // frame must reach the signature step exactly as a frame with no `once`
-    // does.
-    let well_typed =
-        unauthored_execute_with_once(&uri, "ord-row7b", entity_ecf::Value::Bool(false));
+    // ⭐ The control: the same frame without the mistyped member reaches the
+    // signature step. (A well-typed `audience` alone is not the control: with
+    // no `author` it is a claim of its own, which is not this row's subject.)
+    let well_typed = unauthored_execute_with(&uri, "ord-row7b", vec![]);
     assert_eq!(
         drive(&link, "ord-row7b", well_typed).await,
         Answer::Refused {
             status: 401,
             code: "authentication_failed".to_string()
         },
-        "control: with a well-typed `once` the same frame is the signature step's 401"
+        "control: without the mistyped member the same frame is the signature step's 401"
     );
 }
 
@@ -476,19 +477,20 @@ fn connect_execute_with_resource(
     )
 }
 
-/// An EXECUTE with no `author` and a `once` of the caller's choosing.
-fn unauthored_execute_with_once(
+/// An EXECUTE with no `author` and the members of the caller's choosing.
+fn unauthored_execute_with(
     uri: &str,
     request_id: &str,
-    once: entity_ecf::Value,
+    extra: Vec<(&str, entity_ecf::Value)>,
 ) -> entity_entity::Envelope {
+    let mut entries = vec![
+        (entity_ecf::text("operation"), entity_ecf::text("get")),
+        (entity_ecf::text("request_id"), entity_ecf::text(request_id)),
+        (entity_ecf::text("uri"), entity_ecf::text(uri)),
+    ];
+    entries.extend(extra.into_iter().map(|(k, v)| (entity_ecf::text(k), v)));
     let data = entity_wire::cbor_map_set_raw(
-        &entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-            (entity_ecf::text("once"), once),
-            (entity_ecf::text("operation"), entity_ecf::text("get")),
-            (entity_ecf::text("request_id"), entity_ecf::text(request_id)),
-            (entity_ecf::text("uri"), entity_ecf::text(uri)),
-        ])),
+        &entity_ecf::to_ecf(&entity_ecf::Value::Map(entries)),
         "params",
         &entity_wire::encode_entity(&empty_params()),
     )
@@ -498,8 +500,13 @@ fn unauthored_execute_with_once(
     )
 }
 
-/// ⛔ **ROW 8 — A CONNECT EXECUTE CARRIES NONE OF THE FIVE** (§4.2a; §4.7 step
+/// ⛔ **ROW 8 — A CONNECT EXECUTE CARRIES NONE OF THE FOUR** (§4.2a; §4.7 step
 /// 4, `0.8.3.29` D-6/D-13). Each is `400 invalid_request`.
+///
+/// ⚠ **There were five until `0.8.3.40`**: `once: true` left §4.7 step 4 with
+/// `once` itself, and is now an unknown member, ignored (§2.10) — so a connect
+/// `ping` carrying it is SERVED. Asserted below, so a step-4 refusal that kept
+/// it is red (go's flipped `session_amend_d7_once_on_connect`).
 ///
 /// > *"Each binds a request to an author, and a connect operation has no author
 /// > and no signature, so on one they are claims nobody signed; honouring one
@@ -509,7 +516,7 @@ fn unauthored_execute_with_once(
 /// from the others: §4.2a requires `audience` *with `author`*, so an `audience`
 /// alone reads as harmless. go **served one as the session's own** until D-6.
 #[tokio::test]
-async fn row8_a_connect_execute_carries_none_of_the_five() {
+async fn row8_a_connect_execute_carries_none_of_the_four() {
     let link = linked(157, 158).await;
     let uri = format!("/{}/system/protocol/connect", link.server_pid);
     let a_hash = entity_hash::Hash::compute("system/peer", b"anybody");
@@ -528,7 +535,6 @@ async fn row8_a_connect_execute_carries_none_of_the_five() {
             "expires_at",
             entity_ecf::Value::Integer(9_999_999_999_999u64.into()),
         ),
-        ("once", entity_ecf::Value::Bool(true)),
     ];
     for (i, (member, value)) in cases.into_iter().enumerate() {
         let rid = format!("ord-row8-{i}");
@@ -543,17 +549,32 @@ async fn row8_a_connect_execute_carries_none_of_the_five() {
         );
     }
 
-    // ⭐ The control: the same `ping` with none of the five is SERVED, so the
+    // ⭐ The control: the same `ping` with none of the four is SERVED, so the
     // row measures the members and not the connect path.
     // ⚠ **Real `ping` params, not `empty_params()`**: the pong path judges the
     // params type and answers `400 invalid_params` to anything else, which
     // would make the control fail for a reason that has nothing to do with the
-    // five members.
+    // four members.
     let env = connect_execute_with_params(&uri, "ord-row8-ok", "ping", vec![], &ping_params());
     assert_eq!(
         drive(&link, "ord-row8-ok", env).await,
         Answer::Served,
         "control: a bare connect `ping` is answered — §4.2 pre-authorizes connect"
+    );
+
+    // ⛔ `once: true` is no longer one of them (`0.8.3.40`): ignored, and served.
+    let env = connect_execute_with_params(
+        &uri,
+        "ord-row8-once",
+        "ping",
+        vec![("once", entity_ecf::Value::Bool(true))],
+        &ping_params(),
+    );
+    assert_eq!(
+        drive(&link, "ord-row8-once", env).await,
+        Answer::Served,
+        "0.8.3.40: `once` left §4.7 step 4 with the core; a connect `ping` carrying \
+         `once: true` is answered as one without it"
     );
 }
 
@@ -572,31 +593,20 @@ async fn row9_the_501_and_the_409_beat_the_connect_member_refusal() {
         )
     };
 
-    // Step 2: an operation this peer does not implement, carrying `author` and
-    // `once: true` as well.
-    let env = connect_execute_with(
-        &uri,
-        "ord-row9a",
-        "no-such-connect-op",
-        vec![author(), ("once", entity_ecf::Value::Bool(true))],
-    );
+    // Step 2: an operation this peer does not implement, carrying `author`.
+    let env = connect_execute_with(&uri, "ord-row9a", "no-such-connect-op", vec![author()]);
     assert_eq!(
         drive(&link, "ord-row9a", env).await,
         Answer::Refused {
             status: 501,
             code: "unsupported_operation".to_string()
         },
-        "D-7: `once: true` on an unimplemented connect operation is the `501`, not the \
+        "D-7: `author` on an unimplemented connect operation is the `501`, not the \
          `400` — step 2 is above step 4"
     );
 
     // Step 3: a second `authenticate`, carrying the same members.
-    let env = connect_execute_with(
-        &uri,
-        "ord-row9b",
-        "authenticate",
-        vec![author(), ("once", entity_ecf::Value::Bool(true))],
-    );
+    let env = connect_execute_with(&uri, "ord-row9b", "authenticate", vec![author()]);
     assert_eq!(
         drive(&link, "ord-row9b", env).await,
         Answer::Refused {
@@ -709,92 +719,72 @@ fn connect_execute_with_params(
     )
 }
 
-/// ⛔ **ROW 11 — OPERATION-EXISTENCE BEATS THE `once` STEP, AND BOTH ARE
-/// `501`** (§5.2's order, `0.8.3.29`: *"a `once` request naming an operation
-/// the handler does not implement is `501 unsupported_operation` and is not
-/// recorded"*).
+/// ⛔ **ROW 11 — `once` IS AN UNKNOWN MEMBER, AND OPERATION-EXISTENCE STILL
+/// ANSWERS FIRST** (`0.8.3.40`: §4.2b removed, `501 once_unsupported`
+/// withdrawn; §2.10's MUST-ignore).
 ///
-/// ⚠ **THIS IS THE ROW A STATUS-ONLY ASSERTION CANNOT WRITE.** Both answers
-/// are `501`; only the `code` differs — `unsupported_operation` against
-/// `once_unsupported`. `AGENTS.md` has the general form of this: *a row that
-/// asserts only the `status` cannot see a wrong `code`.* Measured here before
-/// the fix: `501 once_unsupported`, because our operation-existence refusal is
-/// the handler's own `NotSupported` raised **inside** `handle()`, which runs
-/// after the `once` step.
-///
-/// ⚠ **`once: true` needs `author` and `expires_at` to get past the structure
-/// step** (§4.2b item 1), so the frame carries both — and it must still not be
-/// recorded, which is the reason the order matters.
+/// Re-taken, not ported: this row was *"operation-existence beats the `once`
+/// step"*, and its control asserted `501 once_unsupported` on an implemented
+/// operation. The step is gone, so the control is now go's
+/// `session_once_is_an_unknown_member`: an authored `get` carrying `once:
+/// true` is SERVED, and the same envelope sent again is served again — no
+/// record, no refusal. Mutation: the `once` step restored → the control is
+/// `501 once_unsupported`.
 #[tokio::test]
-async fn row11_operation_existence_beats_the_once_step() {
+async fn row11_once_is_an_unknown_member_and_operation_existence_still_answers() {
     // ⛔ **The CLIENT IS THE SERVER'S OWN IDENTITY, and that is forced rather
     // than convenient.** §6.5 forbids answering `501` to a request
     // `check_permission` would refuse (the `0.8.2.30` operation-set oracle), so
     // a row about the `501` has to get *past* scope — and a bare peer's
     // connection grant is `system/tree:get` and nothing else, so **every**
-    // other operation is `403 capability_denied` and the two `501`s are
-    // unreachable. A connection authenticating as the peer's own identity
-    // receives the §6.9a owner grant (`handlers: ["*"], operations: ["*"]`),
-    // which is the smallest fixture that reaches the step at all.
-    //
-    // ⚠ Written with two different seeds first: the row answered `403
-    // capability_denied`, i.e. it was measuring the scope step.
+    // other operation is `403 capability_denied` and the `501` is unreachable.
+    // A connection authenticating as the peer's own identity receives the
+    // §6.9a owner grant (`handlers: ["*"], operations: ["*"]`), which is the
+    // smallest fixture that reaches the step at all.
     let link = linked(165, 165).await;
     let resource = in_grant_resource(&link.server_pid);
+    let tree = format!("/{}/system/tree", link.server_pid);
 
     // A `once: true` request naming an operation `system/tree` does not
-    // implement. `build_authenticated_execute` carries `author`, `capability`
-    // and `audience`; `once` and `expires_at` are spliced in.
-    let answer = request_with_once(
+    // implement: `once` changes nothing, so this is §6.2's `501`.
+    let env = authored_with_once(
         &link,
         "ord-row11",
-        &format!("/{}/system/tree", link.server_pid),
+        &tree,
         "no-such-operation",
         Some(&resource),
-    )
-    .await;
+    );
     assert_eq!(
-        answer,
+        drive(&link, "ord-row11", env).await,
         Answer::Refused {
             status: 501,
             code: "unsupported_operation".to_string()
         },
-        "§5.2: operation-existence is ahead of the `once` step. A `501 once_unsupported` \
-         here is the two steps inverted — the same status, the wrong code, and a row \
-         asserting only the status would read green"
+        "an unimplemented operation is `501 unsupported_operation`, `once` or not"
     );
 
-    // ⭐ The control: `once: true` on an operation the handler DOES implement
-    // reaches the `once` step and gets its refusal, because this peer does not
-    // offer `once`.
-    let answer = request_with_once(
-        &link,
-        "ord-row11b",
-        &format!("/{}/system/tree", link.server_pid),
-        "get",
-        Some(&resource),
-    )
-    .await;
-    assert_eq!(
-        answer,
-        Answer::Refused {
-            status: 501,
-            code: "once_unsupported".to_string()
-        },
-        "control: on an implemented operation the `once` step still answers — so row 11 \
-         measures the ORDER and not the absence of one of the two steps"
-    );
+    // ⭐ `once: true` on an implemented operation is SERVED — and the same
+    // envelope again is served again.
+    let env = authored_with_once(&link, "ord-row11b", &tree, "get", Some(&resource));
+    for arrival in ["first", "second"] {
+        assert_eq!(
+            drive(&link, "ord-row11b", env.clone()).await,
+            Answer::Served,
+            "0.8.3.40: `once` is an unknown member, ignored (§2.10) — the {arrival} \
+             arrival of an authored `get` carrying `once: true` is served"
+        );
+    }
 }
 
 /// An authored EXECUTE carrying `once: true` and an `expires_at`, spliced into
 /// the builder's output so the signature covers them.
-async fn request_with_once(
+fn authored_with_once(
     link: &Linked,
     request_id: &str,
     uri: &str,
     operation: &str,
     resource: Option<&entity_capability::ResourceTarget>,
-) -> Answer {
+) -> entity_entity::Envelope {
     let identity = link.client.peer_entity().expect("client identity");
     let params = empty_params();
     let mut entries = vec![
@@ -810,8 +800,8 @@ async fn request_with_once(
             entity_ecf::text("capability"),
             entity_ecf::Value::Bytes(link.remote.capability.content_hash.to_bytes().to_vec()),
         ),
-        // §4.2b item 1: `once: true` owes both of these at the structure step,
-        // which is well before the two steps this row is about.
+        // Authored and deadlined as any carried-shape request may be; `once`
+        // is the member under test.
         (
             entity_ecf::text("expires_at"),
             entity_ecf::Value::Integer(9_999_999_999_999u64.into()),
@@ -868,7 +858,7 @@ async fn request_with_once(
             envelope.include(ent.clone());
         }
     }
-    drive(link, request_id, envelope).await
+    envelope
 }
 
 // ─────────────────────────────────────────────────────────────────────────

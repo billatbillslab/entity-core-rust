@@ -444,6 +444,22 @@ row that named the defect before calling it fixed.** `CONFORMANCE-GATES.md` has 
 
 ## Discriminators and controls
 
+- **A control whose expected answer IS the defect cements it — and the row it guards stays green
+  through the fix that should have broken it.** *(Candidate, K-72, 2026-11-28.)* Three H-7 rows
+  (`h7_a_per_call_strategy_outranks_a_path_config_for_that_merge_only`, the pull half of
+  `h7_pull_forwards_the_per_call_rule_to_its_merge`,
+  `an_unreadable_merge_config_is_a_storage_error_not_a_different_strategy`) needed a `manual`
+  path config to CONFLICT as their control, and built it on a path only ONE side changed —
+  *"Nothing overlaps, so a three-way merge is clean — and a `manual` config makes `a.md` a
+  conflict anyway."* That is §4.4.4 violated in the fixture's own comment: a one-sided change
+  never reaches a strategy. The defect (`keep-both` moving a person's own edit to a copy) shipped
+  to an application, and the rows asserting it were ours. go built the same cell
+  (`rev_per_call_outranks_path`) on a real divergence, and the vector's wording (*"merges a
+  non-conflicting `.md` change cleanly"*) describes a cell that is green under either rule.
+  **Before writing a control, ask whether the spec PERMITS the answer you assert — a control is
+  a claim about the rule, not about today's tree.** Teeth:
+  `a_path_only_one_side_changed_takes_that_change_under_every_strategy` (`merge.rs`), red at the
+  pre-fix shape.
 - **A probe's axis must break the gate you are measuring, not merely reach a refusal —
   and a handler is usually guarded by several gates at different depths.** *(Ratified:
   third shape of "the discriminator is defeated by something the row does not control",
@@ -1892,3 +1908,22 @@ a rebind would write. There, it is bound by a read under a disk time years old. 
 1.1 s for the same reason. **Enforcement:** the mutation (make `bound::unchanged` answer `None`)
 turns the row red. Run it with `--no-fail-fast`: cargo stops at the first red binary and hides
 the rest.
+
+## ⚠ A behaviour a packet DEFENDS owes a row first — ours had none (2026-11-28, R-28c-2)
+
+**What happened:** our `-28-c` told go and arch that rust's liveness check *withholds* a notification on a store
+read failure and does not end the subscription, and argued it against go's reading. `delivery_liveness.rs` had a
+revoked row and a live row. **The arm being defended had no row**, so a later edit could have flipped it with every
+gate green while the packet stood. Found only while writing `-28-f`, when the packet's own sentence naming *"rust's
+row"* had nothing to point at. The row is
+`a_liveness_read_that_fails_withholds_the_notification_and_ends_nothing`, mutation-red with the arm ending.
+**Rule (candidate):** before a packet states or defends what one arm of our code does, name the row that holds
+that arm, and write it if there is none. A difference from a sibling with no row on our side is an opinion about
+our own code. **Enforcement:** none mechanical. The check is the packet citing the row by name. `ColdBodiesStore`'s
+`make_unreadable` / `make_readable` is the instrument for a read-failure arm.
+
+**Same session, the stale-comment shape** (an instance of *re-take a moved check's rows*): browser-rust's
+`EchoHandler` doc in `bindings/sdk/tests/composed_handler_and_seed_policy.rs` asserted *"`pattern()` must be
+PEER-QUALIFIED"* as a standing fact. BR-26d-1 made it false. The row stayed green, because a qualified pattern
+still works. **A fix that widens what is accepted leaves every row written for the narrow rule green and every comment
+explaining the narrow rule wrong.** Grep the old rule's wording when you widen.

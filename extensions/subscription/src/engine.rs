@@ -653,16 +653,7 @@ impl Engine {
                 sub.pattern
             )));
         }
-        if let Err(code) = entity_protocol::stored_capability_verifies(
-            &self.local_peer_id,
-            local_identity,
-            self.content_store.as_ref(),
-            self.location_index.as_ref(),
-            &cap_entity,
-            &identities,
-        )
-        .await?
-        {
+        if let Err(code) = self.stored_verifies(local_identity, &cap_entity).await? {
             return Ok(Err(format!(
                 "its subscriber_capability {cap_hash} does not verify in this peer's frame: {code}"
             )));
@@ -1313,6 +1304,10 @@ impl Engine {
             }
         };
 
+        if !self.live_at_delivery(&work).await {
+            return;
+        }
+
         tracing::debug!(
             subscription_id = %work.subscription_id,
             deliver_uri = %work.request.deliver_uri,
@@ -1407,6 +1402,136 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// [`entity_protocol::stored_capability_verifies`] over a capability this
+    /// engine stored, with the granter's and leaf grantee's identities read
+    /// from durable state — the ONE call both the load re-arm and delivery
+    /// liveness make, so the two cannot ask different questions.
+    async fn stored_verifies(
+        &self,
+        local_identity: Hash,
+        cap_entity: &Entity,
+    ) -> Result<Result<(), &'static str>, entity_store::StoreError> {
+        let mut identities = HashMap::new();
+        if let Ok(cap) = CapabilityToken::from_entity(cap_entity) {
+            for h in cap.granter.as_single().into_iter().chain([&cap.grantee]) {
+                if let Some(identity) = self.content_store.load(h).await? {
+                    identities.insert(*h, identity);
+                }
+            }
+        }
+        entity_protocol::stored_capability_verifies(
+            &self.local_peer_id,
+            local_identity,
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
+            cap_entity,
+            &identities,
+        )
+        .await
+    }
+
+    /// ⛔ **The stored capability is checked LIVE at each delivery** (A-67
+    /// DRAFT 3 Amendment 1 §13.1): a subscriber whose capability was revoked,
+    /// lapsed, or whose root's record is gone is delivered nothing more, and
+    /// the subscription ends — binding §4.7's `lost` marker with the failed
+    /// check's code (Amendment 2 §14.1, *a liveness end*). Without it a
+    /// reader whose share was taken back kept receiving every edit, payload
+    /// included (browser-rust's teardown leg (b); arch `-28-i` A-28i-1).
+    ///
+    /// The predicate is [`entity_protocol::stored_capability_verifies`], the
+    /// one the load re-arm asks ([`Self::rearm`]) — one rule, one statement.
+    ///
+    /// - A notification queued for a subscription that has since ended is
+    ///   dropped: there is no record left to judge it live by.
+    /// - `subscriber_capability: None` is a `subscribe` that served no
+    ///   principal — the peer's own authority, live for this process.
+    /// - A read that failed establishes nothing: this notification is withheld
+    ///   (`lost`, `500 storage_error`) and the subscription is NOT ended — a
+    ///   destructive act needs its precondition established (§6.7.6).
+    async fn live_at_delivery(&self, work: &DeliveryWork) -> bool {
+        let stored = self
+            .subscriptions
+            .read()
+            .unwrap()
+            .get(&work.subscription_id)
+            .map(|s| s.data.subscriber_capability);
+        let Some(subscriber_capability) = stored else {
+            tracing::debug!(
+                subscription_id = %work.subscription_id,
+                "subscription engine: subscription ended; dropping a queued notification"
+            );
+            return false;
+        };
+        let Some(cap_hash) = subscriber_capability else {
+            return true;
+        };
+        let verdict = match self.local_identity {
+            None => Ok(Err("capability_denied")),
+            Some(local_identity) => match self.content_store.load(&cap_hash).await {
+                Err(e) => Err(e),
+                Ok(None) => Ok(Err("capability_denied")),
+                Ok(Some(cap_entity)) => self.stored_verifies(local_identity, &cap_entity).await,
+            },
+        };
+        let (code, status, end) = match verdict {
+            Ok(Ok(())) => return true,
+            Ok(Err(code)) => (code, 403, true),
+            Err(e) => {
+                tracing::error!(
+                    subscription_id = %work.subscription_id,
+                    error = %e,
+                    "subscription §13.1: the subscriber capability's liveness could not be \
+                     read; this notification is withheld"
+                );
+                ("storage_error", 500, false)
+            }
+        };
+        tracing::warn!(
+            subscription_id = %work.subscription_id,
+            subscriber_capability = %cap_hash,
+            code,
+            "subscription §13.1: the subscriber capability is not live at delivery"
+        );
+        if let Err(e) = crate::chain_error::write_lost_error_marker_async(
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
+            &self.local_peer_id,
+            &work.chain_id,
+            &work.subscription_id,
+            &work.request.deliver_uri,
+            code,
+            status,
+            crate::chain_error::capture_failure_timestamp_ms(),
+            &crate::chain_error::MarkerAttribution {
+                author: work.author,
+                caller_capability: work.caller_capability,
+                request_id: work.request_id.clone(),
+                operation: "deliver",
+            },
+        )
+        .await
+        {
+            tracing::error!(
+                subscription_id = %work.subscription_id,
+                error = %e,
+                "subscription §14.1: the liveness end's lost marker did not land"
+            );
+        }
+        if end {
+            if let Err(e) = self
+                .terminate_subscription_async(&work.subscription_id)
+                .await
+            {
+                tracing::error!(
+                    subscription_id = %work.subscription_id,
+                    error = %e,
+                    "subscription §13.1: a subscription no longer live could not be ended"
+                );
+            }
+        }
+        false
     }
 
     /// Find subscriptions matching a path.
@@ -2081,6 +2206,10 @@ mod tests {
             caller_capability: None,
             request_id: None,
         };
+
+        // Delivery is judged against the registered subscription (§13.1); one
+        // serving no principal is live for this process.
+        engine.register(make_sub_data("sub-deliver", "/peer1/*"));
 
         // Success case.
         let ok_fn: DeliverFn = Arc::new(|_req| Box::pin(async move { Ok::<(), HandlerError>(()) }));

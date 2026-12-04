@@ -2124,6 +2124,15 @@ it is a row asserting the plant works.**
 by a register with no capability read. **Provenance:** 2026-11-21, arch `ROUTING-2026-11-21-r` §4 (go `-21-a`
 G-21a-2), go S-3 and its bare-`*` load row.
 
+⚠ **`stored_capability_verifies` needs the granter's AND the leaf grantee's identities in `included`.** The chain
+verifier resolves grantees from the bundle it is handed, not the store, so a call with an empty map answers
+`capability_denied` for an honest, live capability — measured 2026-11-28, when the first cut of §13.1's delivery
+liveness passed `HashMap::new()` and every live subscriber stopped being delivered (nine rows red). Call it through
+`Engine::stored_verifies`, the one call the load re-arm and delivery liveness share; a third caller passes both
+identities. **Delivery liveness** (A-67 DRAFT 3 Amendment 1 §13.1, arch `-28-i` A-28i-1) runs in
+`Engine::live_at_delivery` before every `deliver_fn`; rows `extensions/subscription/src/tests/delivery_liveness.rs`;
+go's cross-peer row `subscription_delivery_stops_when_the_subscriber_capability_is_revoked` (red before 2026-11-28's fix, green after).
+
 ## ⛔ A hash is a read, and so is a path: a subscriber without `get` is told THAT, never WHAT or WHERE (G-20d-3)
 
 **Mechanism.** A subscriber holding `subscribe` and no tree `get` over its pattern was delivered, for every write

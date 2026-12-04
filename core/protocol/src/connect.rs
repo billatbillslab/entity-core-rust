@@ -3759,10 +3759,9 @@ mod connect_refusal_order_tests {
 /// `409`, whatever these members hold."* So this is called **below** the
 /// unimplemented-operation refusal and below the state arms, never above them.
 ///
-/// ⚠ **`once: false` is not refused** — it is the same request as no `once`
-/// (§3.2, §4.2b), on a connect operation as anywhere else. Only `once: true`
-/// is a claim, and on a frame with no author it has no record key either
-/// (§4.2b item 1).
+/// ⚠ **`once` is not in the list** (`0.8.3.40`): it left the core, so on a
+/// connect EXECUTE as anywhere it is an unknown member, ignored (§2.10) — a
+/// connect carrying `once: true` is answered as one without it.
 ///
 /// ⚠ **`audience` is in the list, which is the part that does not follow from
 /// the others.** §4.2a requires `audience` *with `author`*, so a reader could
@@ -3780,8 +3779,6 @@ pub fn connect_execute_member_refusal(
         "audience"
     } else if fields.expires_at.is_some() {
         "expires_at"
-    } else if fields.once == Some(true) {
-        "once: true"
     } else {
         return None;
     };
@@ -3789,8 +3786,8 @@ pub fn connect_execute_member_refusal(
         400,
         "invalid_request",
         format!(
-            "a connect EXECUTE carries none of `author`, `capability`, `audience`, \
-             `expires_at` and no `once: true`, and this one carries `{offending}` — it is \
+            "a connect EXECUTE carries none of `author`, `capability`, `audience` and \
+             `expires_at`, and this one carries `{offending}` — it is \
              the session's own operation, with no author and no signature, so each of \
              those is a claim nobody signed (§4.2a, §4.7 step 4; 0.8.3.29)"
         ),

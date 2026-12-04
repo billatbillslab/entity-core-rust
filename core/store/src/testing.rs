@@ -62,6 +62,13 @@ impl ColdBodiesStore {
         self.unreadable.lock().unwrap().insert(hash);
     }
 
+    /// Undo [`make_unreadable`](Self::make_unreadable): the fault cleared, as
+    /// a retried disk read does. What lets a row show that a caller which
+    /// met the fault did not act on it for good.
+    pub fn make_readable(&self, hash: Hash) {
+        self.unreadable.lock().unwrap().remove(&hash);
+    }
+
     /// Make `hash` **cold** whatever its size: held, `has` and `header`
     /// answer, and `load` reads it
     /// (counted, and waiting once if [`set_loads_wait_once`](Self::set_loads_wait_once)).

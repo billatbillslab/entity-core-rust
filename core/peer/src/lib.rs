@@ -66,6 +66,7 @@ pub mod session_entity;
 /// The seam between §4.0's session layer and §1.6's frame stream — the only
 /// place `core/session` (a leaf, no I/O) is given a socket.
 pub mod session_link;
+mod session_slot;
 pub mod signature_handler;
 /// EXTENSION-NETWORK §6.7.1 srflx gathering — the client half that turns a
 /// reflector's observation into the `srflx` candidate a punch fires at. Needs
@@ -1521,6 +1522,11 @@ impl PeerBuilder {
 
     /// Register a custom handler. It will be registered and bootstrapped
     /// in `build()` after core handlers but before extensions.
+    ///
+    /// `pattern()` may be bare (`app/echo`) or qualified with this peer
+    /// (`/{peer_id}/app/echo`); both register at the qualified key resolution
+    /// asks for. Any other shape — another peer's prefix, an absolute path
+    /// under no peer — refuses `build()`.
     pub fn handler(mut self, handler: Arc<dyn Handler>) -> Self {
         self.custom_handlers.push(handler);
         self
@@ -2094,16 +2100,33 @@ impl PeerBuilder {
         }
 
         // --- Custom handlers ---
+        // ⛔ BR-26d-1: ONE pattern, TWO consumers — the manifest below is written
+        // at `/{pid}/{bare}`, and resolution asks the registry at that same
+        // qualified prefix. Registering `pattern()` verbatim made a bare
+        // pattern invisible to the registry while its manifest still landed,
+        // so dispatch resolved tree-only and refused 501 naming compute. Both
+        // consumers take the one qualified key; a pattern that is neither bare
+        // nor this peer's cannot be reached here and refuses the build.
         for h in self.custom_handlers {
             let pattern = h.pattern().to_string();
             let bare_pattern = entity_entity::EntityUri::strip_peer_prefix(&pattern).to_string();
+            let qualified = format!("/{}/{}", pid, bare_pattern);
+            if bare_pattern.is_empty()
+                || bare_pattern.starts_with('/')
+                || (pattern != bare_pattern && pattern != qualified)
+            {
+                return Err(PeerError::BuildError(format!(
+                    "custom handler pattern {pattern:?} is neither a bare pattern nor \
+                     qualified with this peer ({pid}), so no dispatch here can resolve it"
+                )));
+            }
             let name = bare_pattern
                 .rsplit('/')
                 .next()
                 .unwrap_or(&bare_pattern)
                 .to_string();
             let ops: Vec<String> = h.operations().iter().map(|s| s.to_string()).collect();
-            handler_registry.register(h);
+            handler_registry.register_at(qualified, h);
             let op_refs: Vec<&str> = ops.iter().map(|s| s.as_str()).collect();
             bootstrap_handler(
                 &content_store,
@@ -9219,7 +9242,6 @@ mod tests {
             None,
             remote::AuthoredTerms {
                 expires_at: Some(ahead),
-                once: None,
             },
             entity_hash::default_hash_format(),
         )
@@ -9497,7 +9519,6 @@ mod tests {
             None,
             remote::AuthoredTerms {
                 expires_at: Some(ahead),
-                once: None,
             },
             entity_hash::default_hash_format(),
         )

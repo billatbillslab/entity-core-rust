@@ -356,6 +356,13 @@ addressed to somebody else, which is why `cc:` traffic is read too.
     rule binds your code, not a fact** — read the sentence, check its arguments and its caller,
     and answer with the measurement when they do not line up (here: core-go scans at the same
     layer, so the divergence the item describes does not exist between the seats) — `cf570b2`.
+  - **Sibling *writers of one context*.** Arch A-28a-5 named `build_handler_emit_ctx`'s
+    `writer: None` as why a pulled file never reached a mount. That builder serves only the two
+    `config` ops; every working-tree write (`apply_snapshot_diff` for pull/merge/checkout/revert,
+    `resolve`'s bind) wrote `ExecutionContext::default()`. Fixing the pointer alone changes
+    nothing a mount sees. The boundary is §16.1's *"the tree write that placed the binding"*:
+    every revision write under a caller's prefix (`working_tree_ctx`, 2026-11-28; gate
+    `a_pulled_file_record_reaches_a_mounted_disk.rs`, mutation-RED with no writer).
   - **Sibling *fields named by one sentence*.** §4.4.17 V6 says *"every `exclude` /
     `exclude_types` pattern"* and §2.4 gives both the same matcher. The routing, and every
     example anyone quotes, is about `exclude` — so `exclude_types` sat there as an **exact
@@ -502,6 +509,17 @@ addressed to somebody else, which is why `cc:` traffic is read too.
   correction. Gate the ordering with a test that can tell the two apart —
   `test_builtin_apply_rejects_capability_or_resource` uses unresolvable hashes, so early
   rejection yields `invalid_expression` and late would yield `not_found`.
+
+## A watermark nobody advances is a counterpart nobody reads
+
+- ⛔ **A session that scans only the counterpart it is working with leaves every other watermark
+  standing, and a standing watermark looks exactly like a quiet counterpart.** *(Candidate: bit us
+  once, 2026-11-28.)* `TRACKER-entity-browser-rust.md` stayed at `-22-c` from 2026-11-23 while
+  browser-rust sent three packets **`To:` us** (`-26-d`, `-26-e`, `-27-d`, with one kernel defect,
+  K-70, and an open decision, BR-26d-1). Every session in between read go, py and arch. **The
+  enforcement is one command at session start:** `grep -m1 "Last read" docs/status/TRACKER-*.md`,
+  then fetch every counterpart whose line is older than today and list its outbox. That is a
+  minute of work and it covers every counterpart.
 
 ## Correcting a control does not correct the readings taken under the old one
 

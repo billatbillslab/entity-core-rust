@@ -53,18 +53,13 @@ use entity_sdk::PeerContextBuilder;
 /// operation, an answer a test can recognize. Deliberately **not** a mock of
 /// the SDK's `HandlerBody` — the whole point is the trait-object road.
 ///
-/// ⛔⛔ **`pattern()` must be PEER-QUALIFIED — `/{peer_id}/app/echo`, not
-/// `app/echo`.** `HandlerRegistry::register` keys on `pattern()` verbatim, and
-/// `load_resolved_handler` looks the registry up at the **same fully-qualified
-/// prefixes** it walks the tree at, so a bare pattern registers under a key
-/// nothing ever asks for. The handler is then invisible to the registry while
-/// `bootstrap_handler` still writes its tree manifest — and the dispatch
-/// resolves **tree-only** and refuses `501 unsupported_operation` with *"no
-/// runnable body … no expression evaluator"*, a sentence that names the
-/// compute extension and not the missing prefix. Every core and extension
-/// handler holds a `qualified_pattern` field for this reason
-/// (`core/tree/src/lib.rs:1217`, `extensions/signaling/src/handler.rs:174`).
-/// Measured here first, 2026-11-26, by writing it the wrong way.
+/// `pattern()` is qualified here (`/{peer_id}/app/echo`). Until BR-26d-1 it
+/// had to be: `HandlerRegistry::register` keyed on `pattern()` verbatim while
+/// resolution asks at the qualified prefix, so a bare pattern registered under
+/// a key nothing asked for, its manifest still landed, and dispatch refused
+/// `501` naming compute. `PeerBuilder` now registers both shapes at the one
+/// qualified key; the bare shape is covered in
+/// `core/peer/tests/a_custom_handler_registers_where_resolution_looks.rs`.
 struct EchoHandler {
     qualified_pattern: String,
 }

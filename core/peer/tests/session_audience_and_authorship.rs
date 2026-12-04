@@ -493,7 +493,6 @@ async fn row4_a_carried_request_is_carried_and_never_lent_the_carriers_authority
             "aud-row4a",
             remote::AuthoredTerms {
                 expires_at: Some(far_future()),
-                once: None,
             },
         ),
     )
@@ -645,7 +644,6 @@ async fn row5_the_refusal_order_is_structure_then_signature_then_deadline_then_c
             "aud-row5b",
             remote::AuthoredTerms {
                 expires_at: Some(well_past()),
-                once: None,
             },
         )),
     )
@@ -677,7 +675,6 @@ async fn row5_the_refusal_order_is_structure_then_signature_then_deadline_then_c
                 "aud-row5c",
                 remote::AuthoredTerms {
                     expires_at: Some(well_past()),
-                    once: None,
                 },
             ),
         )

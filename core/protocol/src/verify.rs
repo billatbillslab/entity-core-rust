@@ -2233,10 +2233,6 @@ pub struct ExecuteFields {
     /// so the enforcement point is the structure step at the dispatcher
     /// ([`crate::carried::structure_refusal`]) and cannot be the type.
     pub expires_at: Option<u64>,
-    /// **`once` — the author asking for at-most-once at its audience**
-    /// (§4.2b). `None` and `Some(false)` are the same fact: the author did not
-    /// ask.
-    pub once: Option<bool>,
 }
 
 pub fn decode_execute_fields(data: &[u8]) -> Result<ExecuteFields, ProtocolError> {
@@ -2253,7 +2249,6 @@ pub fn decode_execute_fields(data: &[u8]) -> Result<ExecuteFields, ProtocolError
     let mut capability = None;
     let mut audience = None;
     let mut expires_at = None;
-    let mut once = None;
 
     for (k, v) in map {
         match k.as_text() {
@@ -2280,14 +2275,12 @@ pub fn decode_execute_fields(data: &[u8]) -> Result<ExecuteFields, ProtocolError
             Some("expires_at") => {
                 expires_at = v.as_integer().and_then(|i| u64::try_from(i).ok());
             }
-            Some("once") => once = v.as_bool(),
             _ => {}
         }
     }
 
     Ok(ExecuteFields {
         expires_at,
-        once,
         request_id: request_id.ok_or(ProtocolError::MissingField("request_id"))?,
         uri: uri.ok_or(ProtocolError::MissingField("uri"))?,
         operation: operation.ok_or(ProtocolError::MissingField("operation"))?,

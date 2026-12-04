@@ -61,7 +61,6 @@ pub const DECLARED: &[&str] = &[
     "capability",
     "audience",
     "expires_at",
-    "once",
 ];
 
 fn is_text(v: &ciborium::Value) -> bool {
@@ -305,9 +304,6 @@ pub fn member_types_refusal(execute: &Entity) -> Option<String> {
             "expires_at" => {
                 (!is_uint(v)).then(|| "`expires_at` is not an unsigned integer (§3.2)".to_string())
             }
-            "once" => {
-                (v.as_bool().is_none()).then(|| "`once` is not a boolean (§3.2, §4.2b)".to_string())
-            }
             _ => None,
         };
         if bad.is_some() {
@@ -399,6 +395,24 @@ mod tests {
             "control: without this every row below is satisfied by a step that refuses \
              everything"
         );
+    }
+
+    /// ⛔ **`once` left the core at `0.8.3.40`**: on an EXECUTE it is now an
+    /// unknown member, MUST-ignore (§2.10) — of any type, and never refused
+    /// here. Mutation: `"once"` restored to the declared set → RED.
+    #[test]
+    fn once_is_an_unknown_member_and_is_ignored_whatever_it_holds() {
+        for v in [
+            ciborium::Value::Bool(true),
+            text("true"),
+            ciborium::Value::Integer(1.into()),
+        ] {
+            assert_eq!(
+                member_types_refusal(&with("once", cbor(&v))),
+                None,
+                "`once` carrying {v:?} is ignored, not judged (0.8.3.40)"
+            );
+        }
     }
 
     /// ⛔ **The two STATED MINIMUMS** (§5.2, §3.2): `request_id: ""` and
@@ -515,8 +529,6 @@ mod tests {
             ("audience", ciborium::Value::Integer(5.into())),
             ("expires_at", text("soon")),
             ("expires_at", ciborium::Value::Integer((-1).into())),
-            ("once", text("true")),
-            ("once", ciborium::Value::Integer(1.into())),
             ("bounds", ciborium::Value::Integer(5.into())),
             ("deliver_to", ciborium::Value::Integer(5.into())),
         ];

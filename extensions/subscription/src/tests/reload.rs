@@ -86,7 +86,7 @@ impl Fixture {
         }
     }
 
-    fn writer(&self) -> Arc<dyn WritePipeline> {
+    pub(crate) fn writer(&self) -> Arc<dyn WritePipeline> {
         entity_store::Unhooked::over(self.index.clone())
     }
 
@@ -217,7 +217,7 @@ impl Fixture {
     /// `subscribe` as the inbound wire dispatch hands it to the handler: the
     /// verified capability as principal AND `capability_hash`, the serve bound
     /// the handler declares, every entity the envelope carried in `included`.
-    async fn subscribe(
+    pub(crate) async fn subscribe(
         &self,
         handler: &SubscriptionHandler,
         cap: &Entity,
@@ -431,7 +431,7 @@ impl Fixture {
         out
     }
 
-    fn handler(&self) -> SubscriptionHandler {
+    pub(crate) fn handler(&self) -> SubscriptionHandler {
         let engine = Arc::new(self.engine_over(self.writer()));
         SubscriptionHandler::new(
             engine,

@@ -56,6 +56,39 @@ from here.** Memory is where a finding waits while it is still only prose.
   `-race` or test-starved"*). Corollary for reporting: **a concurrency fix's wire number is the
   evidence; the in-tree green is not.** Ours went 4-of-8-lost → PASS 5/5 at ~30ms, and the
   image label must read `dirty` at your HEAD or you measured a stale binary.
+- ⛔ **RATIFIED 2026-11-28 — second shape: the handshake token's SLOT** (post-`0.8.3.39` -B B1;
+  go `ROUTING-2026-11-27-f-…-39-b-b1-is-live-at-rust-relay-of-27-k-and-the-client-note`).
+  `mint_or_reuse_handshake_token` read `/{us}/system/peer/session/{hex}`, awaited the marker
+  probe, the issuance record and the prior's revoke, then wrote the slot. Two authenticates for
+  one identity read one prior, each revoked only it, and **both fresh tokens stayed live**: go's
+  `B1-a` honored 2 of 6, 3/3, with every row of ours green. The dialer's `held_capability`
+  write and `connect:renew`'s rewrite read-modify-write the **same row**, so either could
+  restore a stale `minted_capability` and leave the fresh token named by nothing. **The rule
+  holds as stated; the new half is the deferred store:** the guard (`crate::session_slot`,
+  keyed by the row's path) is held **until `scope::commit_now` returns**, because on SQLite /
+  IndexedDB a scope's write is invisible to every other scope, and a lock dropped at the `put`
+  lets the next holder read the prior anyway. **Enforcement:** every writer of the row takes
+  `session_slot::lock` (grep `with_minted\|with_held\|new_minted(\|new_held(` outside tests: three
+  sites, all locked); row `b1_concurrent_authenticates_for_one_identity_leave_one_token_honored`.
+  ⚠ **That row was VACUOUS on the in-memory index** — green 3/3 with the lock deleted, the
+  same finding as above. A `WaitingIndex` that sleeps on a session-row `lookup` (the shape a
+  real store has) made it mutation-RED 3/3 (8 delivered, 8 honored). **A race row over a store
+  that never suspends measures nothing; make the read WAIT, then mutate.** The wire number is
+  go's `B1-a`.
+- ⛔ **Third shape, 2026-11-28 — a READ-THROUGH CACHE filled after awaited reads** (K-71,
+  browser-rust `ROUTING-2026-11-28-f-entity-core-rust-K-71-…`). `RevisionEngine::
+  loaded_auto_version_configs` read `None`, awaited `scan_all` and a `load` per config, then
+  wrote `Some(result)` **unconditionally**. A config `set` whose event invalidated during that
+  suspension was overwritten by the listing taken before it, and the new prefix minted no version
+  until the next config change — one join in two at browser-rust over IndexedDB. **A cache fill is
+  the write half of a read-modify-write; the invalidation is the other writer.** Fix: a generation
+  every invalidation bumps, compared before the fill (`ConfigCache`). ⚠ **And the deferred-store
+  half again:** the hook invalidates at write time, before the config binding is visible to other
+  scopes, so it invalidates a second time in `scope::after_commit`. **Enforcement:** row
+  `a_load_suspended_across_a_config_write_does_not_cache_the_stale_listing` (a `HeldScan` index
+  that reads, then waits — mutation-RED with the generation check deleted); grep for a cache
+  `= Some(` after an `.await` in the same `fn` with no generation compare. ⚠ The after-commit
+  invalidation has **no row of its own** (needs a deferred store in-tree).
 
 ## A MUST-write owes a collector
 
@@ -312,6 +345,36 @@ one_scopes_refusal_is_not_every_scope_in_its_batch,
 a_queued_write_does_not_land_over_a_scope_that_committed_ahead_of_it}`, and
 `tests::a_scoped_dedup_of_an_unflushed_body_is_not_kept_until_that_body_is`. Each was mutated
 red. **Grep:** `durable_through(` reached from a scoped road.
+
+## ⛔ A single-flight gate makes one stuck attempt a stuck PEER, and a deadline alone makes it N deadlines (2026-11-29, K-73) — the ratified second shape of K-49
+
+**Symptom:** after a pooled connection drops, one `connecting to remote peer` and then nothing:
+no error, no timeout, and every later dispatch to that peer enters and never leaves
+(`entity-browser-rust` measured 1,996 over 50 minutes on a person's desktop).
+
+**Mechanism.** `get_or_connect` holds §10.3 obligation 5's per-peer `dial_gate` across the
+transport connect and the handshake, and neither had a deadline. The only clock in `remote.rs`
+was the per-*request* one, which starts once a connection exists. So a counterpart that accepted
+the socket and never answered held the gate forever. ⚠ **Bounding the attempt is half the fix.**
+With the deadline and nothing else, N queued misses each take the gate in turn and each wait a
+full deadline: the queue still drains at one deadline per caller. **The rule:** the gate carries
+the outcome of the attempt it serialized (`DialGuard::record` / `failed_while_waiting`). A caller
+that arrived while that attempt ran ends with its failure. A caller that arrives later gets an
+attempt of its own, or one dead moment would end every later dispatch. This is K-49's rule (*wait
+for what you relied on, not for the whole sequence*) in a second shape, so it is **ratified** in
+`AGENTS.md`.
+⚠ **Every road that dials owes the bound**, not only the one the report named: the lazy dial,
+`connect_and_pool`, the handshake after a §10.3 traversal (the traversal has its own budget; the
+handshake after it had none), and the public `perform_connect*` (carrier, srflx, the `cmd/`
+tools). The bound therefore lives in `perform_connect_granting`, which every handshake goes
+through, with the caller's deadline threaded in so that a connect and its handshake share one
+budget.
+**Enforcement:** `core/peer/tests/a_dial_into_a_silent_counterpart_ends.rs`: three rows, each
+mutation-red. Removing the shared outcome makes the queue row fail (5 connects, past its bound).
+Making either connect unbounded, or the handshake unbounded, fails its own row. Each row runs
+under an outer timeout so that the defect FAILS rather than hangs. **Grep:** an `.await` on a
+counterpart (`connect(`, `read_frame(`, `initiate_on(`) reached with no `until_deadline` /
+`timeout` above it.
 
 ## "A write is visible, then refused by a hook": no such state exists
 

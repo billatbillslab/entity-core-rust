@@ -2496,6 +2496,11 @@ pub(crate) async fn mint_or_reuse_handshake_token(
         shared.peer_id,
         crate::session_entity::PeerSession::relative_path(&grantee_hash)
     );
+    // ⛔ **B1: the slot is held from this read to the commit of its write**
+    // (post-`0.8.3.39` -B §4.2, "in the same step"). Two authenticates for one
+    // identity each read the same prior and revoked only it, and both fresh
+    // tokens stayed live (go's `B1-a`, 2 honored of 6). `crate::session_slot`.
+    let _slot = crate::session_slot::lock(&session_path).await;
     let existing_session = shared.tree.load(&session_path).await?.and_then(|e| {
         match crate::session_entity::PeerSession::from_entity(&e) {
             Ok(s) => Some(s),
@@ -2796,6 +2801,10 @@ pub(crate) async fn mint_or_reuse_handshake_token(
                 )));
             }
         }
+        // ⛔ B1: committed before the slot is released — a deferred store's
+        // pending write is invisible to the next holder, which would read the
+        // prior again. A commit that fails delivers nothing (`507`/`500`).
+        entity_store::scope::commit_now().await?;
         cap_entity
     };
 
@@ -3243,7 +3252,7 @@ pub(crate) async fn dispatch_request_on_session(
 
 /// ⛔ **Carried admission's dispatch** (`EXTENSION-INBOX` §3.2a step 5): the
 /// carried EXECUTE runs through **this** dispatcher — every step of §5.2's
-/// `verify_request` order, its own `expires_at` and its `once` — as its
+/// `verify_request` order and its own `expires_at` — as its
 /// author's request, and **never** a second verification written for it
 /// (`AGENTS.md`: one rule, every statement).
 ///
@@ -3351,8 +3360,7 @@ async fn dispatch_request_unsaved(
             entity_handler::STATUS_UNAVAILABLE,
             "session_closing",
             "this peer has stopped admitting and is closing this session; the request was \
-             NOT admitted and may be sent again as a new request, or unchanged if it \
-             carries `once` (§4.0 Close step 1, §4.2a)",
+             NOT admitted and may be sent again as a new request (§4.0 Close step 1, §4.2a)",
         )
         .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
     }
@@ -3911,31 +3919,6 @@ async fn dispatch_request_unsaved(
             return build_error_response(&fields.request_id, status, code, &message)
                 .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
         }
-
-        // ⛔ **§6's structural refusals for `once`, beside §3's** (§4.2b item
-        // 1). A `once` request with no `author` has no record key, and one with
-        // no `expires_at` has no record lifetime: both `400 invalid_request`,
-        // **at a peer that does not offer `once` as much as at one that does**
-        // — the `501` is a different step and comes last (go's
-        // `session_once_without_expires_at_400` reads `400` from every peer).
-        if let Some((status, code, message)) = entity_protocol::carried::once_structural_refusal(
-            fields.once,
-            fields.author,
-            fields.expires_at,
-            // ⚠ **`None` = this peer does not offer `once`**, so item 4's
-            // longest-lifetime arm cannot apply: there is no bound to exceed,
-            // and the answer to a well-formed `once` here is the `501`.
-            None,
-            entity_capability::Clocks::now().f_ms,
-        ) {
-            tracing::warn!(
-                request_id = %fields.request_id,
-                "inbound EXECUTE asks for `once` and is structurally incapable of it \
-                 (§4.2b item 1)"
-            );
-            return build_error_response(&fields.request_id, status, code, &message)
-                .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
-        }
     }
 
     // Verify the request. §5.2's revocation step is **unconditional** under
@@ -4037,12 +4020,6 @@ async fn dispatch_request_unsaved(
     let wielded_cap = entity_protocol::decode_execute_fields(&envelope.root.data)
         .ok()
         .and_then(|f| f.capability);
-    // Read once here and carried to the `once` step, which is LAST before the
-    // handler (§4.2b): decoding the root again down there would read the same
-    // bytes twice and invite the two reads to drift.
-    let once_requested = entity_protocol::decode_execute_fields(&envelope.root.data)
-        .ok()
-        .and_then(|f| f.once);
     let mut included_for_resolve = envelope.included.clone();
     if let Some(bundle) = shared
         .minted_reentry_grants
@@ -4943,20 +4920,12 @@ async fn dispatch_request_unsaved(
         (None, HashMap::new())
     };
 
-    // ⛔ **OPERATION-EXISTENCE, AND IT COMES BEFORE THE `once` STEP `[MUST]`**
-    // (§5.2's order and §6.5's chain, `0.8.3.29`: *"So it comes after
-    // operation-existence too, which §6.5 tests inside the handler step: a
-    // `once` request naming an operation the handler does not implement is
-    // `501 unsupported_operation` and is not recorded."*).
-    //
-    // ⛔ **IT WAS THE OTHER WAY ROUND HERE, AND THE TWO CODES ARE BOTH `501`**
-    // — which is why nothing caught it. Our operation-existence refusal is the
-    // handler's own `HandlerError::NotSupported`, raised **inside**
-    // `handle()`, so it ran *after* the `once` step below: a `once: true`
-    // request naming an operation we do not implement answered `501
-    // once_unsupported` where the fold says `501 unsupported_operation`. A row
-    // asserting only the status cannot see it (`AGENTS.md`: *a row that asserts
-    // only the `status` cannot see a wrong `code`*).
+    // ⛔ **OPERATION-EXISTENCE, before the handler runs `[MUST]`** (§5.2's
+    // order, §6.5's chain: operation-existence is the last step before the
+    // handler). Our refusal is the compiled handler's own declaration, read
+    // here rather than as `HandlerError::NotSupported` from inside `handle()`.
+    // (It was placed ahead of §4.2b's `once` step; `once` left the core at
+    // `0.8.3.40`, and the step with it.)
     //
     // ⚠ **Compiled handlers only, deliberately.** `Handler::operations()` is
     // the compiled handler's own declaration; an entity-native handler's
@@ -4976,58 +4945,19 @@ async fn dispatch_request_unsaved(
                 request_id = %verified.request_id,
                 operation = %verified.operation,
                 handler = %resolved_handler_name(&resolved),
-                "the resolved handler does not implement this operation — §6.2's 501, \
-                 ahead of the `once` step (§5.2's order)"
+                "the resolved handler does not implement this operation — §6.2's 501"
             );
             return build_error_response(
                 &verified.request_id,
                 STATUS_NOT_SUPPORTED,
                 "unsupported_operation",
                 &format!(
-                    "the handler at {} does not implement {:?} (§6.2; tested before the \
-                     `once` step, §5.2's order)",
+                    "the handler at {} does not implement {:?} (§6.2)",
                     resolved.pattern, verified.operation
                 ),
             )
             .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
         }
-    }
-
-    // ⛔ **THE `once` STEP — LAST BEFORE THE HANDLER `[MUST]`** (§4.2b items
-    // 2–3; carried-request DRAFT 3 §3's order, F110).
-    //
-    // > *"The `once` step comes last, after every refusal that could stop the
-    // > handler. §3.3 makes every `501` reachable only after `check_permission`,
-    // > and `once_unsupported` keeps that one-line rule. A record written for a
-    // > request that is then refused would make a later `409` say 'it was
-    // > admitted' when it was not."*
-    //
-    // Everything that could refuse this request has already run: the address
-    // gate, structure, the signature, the author's deadline, the chain, scope,
-    // validity, revocation, and the handler's own grant.
-    //
-    // ⛔ **This peer does NOT offer `once`, so the step is its `501` arm, and
-    // the refusal is the honest answer rather than the cheap one `[MUST]`**
-    // (item 2): *"It MUST NOT execute it as if the field were absent: an
-    // ignored `once` is a guarantee the author was told it had."* That is also
-    // why `once` is a **core** field — an unknown field is MUST-ignore
-    // ([ADR-0002]), so only a core field can oblige a refusal.
-    //
-    // ⚠ **We also declare nothing**, which is the other half: `once_max_ms` is
-    // absent from this peer's `hello` and `authenticate`, and *"an author MUST
-    // NOT send `once` to a peer that has not declared it"* (RP-2). So a
-    // conformant counterpart never reaches this arm, and reaching it means the
-    // author ignored our declaration — which still gets a refusal, never a run.
-    if let Some((status, code, message)) =
-        entity_protocol::carried::once_unsupported_refusal(once_requested, false)
-    {
-        tracing::warn!(
-            request_id = %verified.request_id,
-            "`once` requested and this peer does not offer it — refused at the `once` \
-             step, after every other refusal (§4.2b item 2)"
-        );
-        return build_error_response(&verified.request_id, status, code, &message)
-            .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
     }
 
     let mut builder = HandlerContext::builder(envelope.root.clone(), params)

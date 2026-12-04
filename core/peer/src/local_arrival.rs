@@ -96,7 +96,6 @@ pub(crate) fn dispatch_local_presenting<'a>(
         let local_pid = shared.keypair.peer_id();
         let terms = crate::remote::AuthoredTerms {
             expires_at: Some(entity_capability::Clocks::now().f_ms + LOCAL_ARRIVAL_LIFETIME_MS),
-            once: None,
         };
         let envelope = crate::remote::build_authenticated_execute_with(
             &shared.keypair,

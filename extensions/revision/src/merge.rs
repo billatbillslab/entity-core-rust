@@ -377,74 +377,78 @@ pub async fn merge_snapshots_with_rule(
                 merged.insert(path.clone(), *r);
             }
 
-            // Both have opinions, l != r.
+            // Both have opinions, l != r — §4.4.4 CLASSIFIES before any
+            // rule runs: a side equal to the base has not changed, so the
+            // other side's change is taken whatever the strategy. Neither
+            // `deletion_resolution` nor a merge strategy ever sees a path
+            // only one side changed (K-72: `keep-both` here moved a
+            // person's own edit to a `.keep-both-` copy on every pull
+            // that met any change on the other side).
+            (_, Some(l), Some(r)) if base_hash == Some(l) => {
+                // Only remote changed — take remote (may be a deletion).
+                merged.insert(path.clone(), *r);
+                if is_marker(r) {
+                    deletions.push(path.clone());
+                }
+            }
+            (_, Some(l), Some(r)) if base_hash == Some(r) => {
+                // Only local changed — keep local (may be a deletion).
+                merged.insert(path.clone(), *l);
+                if is_marker(l) {
+                    deletions.push(path.clone());
+                }
+            }
+
+            // Both changed differently.
             (_, Some(l), Some(r)) => {
                 let l_marker = is_marker(l);
                 let r_marker = is_marker(r);
                 if l_marker ^ r_marker {
-                    // Marker-vs-entity. Per EXTENSION-REVISION §2.3
-                    // Amendment 4, `deletion_resolution` applies only when
-                    // the classifier says "both changed differently". If
-                    // base equals one side, this is a clean three-way:
-                    // take whichever side changed.
-                    if base_hash == Some(l) {
-                        // Only remote changed from base — take remote.
-                        merged.insert(path.clone(), *r);
-                        if r_marker {
+                    // Marker-vs-entity — `deletion_resolution` (§2.3
+                    // Amendment 4): the per-call half first (H-7), else
+                    // the cascade.
+                    let dr = match rule.deletion_resolution {
+                        Some(dr) => dr,
+                        None => {
+                            find_deletion_resolution(path, location_index, store, local_peer_id)
+                                .await?
+                        }
+                    };
+                    let entity_side_hash = if l_marker { *r } else { *l };
+                    match dr {
+                        DeletionResolution::PreserveOnConflict => {
+                            // Entity supersedes the marker; delete silently discarded.
+                            merged.insert(path.clone(), entity_side_hash);
+                        }
+                        DeletionResolution::DeletionWins => {
+                            // Sticky delete; edit silently discarded.
+                            merged.insert(path.clone(), marker);
                             deletions.push(path.clone());
                         }
-                    } else if base_hash == Some(r) {
-                        // Only local changed from base — take local.
-                        merged.insert(path.clone(), *l);
-                        if l_marker {
-                            deletions.push(path.clone());
+                        DeletionResolution::ThreeWayFallthrough => {
+                            // Surface as conflict (edit-vs-edit shape).
+                            conflicts.push(ConflictInfo {
+                                path: path.clone(),
+                                base: base_hash.copied(),
+                                local: Some(*l),
+                                remote: Some(*r),
+                                strategy: "three-way-fallthrough".to_string(),
+                                handler: None,
+                            });
+                            // Pick local as the placeholder binding (live
+                            // tree apply will translate marker → unbind).
+                            merged.insert(path.clone(), *l);
                         }
-                    } else {
-                        // Both changed differently — `deletion_resolution`:
-                        // the per-call half first (H-7), else the cascade.
-                        let dr = match rule.deletion_resolution {
-                            Some(dr) => dr,
-                            None => {
-                                find_deletion_resolution(path, location_index, store, local_peer_id)
-                                    .await?
-                            }
-                        };
-                        let entity_side_hash = if l_marker { *r } else { *l };
-                        match dr {
-                            DeletionResolution::PreserveOnConflict => {
-                                // Entity supersedes the marker; delete silently discarded.
-                                merged.insert(path.clone(), entity_side_hash);
-                            }
-                            DeletionResolution::DeletionWins => {
-                                // Sticky delete; edit silently discarded.
-                                merged.insert(path.clone(), marker);
+                        DeletionResolution::Deterministic => {
+                            // EXTENSION-REVISION v3.3 D2: lower hash
+                            // wins under byte-wise lexicographic
+                            // comparison. The canonical marker hash
+                            // is stable, so the outcome converges
+                            // across peers.
+                            let winner = if l < r { *l } else { *r };
+                            merged.insert(path.clone(), winner);
+                            if winner == marker {
                                 deletions.push(path.clone());
-                            }
-                            DeletionResolution::ThreeWayFallthrough => {
-                                // Surface as conflict (edit-vs-edit shape).
-                                conflicts.push(ConflictInfo {
-                                    path: path.clone(),
-                                    base: base_hash.copied(),
-                                    local: Some(*l),
-                                    remote: Some(*r),
-                                    strategy: "three-way-fallthrough".to_string(),
-                                    handler: None,
-                                });
-                                // Pick local as the placeholder binding (live
-                                // tree apply will translate marker → unbind).
-                                merged.insert(path.clone(), *l);
-                            }
-                            DeletionResolution::Deterministic => {
-                                // EXTENSION-REVISION v3.3 D2: lower hash
-                                // wins under byte-wise lexicographic
-                                // comparison. The canonical marker hash
-                                // is stable, so the outcome converges
-                                // across peers.
-                                let winner = if l < r { *l } else { *r };
-                                merged.insert(path.clone(), winner);
-                                if winner == marker {
-                                    deletions.push(path.clone());
-                                }
                             }
                         }
                     }
@@ -474,21 +478,17 @@ pub async fn merge_snapshots_with_rule(
                             merged.insert(path.clone(), *l);
                         }
                         MergeStrategy::ThreeWay => {
-                            if base_hash.is_some() && base_hash == Some(l) {
-                                merged.insert(path.clone(), *r);
-                            } else if base_hash.is_some() && base_hash == Some(r) {
-                                merged.insert(path.clone(), *l);
-                            } else {
-                                conflicts.push(ConflictInfo {
-                                    path: path.clone(),
-                                    base: base_hash.copied(),
-                                    local: Some(*l),
-                                    remote: Some(*r),
-                                    strategy: "three-way".to_string(),
-                                    handler: None,
-                                });
-                                merged.insert(path.clone(), *l);
-                            }
+                            // The one-sided cases were classified above;
+                            // what reaches here is a real divergence.
+                            conflicts.push(ConflictInfo {
+                                path: path.clone(),
+                                base: base_hash.copied(),
+                                local: Some(*l),
+                                remote: Some(*r),
+                                strategy: "three-way".to_string(),
+                                handler: None,
+                            });
+                            merged.insert(path.clone(), *l);
                         }
                         MergeStrategy::KeepBoth => {
                             // R4: KeepBoth only for edit-vs-edit. Local
@@ -1500,6 +1500,85 @@ mod tests {
             .0
             .starts_with("shared.keep-both-"));
         assert_eq!(result.additional_bindings[0].1, h2);
+    }
+
+    /// K-72 — §4.4.4 classifies before any rule runs: a path only ONE side
+    /// changed takes that side's change under EVERY strategy, and no strategy
+    /// sees it. The shape an application found: one side edits `edited`, the
+    /// other adds `added`, both from one base. Every strategy, both directions,
+    /// on both roads to a strategy (the per-call override and the §5.1 config).
+    #[test]
+    fn a_path_only_one_side_changed_takes_that_change_under_every_strategy() {
+        const STRATEGIES: [&str; 7] = [
+            "three-way",
+            "source-wins",
+            "target-wins",
+            "keep-both",
+            "manual",
+            "lww",
+            STRATEGY_HANDLER_SENTINEL,
+        ];
+        for strategy in STRATEGIES {
+            for via_config in [false, true] {
+                for local_edits in [true, false] {
+                    let (store, li) = stores();
+                    if via_config {
+                        let cfg = entity_ecf::to_ecf(&entity_ecf::cbor_map! {
+                            "pattern" => entity_ecf::text("*"),
+                            "strategy" => entity_ecf::text(strategy),
+                            "handler" => entity_ecf::text("/test-peer/app/merge")
+                        });
+                        let cfg = Entity::new("system/revision/merge-config", cfg).unwrap();
+                        let cfg_hash = store.put(cfg).unwrap();
+                        li.set("/test-peer/system/revision/config/merge/path/all", cfg_hash);
+                    }
+                    let h_base = put_test_entity(&store, "test/type", "round 0");
+                    let h_edit = put_test_entity(&store, "test/type", "round 1");
+                    let h_added = put_test_entity(&store, "test/type", "added");
+
+                    let base = BTreeMap::from([("edited".to_string(), h_base)]);
+                    let editor = BTreeMap::from([("edited".to_string(), h_edit)]);
+                    let adder = BTreeMap::from([
+                        ("edited".to_string(), h_base),
+                        ("added".to_string(), h_added),
+                    ]);
+                    let (local, remote) = if local_edits {
+                        (&editor, &adder)
+                    } else {
+                        (&adder, &editor)
+                    };
+
+                    let result = run(merge_snapshots(
+                        Some(&base),
+                        local,
+                        remote,
+                        "data/",
+                        if via_config { None } else { Some(strategy) },
+                        &store,
+                        &li,
+                        Hash::zero(),
+                        Hash::zero(),
+                        "test-peer",
+                    ));
+
+                    let at = format!(
+                        "strategy {strategy}, {}, {} edited",
+                        if via_config { "config" } else { "override" },
+                        if local_edits { "local" } else { "remote" },
+                    );
+                    assert_eq!(result.merged_bindings["edited"], h_edit, "{at}");
+                    assert_eq!(result.merged_bindings["added"], h_added, "{at}");
+                    assert_eq!(result.merged_bindings.len(), 2, "{at}");
+                    assert!(result.conflicts.is_empty(), "{at}: {:?}", result.conflicts);
+                    assert!(
+                        result.additional_bindings.is_empty(),
+                        "{at}: {:?}",
+                        result.additional_bindings
+                    );
+                    assert!(result.deletions.is_empty(), "{at}");
+                }
+            }
+        }
     }
 
     // -----------------------------------------------------------------

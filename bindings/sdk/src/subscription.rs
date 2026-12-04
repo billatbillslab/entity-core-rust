@@ -282,10 +282,15 @@ impl Drop for L1SubscriptionHandle {
                     tracing::debug!(subscription_id = %subscription_id, "L1 unsubscribe: ok");
                 }
                 Ok(r) => {
-                    tracing::debug!(
+                    // A refusal means the remote engine still holds the
+                    // subscription and keeps delivering to us: it is the one
+                    // outcome a caller cannot see, so it is never `debug`
+                    // (entity-workbench-go -28-c §3: a refused cancel that
+                    // nothing reported).
+                    tracing::warn!(
                         subscription_id = %subscription_id,
                         status = r.status,
-                        "L1 unsubscribe: non-ok status"
+                        "L1 unsubscribe: refused; the subscription is still held where it was made"
                     );
                 }
                 Err(e) => {
@@ -303,9 +308,9 @@ impl Drop for L1SubscriptionHandle {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(task);
             } else {
-                tracing::debug!(
+                tracing::warn!(
                     subscription_id = %self.subscription_id,
-                    "L1 unsubscribe: no tokio runtime; skipping RPC"
+                    "L1 unsubscribe: no tokio runtime; the cancel is not sent"
                 );
             }
         }
@@ -386,22 +391,40 @@ impl Drop for RawSubscriptionHandle {
                 // The peer dispatching as itself, not as a deputy (§5.2 D1).
                 entity_peer::connection::DispatchCeiling::PeerRoot,
             );
-            let _ = execute_fn(
+            // The answer is read, never discarded: a refused or failed cancel
+            // leaves the subscription held where it was made (entity-workbench-go
+            // -28-c §3: the same `let _ =` there disarmed every surface above it).
+            match execute_fn(
                 unsub_target,
                 "unsubscribe".into(),
                 params,
                 ExecuteOptions::default(),
             )
-            .await;
+            .await
+            {
+                Ok(r) if r.status == 200 => {
+                    tracing::debug!(subscription_id = %subscription_id, "raw unsubscribe: ok");
+                }
+                Ok(r) => tracing::warn!(
+                    subscription_id = %subscription_id,
+                    status = r.status,
+                    "raw unsubscribe: refused; the subscription is still held where it was made"
+                ),
+                Err(e) => tracing::warn!(
+                    subscription_id = %subscription_id,
+                    error = %e,
+                    "raw unsubscribe: failed"
+                ),
+            }
         };
         #[cfg(not(target_arch = "wasm32"))]
         {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(task);
             } else {
-                tracing::debug!(
+                tracing::warn!(
                     subscription_id = %self.subscription_id,
-                    "raw unsubscribe: no tokio runtime; skipping RPC"
+                    "raw unsubscribe: no tokio runtime; the cancel is not sent"
                 );
             }
         }

@@ -27,6 +27,7 @@ use entity_peer::transport::{
     Connector as _, MemoryConnector, MemoryListener, MemoryTransportRegistry,
 };
 use entity_peer::{PeerBuilder, PeerShared};
+use entity_store::LocationIndex;
 
 const SEEDED: &str = "p/seeded";
 
@@ -64,12 +65,19 @@ struct Server {
 }
 
 async fn start(seed: u8) -> Server {
+    start_on(seed, None).await
+}
+
+/// [`start`], over `index` when one is given.
+async fn start_on(seed: u8, index: Option<Arc<dyn LocationIndex>>) -> Server {
     let registry = MemoryTransportRegistry::new();
-    let peer = PeerBuilder::new()
+    let mut builder = PeerBuilder::new()
         .keypair(Keypair::from_seed([seed; 32]))
-        .with_seed_policy(vec![("default".to_string(), wide())])
-        .build()
-        .unwrap();
+        .with_seed_policy(vec![("default".to_string(), wide())]);
+    if let Some(index) = index {
+        builder = builder.location_index(index);
+    }
+    let peer = builder.build().unwrap();
     let pid = peer.peer_id().to_string();
     let shared = peer.shared();
     let seeded = Entity::new("test/p", entity_ecf::to_ecf(&entity_ecf::text("x"))).unwrap();
@@ -285,5 +293,112 @@ async fn an_expired_replaced_token_takes_no_marker() {
     );
     assert!(!marked(&server, &t1), "an expired token owes no marker");
     assert_eq!(slot(&server, &kp).await, Some(t2.content_hash));
+    server.task.abort();
+}
+
+/// An in-memory index whose waiting reads of a session row WAIT, as SQLite's
+/// and IndexedDB's do. In memory they answer at once, the mint never suspends
+/// between its read of the slot and its write, and the B1 row below stayed
+/// green with the slot lock deleted — it measured nothing.
+struct WaitingIndex(entity_store::MemoryLocationIndex);
+
+impl LocationIndex for WaitingIndex {
+    fn set(&self, path: &str, hash: Hash) {
+        self.0.set(path, hash)
+    }
+    fn get(&self, path: &str) -> Option<Hash> {
+        self.0.get(path)
+    }
+    fn has(&self, path: &str) -> bool {
+        self.0.has(path)
+    }
+    fn remove(&self, path: &str) -> Option<Hash> {
+        self.0.remove(path)
+    }
+    fn list(&self, prefix: &str) -> Vec<entity_store::LocationEntry> {
+        self.0.list(prefix)
+    }
+    fn len_prefix(&self, prefix: &str) -> usize {
+        self.0.len_prefix(prefix)
+    }
+    fn lookup<'a>(&'a self, path: &'a str) -> entity_store::IndexFuture<'a, Option<Hash>> {
+        Box::pin(async move {
+            if path.contains("/system/peer/session/") {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            Ok(self.0.get(path))
+        })
+    }
+    fn probe<'a>(&'a self, path: &'a str) -> entity_store::IndexFuture<'a, bool> {
+        Box::pin(async move { Ok(self.0.has(path)) })
+    }
+    fn scan<'a>(
+        &'a self,
+        prefix: &'a str,
+        after: Option<&'a str>,
+        limit: usize,
+    ) -> entity_store::IndexFuture<'a, entity_store::ScanPage> {
+        self.0.scan(prefix, after, limit)
+    }
+}
+
+/// ⛔ **B1-a: concurrent authenticates for one identity leave ONE token
+/// honored** (post-`0.8.3.39` -B DRAFT 2 B1, §4.2: the revoke is *"in the same
+/// step"* as the record). Eight first connects at once, on a multi-threaded
+/// server: with nothing holding the slot between its read and its write, each
+/// read *no prior*, each minted, and every token stayed live (go's `B1-a`
+/// measured 2 honored of 6 here). Every delivered token is presented; exactly
+/// one is admitted and the slot names it, and every other one is refused
+/// `403 capability_revoked` — the pair, not the status.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn b1_concurrent_authenticates_for_one_identity_leave_one_token_honored() {
+    let server = Arc::new(
+        start_on(
+            0xd7,
+            Some(Arc::new(WaitingIndex(
+                entity_store::MemoryLocationIndex::new(),
+            ))),
+        )
+        .await,
+    );
+    let kp = Arc::new(client(0xd8));
+    let dials: Vec<_> = (0..8)
+        .map(|_| {
+            let (server, kp) = (server.clone(), kp.clone());
+            tokio::spawn(async move { connect(&server, &kp).await })
+        })
+        .collect();
+    let mut links = Vec::new();
+    for d in dials {
+        links.push(d.await.unwrap());
+    }
+    let mut delivered: HashMap<Hash, (Entity, HashMap<Hash, Entity>)> = HashMap::new();
+    for link in &links {
+        let (cap, carried) = token_of(link);
+        delivered.entry(cap.content_hash).or_insert((cap, carried));
+    }
+    let mut honored = Vec::new();
+    for (i, (hash, (cap, carried))) in delivered.iter().enumerate() {
+        match get_under(&server, &kp, &links[0], cap, carried, &format!("b1-{i}")).await {
+            (200, None) => honored.push(*hash),
+            refused => assert_eq!(
+                refused,
+                (403, Some("capability_revoked".into())),
+                "a delivered token that is not the live one is revoked"
+            ),
+        }
+    }
+    assert_eq!(
+        honored.len(),
+        1,
+        "{} distinct tokens delivered, {} honored",
+        delivered.len(),
+        honored.len()
+    );
+    assert_eq!(
+        slot(&server, &kp).await,
+        Some(honored[0]),
+        "the slot names it"
+    );
     server.task.abort();
 }

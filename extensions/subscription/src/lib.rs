@@ -1549,6 +1549,10 @@ fn error_result(status: u32, code: &str, message: &str) -> HandlerResult {
 mod reload_tests;
 
 #[cfg(test)]
+#[path = "tests/delivery_liveness.rs"]
+mod delivery_liveness_tests;
+
+#[cfg(test)]
 mod tests {
     // Rows build fixtures with the synchronous writes until step 5 deletes them.
     #![allow(clippy::disallowed_methods)]

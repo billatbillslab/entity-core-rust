@@ -315,20 +315,6 @@ fn system_protocol_connect_hello() -> TypeDefinition {
         .field("key_types", opt_arr(t("primitive/string")))
         // S-8's declared `S` (§5.5). Optional in §3.8's listing.
         .field("skew_ms", opt("primitive/uint"))
-        // ⛔ **`once_max_ms` — PRESENT MEANS THIS PEER OFFERS `once`, and its
-        // value is the longest `expires_at` it accepts for one**
-        // (carried-request proposal DRAFT 3 §4.2b item 7, F103/RP-1). Declared
-        // in **both** `hello` and `authenticate`, because the session is
-        // symmetric (§4.1).
-        //
-        // ⚠ **The field is in the TYPE and absent on this peer's wire**, and
-        // that is the honest shape rather than an omission: we do not offer
-        // `once` — a `once` request is refused `501 once_unsupported` at the
-        // `once` step — and *present means offered*, so emitting it would
-        // declare a guarantee we do not keep. Declaring the member lets a
-        // counterpart read our silence as *not offered* rather than as an
-        // unknown shape, and matches go's descriptor.
-        .field("once_max_ms", opt("primitive/uint"))
         .build()
 }
 
@@ -356,10 +342,6 @@ fn system_protocol_connect_authenticate() -> TypeDefinition {
         .field("hash_formats", opt_arr(t("primitive/string")))
         .field("key_types", opt_arr(t("primitive/string")))
         .field("grant", opt("system/capability/grant"))
-        // `once_max_ms`, as on the `hello` — *"in BOTH, because the session is
-        // symmetric (§4.1): present means offered"* (§4.2b item 7, F103). See
-        // the note there on why the member is declared and not emitted.
-        .field("once_max_ms", opt("primitive/uint"))
         .build()
 }
 
@@ -399,13 +381,6 @@ fn system_protocol_execute() -> TypeDefinition {
         // cannot express it (§4.2a: *"a request the channel cannot protect
         // protects itself"*).
         .field("expires_at", opt("primitive/uint"))
-        // ⛔ **`once` — at-most-once AT THE AUTHOR'S REQUEST** (§4.2b).
-        //
-        // ⚠ **It is a CORE field and that is the whole mechanism**: an unknown
-        // field is MUST-ignore ([ADR-0002]), so only a core field can oblige a
-        // peer that does not offer the guarantee to **refuse** rather than run
-        // the request as if the author had never asked (§6 item 2).
-        .field("once", opt("primitive/bool"))
         .build()
 }
 

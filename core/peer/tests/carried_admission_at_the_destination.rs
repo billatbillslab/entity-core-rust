@@ -212,7 +212,6 @@ fn author_request(author: &Party, dest: &Dest, row: &str, inner: Inner) -> Envel
         None,
         remote::AuthoredTerms {
             expires_at: inner.expires_at,
-            once: None,
         },
         entity_hash::default_hash_format(),
     )

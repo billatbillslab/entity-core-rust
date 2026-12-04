@@ -143,6 +143,11 @@ const RETIRED: &[(&str, &str)] = &[
     // producer, and both texts lose it — *"no path family is refused to a
     // grant that covers it"*. An uncovered pattern is core §5.2's `403
     // capability_denied`.
+    // Retired for a withdrawn RULE: `0.8.3.40` folds `once` out of the core
+    // (§4.2b removed, its number never reused) and withdraws the code with it.
+    // `EXTENSION-ONCE` 0.1 (Draft) restates the rule as a handler a peer
+    // without the extension refuses `404`; no seat builds it.
+    ("once_unsupported", "core 0.8.3.40: §4.2b removed and `501 once_unsupported` withdrawn; `once` is an unknown member, ignored (§2.10)"),
     ("sensitive_path", "PROPOSAL-A-GRANT-IS-READ-ONE-WAY-AND-NO-PATH-FAMILY-IS-REFUSED-REGARDLESS-OF-ITS-GRANT (folded 2026-11-22): the family gate is withdrawn with GUIDE-CAPABILITIES §10; an uncovered subscription is 403 capability_denied"),
     ("base_not_a_version", "A-67 DRAFT 3 §3 / Amendment 2 §14.1: retired — a held base that is not a version is 404 base_not_found, as a base not held"),
     ("assigner_authority_insufficient", "POST-0.8.3.31-A DRAFT 3 E7: ROLE's RL2 coverage check is core §6.2 rule 1's mint refusal, 403 scope_exceeds_authority"),
@@ -318,7 +323,6 @@ const FROZEN: &[&str] = &[
     "not_registered",
     "not_subscription_owner",
     "not_suspended",
-    "once_unsupported",
     "parent_decode_failed",
     "parent_not_found",
     "path_exists",

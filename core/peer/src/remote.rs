@@ -75,11 +75,57 @@ async fn request_timeout<T>(
     }
 }
 
-/// Default per-request response deadline. Independent of the connection-
-/// establishment timeout. Per-request, NOT per-connection — concurrent
+/// Await `fut` until `deadline`. `Err(())` if the deadline passed first; the
+/// future is dropped, which is how an abandoned dial releases its socket.
+#[cfg(not(target_arch = "wasm32"))]
+async fn until_deadline<F: std::future::Future>(
+    deadline: web_time::Instant,
+    fut: F,
+) -> Result<F::Output, ()> {
+    let left = deadline.saturating_duration_since(web_time::Instant::now());
+    tokio::time::timeout(left, Box::pin(fut)).await.map_err(|_| ())
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn until_deadline<F: std::future::Future>(
+    deadline: web_time::Instant,
+    fut: F,
+) -> Result<F::Output, ()> {
+    use futures::future::{select, Either};
+    let left = deadline.saturating_duration_since(web_time::Instant::now());
+    let timer = gloo_timers::future::TimeoutFuture::new(left.as_millis() as u32);
+    futures::pin_mut!(timer);
+    let fut = Box::pin(fut);
+    match select(timer, fut).await {
+        Either::Left(_) => Err(()),
+        Either::Right((out, _)) => Ok(out),
+    }
+}
+
+/// Default per-request response deadline. Independent of
+/// [`DEFAULT_ESTABLISH_TIMEOUT`]. Per-request, NOT per-connection — concurrent
 /// requests on the same connection each have their own clock per V7 §6
 /// transport-reentry contract point (c).
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The connection-establishment deadline: one dial — the transport connect
+/// and the §4.0/§4.1/§4.6 handshake over it — ends by this, connected or
+/// failed (`K-73`).
+///
+/// ⛔ **No spec clock names it, and a dial with none never ends.** A
+/// counterpart that accepts the socket and never answers (a wedged peer, a
+/// half-open relay) leaves `connect` or a handshake `read_frame` waiting
+/// forever, and under §10.3 obligation 5's single-flight gate one stuck dial
+/// is a stuck PEER: every later pool miss waits behind it. `entity-browser-rust`
+/// measured 1,996 dispatches entering and none leaving over 50 minutes.
+///
+/// Every road that opens a connection reads it: the lazy `get_or_connect`
+/// dial, the explicit `connect_and_pool`, the handshake after a §10.3
+/// traversal (whose traversal carries its own budget), and the public
+/// `perform_connect*` entry points. 10 s is far above an honest handshake
+/// (two round trips after the transport opens) and well inside a caller's
+/// [`DEFAULT_REQUEST_TIMEOUT`].
+pub const DEFAULT_ESTABLISH_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ---------------------------------------------------------------------------
 // RemoteEndpoint — outbound-pool abstraction across stream + request/response
@@ -1008,7 +1054,14 @@ pub struct RemoteState {
     /// the gate itself is held async across the establishment. Entries are GC'd
     /// by [`DialGuard`] when the last holder drops, so a hub dialing many peers
     /// does not leak gates (bounded memory).
-    dialing: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    ///
+    /// ⛔ **The gate carries the last dial's failure, so a queue ends with the
+    /// dial it waited on** (`K-73`). A bounded dial alone still turns N queued
+    /// misses into N consecutive dials, each its own full
+    /// [`DEFAULT_ESTABLISH_TIMEOUT`]; a caller that arrived while a dial was in
+    /// flight and finds it failed answers that failure instead
+    /// ([`DialGuard::failed_while_waiting`]). One that arrives after dials anew.
+    dialing: Mutex<HashMap<String, DialGate>>,
     /// The **sequential** twin of `dialing`: per-peer consecutive-failure
     /// bookkeeping for the §10.3 seam, so a caller that keeps re-dispatching to
     /// an unreachable peer spaces its consultations out instead of running them
@@ -1063,8 +1116,52 @@ impl Default for RemoteState {
 pub struct DialGuard<'a> {
     pool: &'a RemoteState,
     peer_id: String,
-    gate: Arc<tokio::sync::Mutex<()>>,
-    held: Option<tokio::sync::OwnedMutexGuard<()>>,
+    gate: DialGate,
+    held: Option<tokio::sync::OwnedMutexGuard<Option<FailedDial>>>,
+    /// When this caller asked for the gate — before it waited.
+    arrived: web_time::Instant,
+}
+
+/// The per-peer gate: the lock, and what the last dial under it ended in.
+type DialGate = Arc<tokio::sync::Mutex<Option<FailedDial>>>;
+
+/// A dial that ended in a connection error, and when it did.
+struct FailedDial {
+    at: web_time::Instant,
+    error: String,
+}
+
+impl DialGuard<'_> {
+    /// The failure of the dial that was in flight when this caller arrived,
+    /// if it failed. `None` if the last failure predates this caller — a
+    /// caller arriving after a failure gets a dial of its own.
+    pub(crate) fn failed_while_waiting(&self) -> Option<String> {
+        self.held
+            .as_ref()
+            .and_then(|slot| slot.as_ref())
+            .filter(|failed| failed.at >= self.arrived)
+            .map(|failed| failed.error.clone())
+    }
+
+    /// Record how the dial under this gate ended, for the callers queued
+    /// behind it. Only a connection failure is shared — it is a fact about
+    /// the counterpart; anything else (a store that could not be read) is
+    /// this caller's own and a waiter learns it by trying.
+    pub(crate) fn record(&mut self, outcome: Result<(), &PeerError>) {
+        let Some(slot) = self.held.as_mut() else {
+            return;
+        };
+        match outcome {
+            Ok(()) => **slot = None,
+            Err(PeerError::ConnectionError(error)) => {
+                **slot = Some(FailedDial {
+                    at: web_time::Instant::now(),
+                    error: error.clone(),
+                })
+            }
+            Err(_) => {}
+        }
+    }
 }
 
 impl Drop for DialGuard<'_> {
@@ -1122,6 +1219,7 @@ impl RemoteState {
     /// transport through a *carrier* peer (a different `peer_id` ⇒ a different
     /// gate), never by re-dialing the same target through `get_or_connect`.
     pub async fn dial_gate(&self, peer_id: &str) -> DialGuard<'_> {
+        let arrived = web_time::Instant::now();
         let gate = self
             .dialing
             .lock()
@@ -1138,6 +1236,7 @@ impl RemoteState {
             peer_id: peer_id.to_string(),
             gate,
             held: Some(held),
+            arrived,
         }
     }
 
@@ -1393,25 +1492,34 @@ async fn connect_and_pool_unscoped(
     // §4.0a: the address names its binding, and the transport beneath it is
     // what the connector dials. `ecs` for an address that names none.
     let (channel, transport_addr) = crate::session_link::split_dial_address(addr);
-    let conn = shared
-        .connector
-        .connect(&transport_addr)
+    // ⛔ K-73: this road is bounded exactly as the lazy one is — one deadline
+    // for the connect and the handshake.
+    let deadline = web_time::Instant::now() + DEFAULT_ESTABLISH_TIMEOUT;
+    let conn = until_deadline(deadline, shared.connector.connect(&transport_addr))
         .await
+        .map_err(|()| {
+            PeerError::ConnectionError(format!(
+                "connect to {}: no connection within the {:?} establishment deadline",
+                addr, DEFAULT_ESTABLISH_TIMEOUT
+            ))
+        })?
         .map_err(|e| PeerError::ConnectionError(format!("connect to {}: {}", addr, e)))?;
     // §6.11(b): hand the reader a reentry dispatch context so deliveries
     // the remote pushes back over this connection (e.g. subscription
     // notifications when we run no listener it could dial) are dispatched
     // locally and answered, rather than dropped as unexpected EXECUTEs.
-    let remote = perform_connect_with_dispatch(
+    let remote = perform_connect_granting(
         conn,
         &shared.keypair,
         shared.config.home_hash_format,
         Some(shared.clone()),
+        None,
         // §4.4: dial-by-address. No §3 rendezvous key was mutually brought, so
         // this is the **asymmetric** establishment §6.6 describes — one party
         // requested service — and it MUST NOT mint the reciprocal grant.
         false,
         channel,
+        deadline,
     )
     .await?;
     let remote_peer_id = remote.remote_peer_id.clone();
@@ -1431,7 +1539,7 @@ async fn connect_and_pool_unscoped(
         shared.peer_id.as_str(),
         &remote,
     )
-    .await;
+    .await?;
     // §3.13 establish transition (ruling C) + §A3 `connected` write
     // (§6.2, dialer side) carrying the `connection` path ref.
     let conn_path = crate::connection_state::write_connection_active(
@@ -1561,7 +1669,6 @@ async fn get_or_connect_unscoped(
     reentry: Option<Arc<crate::PeerShared>>,
     grant_from: Option<Arc<crate::PeerShared>>,
 ) -> Result<Arc<dyn RemoteEndpoint>, PeerError> {
-    let location_index: &dyn LocationIndex = pipeline;
     // Check pool first
     if let Some(conn) = pool.get(peer_id) {
         tracing::debug!(remote_peer = %peer_id, "reusing pooled connection");
@@ -1575,14 +1682,57 @@ async fn get_or_connect_unscoped(
     // → N deposits pile into the rendezvous bucket and the channel opens only on
     // lucky overlap — brute force that hammers the shared carrier (the fan-in
     // face of the obligation-4 discipline). Held to the end of the function.
-    let _dial_gate = pool.dial_gate(peer_id).await;
+    let mut dial_gate = pool.dial_gate(peer_id).await;
     // Double-check: another caller may have established while we awaited the
     // gate — reuse its pooled connection rather than dial a second time.
     if let Some(conn) = pool.get(peer_id) {
         tracing::debug!(remote_peer = %peer_id, "reusing pooled connection (post-gate)");
         return Ok(conn);
     }
+    // ⛔ K-73: the dial this caller queued behind failed — end with it, rather
+    // than starting another that waits out its own deadline while the rest of
+    // the queue waits behind THAT one.
+    if let Some(error) = dial_gate.failed_while_waiting() {
+        return Err(PeerError::ConnectionError(format!(
+            "the dial to {} in flight when this request arrived failed: {}",
+            peer_id, error
+        )));
+    }
 
+    let dialed = dial_under_gate(
+        pool,
+        peer_id,
+        keypair,
+        content_store,
+        pipeline,
+        local_peer_id,
+        connector,
+        home_format,
+        reentry,
+        grant_from,
+    )
+    .await;
+    dial_gate.record(dialed.as_ref().map(|_| ()));
+    dialed
+}
+
+/// [`get_or_connect_unscoped`]'s dial, run under the per-peer gate after the
+/// pool missed. Every error it returns is recorded on the gate for the callers
+/// queued behind it.
+#[allow(clippy::too_many_arguments)]
+async fn dial_under_gate(
+    pool: &RemoteState,
+    peer_id: &str,
+    keypair: &IdentityKeypair,
+    content_store: &dyn ContentStore,
+    pipeline: &dyn entity_store::WritePipeline,
+    local_peer_id: &str,
+    connector: &dyn Connector,
+    home_format: u8,
+    reentry: Option<Arc<crate::PeerShared>>,
+    grant_from: Option<Arc<crate::PeerShared>>,
+) -> Result<Arc<dyn RemoteEndpoint>, PeerError> {
+    let location_index: &dyn LocationIndex = pipeline;
     // Resolve address and connect.
     //
     // §6.11(b) reentry fallback: if this peer has no dialable transport
@@ -1646,6 +1796,9 @@ async fn get_or_connect_unscoped(
                     // §4.4: and it reports whether a §3 rendezvous key was
                     // mutually brought, which decides the reciprocal mint.
                     path.established_via_rendezvous_key,
+                    // The traversal spent its own budget; the handshake over
+                    // the path it opened gets one of its own (K-73).
+                    web_time::Instant::now() + DEFAULT_ESTABLISH_TIMEOUT,
                 )
                 .await;
             }
@@ -1745,9 +1898,19 @@ async fn get_or_connect_unscoped(
     // see the second site at all. The instrument was the cross-impl row, as
     // `CONFORMANCE-GATES.md` says it is for anything with a seam in it.
     let (_binding, transport_addr) = crate::session_link::split_dial_address(&addr);
-    let transport_conn = connector.connect(&transport_addr).await.map_err(|e| {
-        PeerError::ConnectionError(format!("connect to {} at {}: {}", peer_id, addr, e))
-    })?;
+    // ⛔ K-73: one deadline for the connect AND the handshake after it.
+    let deadline = web_time::Instant::now() + DEFAULT_ESTABLISH_TIMEOUT;
+    let transport_conn = until_deadline(deadline, connector.connect(&transport_addr))
+        .await
+        .map_err(|()| {
+            PeerError::ConnectionError(format!(
+                "connect to {} at {}: no connection within the {:?} establishment deadline",
+                peer_id, addr, DEFAULT_ESTABLISH_TIMEOUT
+            ))
+        })?
+        .map_err(|e| {
+            PeerError::ConnectionError(format!("connect to {} at {}: {}", peer_id, addr, e))
+        })?;
 
     adopt_transport_connection(
         pool,
@@ -1768,6 +1931,7 @@ async fn get_or_connect_unscoped(
         // profile address. No §3 key was mutually brought, so no reciprocal
         // mint. (Resolution is not authority: §7 ruling, 2026-08-05.)
         false,
+        deadline,
     )
     .await
 }
@@ -1802,6 +1966,7 @@ async fn adopt_transport_connection(
     addr: &str,
     role: crate::live_establish::HandshakeRole,
     established_via_rendezvous_key: bool,
+    deadline: web_time::Instant,
 ) -> Result<Arc<dyn RemoteEndpoint>, PeerError> {
     // §7.4.1 `[cross-peer seam — MUST]`: the handshake role follows the
     // signaling role, and only the establisher knows it. An ordinary dial is
@@ -1829,6 +1994,7 @@ async fn adopt_transport_connection(
         // it is the key that decides, never the fact of having traversed.
         established_via_rendezvous_key,
         channel,
+        deadline,
     )
     .await
     .map_err(|e| PeerError::ConnectionError(format!("handshake with {}: {}", peer_id, e)))?;
@@ -1842,7 +2008,7 @@ async fn adopt_transport_connection(
     // {remote_peer_id}`. Preserves any pre-existing
     // `minted_capability` from a prior inbound dial from this peer
     // (§9.1 R6-a — one entity per peer, two cap fields).
-    write_held_session_entity(content_store, pipeline, local_peer_id, &conn).await;
+    write_held_session_entity(content_store, pipeline, local_peer_id, &conn).await?;
 
     // §3.13 establish transition (ruling C, full-conformance surface):
     // record how we are attached, then the Amendment 12 §A3 `connected`
@@ -2382,6 +2548,8 @@ async fn rewrite_held_session_capability(
         return Ok(());
     };
     let path = format!("/{local_peer_id}/system/peer/session/{hex}");
+    // ⛔ B1: one writer of the row, read to commit (`crate::session_slot`).
+    let _slot = crate::session_slot::lock(&path).await;
     let prior = match location_index.lookup(&path).await? {
         Some(h) => content_store
             .load(&h)
@@ -2415,7 +2583,7 @@ async fn rewrite_held_session_capability(
             tracing::warn!(path = %path, error = %e, "connect:renew: session row not rewritten")
         }
     }
-    Ok(())
+    entity_store::scope::commit_now().await
 }
 
 /// R6 dialer-side write: record the cap received from remote at handshake
@@ -2426,12 +2594,18 @@ async fn rewrite_held_session_capability(
 /// here forces the next dial to re-write, no correctness loss.
 /// ⛔ **A prior row that cannot be READ writes nothing** (logged): written
 /// over as if absent, it dropped the row's `minted_capability`.
+///
+/// ⛔ **B1: it holds the row's slot from the read to the commit**
+/// (`crate::session_slot`) — racing a mint, it restored a stale
+/// `minted_capability` and left the fresh token named by nothing. The one
+/// `Err` is that commit's: a refused one drops the dial's pending writes, so
+/// the dial must not answer success.
 pub(crate) async fn write_held_session_entity(
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
     local_peer_id: &str,
     conn: &RemoteConnection,
-) {
+) -> Result<(), entity_store::StoreError> {
     // v7.64 §1.4: path-segment is hex of remote's `system/peer` content_hash.
     let path = format!(
         "/{}/{}",
@@ -2470,6 +2644,7 @@ pub(crate) async fn write_held_session_entity(
         .get(&conn.remote_identity_hash)
         .and_then(extract_pubkey_from_peer_entity);
 
+    let _slot = crate::session_slot::lock(&path).await;
     // Read existing session entity (if any) and merge, preserving
     // any pre-existing minted_capability.
     let read = match location_index.lookup(&path).await {
@@ -2485,7 +2660,7 @@ pub(crate) async fn write_held_session_entity(
                 error = %e,
                 "R6 dialer: the session row could not be read; not overwritten"
             );
-            return;
+            return Ok(());
         }
     };
 
@@ -2529,6 +2704,7 @@ pub(crate) async fn write_held_session_entity(
             );
         }
     }
+    entity_store::scope::commit_now().await
 }
 
 /// Extract the 32-byte ed25519 public key from a `system/peer` identity
@@ -2980,6 +3156,9 @@ pub async fn perform_connect(
 /// this connection. `None` keeps the response-only reader (relay forwarder,
 /// tests, and any caller with no local dispatch stack) — inbound EXECUTEs are
 /// dropped with a warning, the pre-fix behavior.
+///
+/// Both entry points end within [`DEFAULT_ESTABLISH_TIMEOUT`] of the call,
+/// handshake completed or failed (`K-73`).
 pub async fn perform_connect_with_dispatch(
     conn: crate::transport::Connection,
     keypair: &IdentityKeypair,
@@ -2996,6 +3175,7 @@ pub async fn perform_connect_with_dispatch(
         None,
         established_via_rendezvous_key,
         channel,
+        web_time::Instant::now() + DEFAULT_ESTABLISH_TIMEOUT,
     )
     .await
 }
@@ -3005,7 +3185,46 @@ pub async fn perform_connect_with_dispatch(
 /// dialer (the relay forwarder) mints from without becoming a reentry target.
 /// Either context makes this peer a serving dialer; `reentry` wins when both
 /// are given, and nothing else here reads `grant_from`.
+///
+/// ⛔ **Ends by `deadline`, completed or failed** (`K-73`): a counterpart that
+/// accepted the transport and stopped answering otherwise holds the §4.0 key
+/// exchange or a `read_frame` below forever. The caller owns the deadline so
+/// one dial — connect and handshake — is one budget.
+#[allow(clippy::too_many_arguments)]
 async fn perform_connect_granting(
+    conn: crate::transport::Connection,
+    keypair: &IdentityKeypair,
+    home_format: u8,
+    reentry: Option<Arc<crate::PeerShared>>,
+    grant_from: Option<Arc<crate::PeerShared>>,
+    established_via_rendezvous_key: bool,
+    channel: &str,
+    deadline: web_time::Instant,
+) -> Result<RemoteConnection, PeerError> {
+    until_deadline(
+        deadline,
+        perform_connect_granting_unbounded(
+            conn,
+            keypair,
+            home_format,
+            reentry,
+            grant_from,
+            established_via_rendezvous_key,
+            channel,
+        ),
+    )
+    .await
+    .map_err(|()| {
+        PeerError::ConnectionError(format!(
+            "the handshake did not complete within the {:?} establishment deadline: the \
+             counterpart accepted the connection and stopped answering",
+            DEFAULT_ESTABLISH_TIMEOUT
+        ))
+    })?
+}
+
+/// [`perform_connect_granting`]'s body, with no deadline of its own.
+async fn perform_connect_granting_unbounded(
     conn: crate::transport::Connection,
     keypair: &IdentityKeypair,
     home_format: u8,
@@ -4121,26 +4340,22 @@ pub fn build_authenticated_execute(
 }
 
 /// **What the AUTHOR signs about its own request's lifetime** (carried-request
-/// proposal DRAFT 3 §3, §4.2b).
+/// proposal DRAFT 3 §3).
 ///
-/// ⛔ **Both fields belong to the author and to nobody else**, which is why they
-/// are set here rather than filled in by a sender further down: `expires_at` is
-/// the deadline the signature covers, and `once` is the guarantee the author
-/// asks for. A carrier *cannot* add either — it cannot re-sign.
+/// ⛔ **The field belongs to the author and to nobody else**, which is why it
+/// is set here rather than filled in by a sender further down: `expires_at` is
+/// the deadline the signature covers. A carrier *cannot* add it — it cannot
+/// re-sign. (`once` was the other term; it left the core at `0.8.3.40`.)
 ///
 /// ⚠ **Absent is right for this seat's own live dispatches today.** A request on
 /// its author's own session over a **secure** binding needs no `expires_at`
-/// (§4.2a), and `ecs` is the only binding we serve; and we never send `once`,
-/// because *"an author MUST NOT send `once` to a peer that has not declared
-/// it"* (RP-2) and we do not declare it either. **The door exists because the
-/// day either changes — `plain`, or a request we carry for someone — the field
-/// has to be the author's to set and not a sender's to invent.**
+/// (§4.2a). **The door exists because the day that changes — `plain`, or a
+/// request we carry for someone — the field has to be the author's to set and
+/// not a sender's to invent.**
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AuthoredTerms {
     /// `expires_at` — ms since the epoch, signed with the request.
     pub expires_at: Option<u64>,
-    /// `once` — at-most-once at the audience before `expires_at`.
-    pub once: Option<bool>,
 }
 
 /// [`build_authenticated_execute`] with the author's own lifetime terms
@@ -4196,9 +4411,6 @@ pub fn build_authenticated_execute_with(
             entity_ecf::text("expires_at"),
             entity_ecf::Value::Integer(ciborium::value::Integer::from(exp)),
         ));
-    }
-    if let Some(once) = terms.once {
-        fields.push((entity_ecf::text("once"), entity_ecf::bool_val(once)));
     }
 
     if let Some(rt) = resource {
@@ -4540,7 +4752,6 @@ pub async fn send_execute(
         );
         AuthoredTerms {
             expires_at: Some(deadline),
-            once: None,
         }
     };
     // The proof follows the token: a renewed grant ships the entities its

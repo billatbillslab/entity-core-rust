@@ -68,6 +68,10 @@ fn params(ty: &str, fields: Vec<(&str, entity_ecf::Value)>) -> Entity {
 
 /// ⚠ Ignored until A-K34-1 is ruled: today the sub-dispatch is bounded by
 /// `system/revision`'s own grant and refused 403 (`ROUTING-2026-11-17-a`).
+/// ⚠ It had a SECOND cause: `StubMerge`'s bare pattern registered under a key
+/// resolution never asks for (BR-26d-1), so the stub was unreachable however
+/// A-K34-1 was ruled. That cause is gone; the remaining red (merge `200`, zero
+/// calls) has not been re-diagnosed — re-take it when A-K34-1 lands.
 #[ignore = "waits on arch A-K34-1: what bounds the §5.3 delegation"]
 #[tokio::test(flavor = "current_thread")]
 async fn the_owners_merge_delegates_a_handler_strategy_path_to_the_mounted_merge_handler() {

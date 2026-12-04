@@ -90,17 +90,8 @@ fn hello_declares_exactly_3_8s_members() {
             // is why an `Option` is the honest shape here and was not for
             // `timestamp`.
             ("skew_ms", true),
-            // ⛔ **`once_max_ms` — carried-request proposal DRAFT 3 §4.2b item
-            // 7** (F103/RP-1): *"in **both** `hello` and `authenticate`,
-            // because the session is symmetric (§4.1): present means offered,
-            // and its value is item 4's longest lifetime."*
-            //
-            // ⚠ **Optional, and absent on this peer's wire** — we do not offer
-            // `once`, and *present means offered*, so emitting it would declare
-            // a guarantee we refuse. The member is declared so a counterpart
-            // reads our silence as *not offered* rather than as an unknown
-            // shape; it is also what go's descriptor carries.
-            ("once_max_ms", true),
+            // (`once_max_ms` left with `once` at `0.8.3.40`: a member the
+            // spec no longer names is absent from the descriptor.)
         ],
     );
 }
@@ -129,9 +120,6 @@ fn authenticate_declares_exactly_3_8s_members() {
             ("hash_formats", true),
             ("key_types", true),
             ("grant", true),
-            // §4.2b item 7's other half — the symmetric declaration. See the
-            // `hello`'s note.
-            ("once_max_ms", true),
         ],
     );
 }
