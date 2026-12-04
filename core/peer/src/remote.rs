@@ -172,6 +172,19 @@ pub trait RemoteEndpoint: Send + Sync {
     /// acceptor endpoint (`InboundReentryEndpoint`) has an authority slot to
     /// fill; a dialed endpoint already carries the grant the remote issued it.
     fn set_originating_capability(&self, _cap: Entity) {}
+    /// The entities that prove [`originating_capability`](Self::originating_capability)
+    /// when it is not the handshake's — `None` means *the handshake's
+    /// [`auth_included`](Self::auth_included) is the proof*, which is every
+    /// endpoint until a `connect:renew` lands on a dialed one.
+    fn originating_included(&self) -> Option<HashMap<Hash, Entity>> {
+        None
+    }
+    /// ⭐ Install a grant a `connect:renew` delivered, with its proof. `false`
+    /// when this endpoint has no slot for one — the default, and every
+    /// endpoint but a dialed [`RemoteConnection`].
+    fn install_renewed_grant(&self, _cap: Entity, _included: HashMap<Hash, Entity>) -> bool {
+        false
+    }
 
     /// May this end send an **unsolicited request** — a `connect:ping` — to the
     /// counterpart on this connection? (`EXTENSION-NETWORK` §5.0, 1.15 ①.)
@@ -326,6 +339,23 @@ pub struct RemoteConnection {
     pending: Pending,
     /// Capability token received during handshake (grants us access on the remote peer).
     pub capability: Entity,
+    /// ⭐ **The grant a `connect:renew` delivered, once one has** (§4.4) — what
+    /// policy gives us *now*, which supersedes [`Self::capability`] for every
+    /// request this connection originates. `None` until the first renew.
+    ///
+    /// ⛔ A slot beside the handshake grant rather than a replacement of it:
+    /// `capability` is read by reference at the sites that need the
+    /// **handshake's** token (the session entity, the delegation parent), and
+    /// the only question a renew changes is *what do we present*, which
+    /// [`RemoteEndpoint::originating_capability`] already owns.
+    ///
+    /// ⛔ **The token travels WITH the entities that prove it** — its granter's
+    /// identity and signature, from the renew response's `included`. A request
+    /// ships its proof from [`RemoteEndpoint::originating_included`]; sending
+    /// the handshake's `auth_included` beside a renewed token is a request whose
+    /// chain no signature verifies, and the remote answers `403
+    /// capability_denied`. Measured: that was this slot's first version.
+    renewed: Mutex<Option<(Entity, HashMap<Hash, Entity>)>>,
     /// All entities from the authenticate response's included map.
     /// Needed for capability chain verification on subsequent requests.
     pub auth_included: HashMap<Hash, Entity>,
@@ -488,6 +518,30 @@ impl RemoteEndpoint for RemoteConnection {
     }
     fn capability(&self) -> &Entity {
         &self.capability
+    }
+    /// The renewed grant if a `connect:renew` delivered one, else the
+    /// handshake's — a dialed endpoint always holds originating authority.
+    fn originating_capability(&self) -> Option<Entity> {
+        Some(
+            self.renewed
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(cap, _)| cap.clone())
+                .unwrap_or_else(|| self.capability.clone()),
+        )
+    }
+    fn originating_included(&self) -> Option<HashMap<Hash, Entity>> {
+        self.renewed
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, inc)| inc.clone())
+    }
+    /// ⭐ A dialed endpoint's slot, filled by [`renew_held_grant`].
+    fn install_renewed_grant(&self, cap: Entity, included: HashMap<Hash, Entity>) -> bool {
+        *self.renewed.lock().unwrap() = Some((cap, included));
+        true
     }
     fn auth_included(&self) -> &HashMap<Hash, Entity> {
         &self.auth_included
@@ -653,6 +707,12 @@ pub struct InboundReentryEndpoint {
     /// *"between two peers nothing is lost."* A core-only client that never
     /// pings is never probed, which is the intended outcome.
     initiator_serves_inbound: std::sync::atomic::AtomicBool,
+    /// ⭐ The proof of a grant a `connect:renew` put in [`Self::held_grant`] —
+    /// `None` while `held_grant` is the §6.5 reciprocal grant, which is wielded
+    /// **by reference** (the granter resolves it from its own ledger). A
+    /// renewed grant is in no ledger, so it travels with its proof, as on a
+    /// dialed connection ([`RemoteConnection::renewed`]).
+    renewed_included: Mutex<Option<HashMap<Hash, Entity>>>,
     /// Wall-clock ms of the last successful exchange on this connection, in
     /// **either** direction — a reentry dispatch that got its response, and
     /// (through [`Self::note_activity`]) any inbound frame the accept loop
@@ -687,6 +747,7 @@ impl InboundReentryEndpoint {
             auth_included: HashMap::new(),
             held_grant: Mutex::new(None),
             initiator_serves_inbound: std::sync::atomic::AtomicBool::new(false),
+            renewed_included: Mutex::new(None),
             last_activity_ms: AtomicU64::new(0),
         }
     }
@@ -775,7 +836,20 @@ impl RemoteEndpoint for InboundReentryEndpoint {
         self.held_grant.lock().unwrap().clone()
     }
     fn set_originating_capability(&self, cap: Entity) {
+        // A reciprocal grant is wielded by reference: whatever renewed proof
+        // was here belongs to a different token.
+        *self.renewed_included.lock().unwrap() = None;
         *self.held_grant.lock().unwrap() = Some(cap);
+    }
+    fn originating_included(&self) -> Option<HashMap<Hash, Entity>> {
+        self.renewed_included.lock().unwrap().clone()
+    }
+    /// ⭐ An accepted connection's renewed grant replaces the reciprocal one
+    /// in `held_grant`, and carries its proof.
+    fn install_renewed_grant(&self, cap: Entity, included: HashMap<Hash, Entity>) -> bool {
+        *self.held_grant.lock().unwrap() = Some(cap);
+        *self.renewed_included.lock().unwrap() = Some(included);
+        true
     }
     fn auth_included(&self) -> &HashMap<Hash, Entity> {
         &self.auth_included
@@ -1283,6 +1357,14 @@ pub async fn connect_and_pool(
     )
     .await?;
     let remote_peer_id = remote.remote_peer_id.clone();
+    // §6.5 dialer-side ingestion — the step this road used to skip (`K-27`).
+    keep_the_held_connection_grant(
+        &remote,
+        shared.content_store.as_ref(),
+        shared.location_index.as_ref(),
+        &shared.remote.retentions,
+        &remote_peer_id,
+    );
     // R6 §9: write dialer-side held_capability before pooling.
     write_held_session_entity(
         shared.content_store.as_ref(),
@@ -1604,68 +1686,15 @@ async fn adopt_transport_connection(
     .await
     .map_err(|e| PeerError::ConnectionError(format!("handshake with {}: {}", peer_id, e)))?;
 
-    // §6.5 envelope-signature ingestion, dialer side.
-    //
-    // The inbound EXECUTE path has always run this (`connection.rs`, before
-    // handler resolution); the **connect response** never did, and it is the one
-    // envelope that carries the signature over the capability the responder just
-    // minted for us. So this peer held a connection grant whose granter's
-    // signature was in `auth_included` — live, in memory, on the connection —
-    // and bound at no path, which means `collect_chain_bundle` could not find it
-    // (it resolves signatures only through the §3.5 invariant pointer) and any
-    // chain rooted at that grant was unverifiable **locally**.
-    //
-    // That was invisible until 0.8.2.17: the far side verifies against its own
-    // store, where its own signature is bound, so every cross-peer dispatch
-    // worked. PD-2's presented-authority arm is the first code that has to
-    // verify a target-minted credential *here*, and it failed `MissingSignature`
-    // at the chain root on `follow(Continuation)`'s standing leg — a legitimate
-    // credential, refused for want of a signature we were holding.
-    //
-    // Best-effort by the same rule as the inbound path: a malformed or
-    // unresolvable signature is skipped, and only a genuine path conflict is an
-    // error — which is not fatal to a connection that is otherwise established,
-    // so it is logged rather than propagated.
-    {
-        let included: std::collections::BTreeMap<Hash, Entity> = conn
-            .auth_included
-            .iter()
-            .map(|(h, e)| (*h, e.clone()))
-            .collect();
-        // `None` root: `auth_included` is the handshake's collected set and the
-        // authenticate response's root is not retained here. Nothing is lost —
-        // §4.6's handshake signature targets the **authenticate params entity**,
-        // not the EXECUTE root, so 0.8.3.18's subject does not occur on this
-        // carrier. See `ingest_envelope_signatures`' parameter doc.
-        // ⛔ **The dialer HOLDS this capability, so it keeps its granter's
-        // signature** (post-`0.8.3.30` C §2 items 3a, 3b: *"a peer that
-        // receives such a capability and will present it onward keeps its
-        // links' signatures itself"*). Carrying persists nothing, so the token
-        // is retained while it is held — until its `expires_at` — and then the
-        // responder's signature over it is kept through `keep`.
-        let held = &conn.capability;
-        pool.retentions.retain_until(
-            &entity_store::effect_at("connection/held", &held.content_hash.to_hex()),
-            held.content_hash,
-            entity_capability::CapabilityToken::from_entity(held)
-                .ok()
-                .and_then(|t| t.expires_at),
-        );
-        if let Err(e) = crate::ingest::ingest_envelope_signatures(
-            None,
-            &included,
-            content_store,
-            location_index,
-            &pool.retentions,
-        ) {
-            tracing::warn!(
-                peer = %peer_id,
-                error = %e,
-                "connect-response signature ingestion failed; chains rooted at \
-                 this connection grant may not verify locally"
-            );
-        }
-    }
+    // §6.5 envelope-signature ingestion, dialer side — see
+    // [`keep_the_held_connection_grant`], which both dial roads call.
+    keep_the_held_connection_grant(
+        &conn,
+        content_store,
+        location_index,
+        &pool.retentions,
+        peer_id,
+    );
 
     // R6 (PROPOSAL §9 rulings) — write the dialer-side
     // `held_capability` on `/{local_peer_id}/system/peer/session/
@@ -1955,6 +1984,253 @@ async fn try_establish_live(
                 ),
             }
             None
+        }
+    }
+}
+
+/// §6.5 envelope-signature ingestion on the dialer side, plus the retention
+/// that keeps the held connection grant alive while it is held.
+///
+/// ⛔ **ONE FUNCTION BECAUSE THERE ARE TWO DIAL ROADS (`K-27`).** This block
+/// used to sit inline in `adopt_transport_connection` (the lazy
+/// `get_or_connect` road) and nowhere in [`connect_and_pool`] (the explicit
+/// `connect_to` road every binding uses). A peer that dialled explicitly
+/// therefore held the responder's capability with neither its signature nor
+/// the granter's identity resolvable locally, so `collect_chain_bundle`
+/// returned `Unreachable` on it, the credential relaxed nothing, and every
+/// outbound sub-dispatch whose handler grant left `peers` absent was refused
+/// by PD-2 at Dimension 4 — `revision:pull`, measured from
+/// `entity-browser-rust`. The lazy road worked, which is why nothing went red.
+/// Gate: `revision::tests::a_two_peer_pull_over_an_explicit_dial_merges_the_remotes_records`
+/// in `bindings/sdk`.
+fn keep_the_held_connection_grant(
+    conn: &RemoteConnection,
+    content_store: &dyn ContentStore,
+    location_index: &dyn LocationIndex,
+    retentions: &entity_store::Retentions,
+    peer_id: &str,
+) {
+    // §6.5 envelope-signature ingestion, dialer side.
+    //
+    // The inbound EXECUTE path has always run this (`connection.rs`, before
+    // handler resolution); the **connect response** never did, and it is the one
+    // envelope that carries the signature over the capability the responder just
+    // minted for us. So this peer held a connection grant whose granter's
+    // signature was in `auth_included` — live, in memory, on the connection —
+    // and bound at no path, which means `collect_chain_bundle` could not find it
+    // (it resolves signatures only through the §3.5 invariant pointer) and any
+    // chain rooted at that grant was unverifiable **locally**.
+    //
+    // That was invisible until 0.8.2.17: the far side verifies against its own
+    // store, where its own signature is bound, so every cross-peer dispatch
+    // worked. PD-2's presented-authority arm is the first code that has to
+    // verify a target-minted credential *here*, and it failed `MissingSignature`
+    // at the chain root on `follow(Continuation)`'s standing leg — a legitimate
+    // credential, refused for want of a signature we were holding.
+    //
+    // Best-effort by the same rule as the inbound path: a malformed or
+    // unresolvable signature is skipped, and only a genuine path conflict is an
+    // error — which is not fatal to a connection that is otherwise established,
+    // so it is logged rather than propagated.
+    keep_a_held_grant(
+        &conn.capability,
+        &conn.auth_included,
+        content_store,
+        location_index,
+        retentions,
+        peer_id,
+    );
+}
+
+/// The body of [`keep_the_held_connection_grant`], over any grant this peer
+/// holds from `peer_id` and the entities that arrived with it — the
+/// handshake's, and a `connect:renew`'s ([`renew_held_grant`]).
+fn keep_a_held_grant(
+    held: &Entity,
+    included: &HashMap<Hash, Entity>,
+    content_store: &dyn ContentStore,
+    location_index: &dyn LocationIndex,
+    retentions: &entity_store::Retentions,
+    peer_id: &str,
+) {
+    let included: std::collections::BTreeMap<Hash, Entity> =
+        included.iter().map(|(h, e)| (*h, e.clone())).collect();
+    // `None` root: `auth_included` is the handshake's collected set and the
+    // authenticate response's root is not retained here. Nothing is lost —
+    // §4.6's handshake signature targets the **authenticate params entity**,
+    // not the EXECUTE root, so 0.8.3.18's subject does not occur on this
+    // carrier. See `ingest_envelope_signatures`' parameter doc.
+    // ⛔ **The dialer HOLDS this capability, so it keeps its granter's
+    // signature** (post-`0.8.3.30` C §2 items 3a, 3b: *"a peer that
+    // receives such a capability and will present it onward keeps its
+    // links' signatures itself"*). Carrying persists nothing, so the token
+    // is retained while it is held — until its `expires_at` — and then the
+    // responder's signature over it is kept through `keep`.
+    retentions.retain_until(
+        &entity_store::effect_at("connection/held", &held.content_hash.to_hex()),
+        held.content_hash,
+        entity_capability::CapabilityToken::from_entity(held)
+            .ok()
+            .and_then(|t| t.expires_at),
+    );
+    if let Err(e) = crate::ingest::ingest_envelope_signatures(
+        None,
+        &included,
+        content_store,
+        location_index,
+        retentions,
+    ) {
+        tracing::warn!(
+            peer = %peer_id,
+            error = %e,
+            "connect-response signature ingestion failed; chains rooted at \
+             this connection grant may not verify locally"
+        );
+    }
+}
+
+/// ⭐ **`connect:renew`, dialer side** (§4.4) — ask `peer_id` for the grant its
+/// policy gives us **now**, over the connection already pooled to it, and
+/// present that grant from here on.
+///
+/// The responder half has always been here (`connection.rs`, the `"renew"`
+/// arm, sharing `authenticate`'s body); nothing ever sent it. So a grant the
+/// remote authored **after** our handshake — a folder shared with a peer it is
+/// already connected to — stayed unreachable until one side re-dialled
+/// (`entity-browser-rust` `B-104`). A renew is the protocol's own answer and
+/// needs neither a torn-down connection nor an address.
+///
+/// The response is read exactly as the handshake reads `authenticate`'s: the
+/// `token` hash in the result, the token entity in `included`, its granter's
+/// signature kept and the token retained while held ([`keep_a_held_grant`]).
+///
+/// ⛔ **An endpoint that cannot hold a renewed grant is an error, not a
+/// silent success** — [`RemoteEndpoint::install_renewed_grant`] says whether it
+/// took it, rather than this reporting a renew the next request will not
+/// present.
+pub async fn renew_held_grant(
+    shared: &Arc<crate::PeerShared>,
+    peer_id: &str,
+) -> Result<Hash, PeerError> {
+    // ⛔ **Either direction.** After a mutual (rendezvous) establishment who
+    // dialled is a race, so the counterpart may hold the connection we
+    // ACCEPTED — measured in two browsers: the first version looked only at the
+    // outbound pool and answered *"no connection"* to a peer it was talking to.
+    let endpoint = shared
+        .remote
+        .get(peer_id)
+        .or_else(|| shared.remote.get_inbound(peer_id))
+        .ok_or_else(|| {
+            PeerError::ConnectionError(format!("connect:renew: no connection to {peer_id}"))
+        })?;
+    let request_id = endpoint.next_request_id();
+    // §4.4 / §3.8: no `author`, no `capability`, empty params.
+    let params = Entity::new_with_format(
+        "core/entity",
+        entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![])),
+        entity_hash::HASH_ALGORITHM_SHA256,
+    )
+    .map_err(|e| PeerError::ConnectionError(format!("connect:renew params: {e}")))?;
+    let execute = entity_protocol::build_connect_execute(&request_id, "renew", &params)
+        .map_err(|e| PeerError::ConnectionError(format!("connect:renew frame: {e}")))?;
+    let resp = endpoint
+        .dispatch_envelope(request_id, Envelope::new(execute))
+        .await?;
+    if resp.status != 200 {
+        return Err(PeerError::ConnectionError(format!(
+            "connect:renew refused: {}",
+            refusal_detail(resp.status, &resp.result)
+        )));
+    }
+    let grant: ciborium::Value = ciborium::from_reader(resp.result.data.as_slice())
+        .map_err(|e| PeerError::ConnectionError(format!("connect:renew: decode grant: {e}")))?;
+    let token = grant
+        .as_map()
+        .and_then(|m| m.iter().find(|(k, _)| k.as_text() == Some("token")))
+        .and_then(|(_, v)| v.as_bytes())
+        .and_then(|b| Hash::from_bytes(b).ok())
+        .ok_or_else(|| {
+            PeerError::ConnectionError("connect:renew: no token hash in the grant".into())
+        })?;
+    let cap = resp.included.get(&token).cloned().ok_or_else(|| {
+        PeerError::ConnectionError("connect:renew: the token entity is not in included".into())
+    })?;
+    keep_a_held_grant(
+        &cap,
+        &resp.included,
+        shared.content_store.as_ref(),
+        shared.location_index.as_ref(),
+        &shared.remote.retentions,
+        peer_id,
+    );
+    rewrite_held_session_capability(
+        shared.content_store.as_ref(),
+        shared.location_index.as_ref(),
+        &shared.peer_id.to_string(),
+        peer_id,
+        &cap,
+    );
+    if endpoint.install_renewed_grant(cap, resp.included.clone()) {
+        Ok(token)
+    } else {
+        Err(PeerError::ConnectionError(format!(
+            "connect:renew: a {} endpoint cannot hold a renewed grant",
+            endpoint.transport_type()
+        )))
+    }
+}
+
+/// ⭐ **A renewed grant replaces the session row's `held_capability`** — the
+/// standing credential `connection::outbound_sub_dispatch_authorized` presents
+/// when a handler sub-dispatches to this peer (`K-27` §3).
+///
+/// Without it a renew reached the endpoint and nothing else: a direct dispatch
+/// presented the new grant, while a handler's sub-dispatch (`revision:pull`'s
+/// inner `fetch`) still presented the handshake's, and was refused for exactly
+/// the resource the renew was for. Found by `entity-browser-rust`'s kept-folder
+/// road: a folder shared live, *let them keep it in sync* turned on after the
+/// connection, renew `Ok`, pull `403`.
+///
+/// No session row means nothing to replace — there is no standing credential to
+/// relax with either way — so it is logged and left.
+fn rewrite_held_session_capability(
+    content_store: &dyn ContentStore,
+    location_index: &dyn LocationIndex,
+    local_peer_id: &str,
+    remote_peer_id: &str,
+    cap: &Entity,
+) {
+    let Some(hex) =
+        resolve_peer_id_hex(remote_peer_id, content_store, location_index, local_peer_id)
+    else {
+        tracing::debug!(
+            remote_peer_id,
+            "connect:renew: no identity hash; session row not rewritten"
+        );
+        return;
+    };
+    let path = format!("/{local_peer_id}/system/peer/session/{hex}");
+    let Some(prior) = location_index
+        .get(&path)
+        .and_then(|h| content_store.get(&h))
+        .and_then(|e| crate::session_entity::PeerSession::from_entity(&e).ok())
+    else {
+        tracing::debug!(path = %path, "connect:renew: no session row to rewrite");
+        return;
+    };
+    let now_ms = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let held = crate::session_entity::CapabilityRef {
+        hash: cap.content_hash,
+        chain: vec![cap.content_hash],
+    };
+    let _ = content_store.put(cap.clone());
+    match content_store.put(prior.with_held(held, now_ms).to_entity()) {
+        Ok(hash) => location_index.set(&path, hash),
+        Err(e) => {
+            tracing::warn!(path = %path, error = %e, "connect:renew: session row not rewritten")
         }
     }
 }
@@ -2827,6 +3103,7 @@ pub async fn perform_connect_with_dispatch(
         writer,
         pending,
         capability,
+        renewed: Mutex::new(None),
         auth_included,
         remote_peer_id,
         remote_identity_hash,
@@ -3899,10 +4176,20 @@ pub async fn send_execute(
             once: None,
         }
     };
+    // The proof follows the token: a renewed grant ships the entities its
+    // renew delivered, never the handshake's (see `RemoteConnection::renewed`).
+    // An explicit `dispatch_cap` carries its own chain in `chain_bundle`.
+    let renewed_included = if dispatch_cap.is_none() {
+        conn.originating_included()
+    } else {
+        None
+    };
     let envelope = build_authenticated_execute_with(
         keypair,
         effective_cap,
-        conn.auth_included(),
+        renewed_included
+            .as_ref()
+            .unwrap_or_else(|| conn.auth_included()),
         chain_bundle,
         &request_id,
         uri,
@@ -5422,6 +5709,7 @@ mod tests {
             writer,
             pending,
             capability: cap,
+            renewed: Mutex::new(None),
             auth_included: HashMap::new(),
             remote_peer_id: "memory:test".to_string(),
             remote_identity_hash: Hash::zero(),

@@ -262,9 +262,17 @@ impl From<WirePeerMetadata> for entity_sdk::PeerMetadata {
 // Discovery
 // ---------------------------------------------------------------------------
 
-impl From<entity_sdk::HandlerInfo> for WireHandlerInfo {
-    fn from(h: entity_sdk::HandlerInfo) -> Self {
+/// A handler manifest plus **the binding it was found at** — the shape
+/// `PeerContext::discover_handler_bindings` returns.
+///
+/// ⛔ There is no `From<entity_sdk::HandlerInfo>`, by design: that type has no
+/// binding, so the only infallible conversion from it would have to invent the
+/// dispatch key, and inventing it as `pattern` is `K-29`'s defect. See
+/// [`WireHandlerInfo`].
+impl From<(String, entity_sdk::HandlerInfo)> for WireHandlerInfo {
+    fn from((binding, h): (String, entity_sdk::HandlerInfo)) -> Self {
         WireHandlerInfo {
+            binding,
             pattern: h.pattern,
             name: h.name,
             operations: h.operations,

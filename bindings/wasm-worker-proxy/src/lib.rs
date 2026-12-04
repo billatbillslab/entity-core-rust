@@ -1204,6 +1204,35 @@ impl<T: Transport> WorkerProxy<T> {
             Err(_) => Err(ProxyError::Cancelled),
         }
     }
+
+    /// `connect:renew` (core §4.4) inside the worker: ask `remote_peer_id` for
+    /// the grant its policy gives `peer_id` now, over the pooled connection,
+    /// and present it from here on — no re-dial. Returns the renewed token's
+    /// hash, hex. Mirrors `PeerContext::renew`.
+    pub async fn renew_peer(
+        &self,
+        peer_id: String,
+        remote_peer_id: String,
+    ) -> Result<String, ProxyError> {
+        if self.terminated.get() {
+            return Err(ProxyError::Terminated);
+        }
+        let request_id = self.alloc_id();
+        let request = Request::RenewPeer {
+            request_id,
+            peer_id,
+            remote_peer_id,
+        };
+        let rx = self.transport.send_request(request);
+        match rx.await {
+            Ok(Response::RenewPeer {
+                request_id: _,
+                result,
+            }) => result.map_err(ProxyError::from),
+            Ok(other) => Err(ProxyError::UnexpectedResponse(format!("{:?}", other))),
+            Err(_) => Err(ProxyError::Cancelled),
+        }
+    }
 }
 
 // `Subscribe` / `Unsubscribe` are wire variants but NOT macro-generated —

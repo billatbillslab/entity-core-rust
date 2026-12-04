@@ -789,3 +789,19 @@ own walk missed a handoff's, a recovery's and a sub-controller's keys.
 **This is not a "pluggable validator registry"** of the kind `AGENTS.md` forbids. The spec names the function, and
 there is exactly one implementation of it. The injection only routes around a crate boundary.
 
+
+## A deferral keyed on an EVENT outlives the event, and reads as a decision (2026-11-10, browser-rust)
+
+*Anti-pattern, bit once.* On 2026-11-07 four browser-rust asks (`K-3`, `K-21`a, `K-23`, `K-24`)
+were rowed **"received, deferred until cut B's three-seat gate."** Cut B passed. Then cuts C–H
+shipped and several watermark passes ran, and the rows still said *deferred*. A row that says
+*deferred* reads as a decision someone made, so no session reopened them. The sender had accepted
+the deferral as deliberate and stopped asking. **So, from both sides, an expired deferral looks
+exactly like a live one.**
+
+- **Write a deferral against a condition you can re-check**, and give its row the condition, not
+  the history: *"until cut B passes"*, not *"deferred"*.
+- **Enforcement point, at every watermark move:**
+  `grep -n -i 'deferred\|until cut' docs/status/TRACKER-*.md`. Re-test each hit's condition. If it
+  has fired, the row becomes **open** in the same edit, and the next packet to that seat says so
+  (our `ROUTING-2026-11-10-d-entity-browser-rust-…` §5 did).

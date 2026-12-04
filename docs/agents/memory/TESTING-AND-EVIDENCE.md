@@ -1443,6 +1443,22 @@ the one row that FAILs. ⚠ `revoke_attestation` still runs its §6.4 cascade in
 through `local_create_processed`; equivalent today (a revocation has no `apply_cap_effects` arm),
 and a second statement of the effect if that changes.
 
+**The fourth shape, 2026-11-11 (`K-27`, found by `entity-browser-rust`) — the DIAL has two roads
+too.** The §6.5 dialer-side ingestion (keep the responder's signature over the handshake
+capability, retain the capability while held) was inline in `adopt_transport_connection`, the lazy
+`get_or_connect` road, and absent from `connect_and_pool`, the explicit `connect_to` road every
+binding takes. An explicit dialer held a credential whose chain it could not bundle
+(`collect_chain_bundle` → `Unreachable`), so PD-2's Dimension-4 relaxation never fired for it.
+Every row that reached a peer came in by the lazy road. It surfaced only when `system/revision` got
+the `internal_scope()` it had also been missing: the first fix moved the failure one gate down,
+and browser-rust's draft answered it with `peers: ["*"]`. **A wildcard that makes a row green is a
+step missing from a road until you have shown otherwise.** ⚠ **Our own pull row had pinned the
+defect as the expected value** — `(502, remote_fetch_failed)`, read as *"no route in a
+single-peer harness"*. It now asserts `remote_empty`, which only a dispatched `fetch` can produce.
+**Enforcement:** one function, `remote::keep_the_held_connection_grant`, that both roads call;
+`bindings/sdk` `a_two_peer_pull_over_an_explicit_dial_merges_the_remotes_records`, red with either
+the call or `internal_scope` reverted.
+
 ## A pass that judges each statement ONCE, in bind order, lets one statement's side effect go stale under another's verdict
 
 - ⛔ **Judging once in order makes the verdict a function of the order whenever accepting one

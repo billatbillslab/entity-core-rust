@@ -100,6 +100,12 @@ impl DirectoryData {
     /// Decode a `local/files/directory` entity, `children` included and in
     /// wire order. Absent `children` decodes to an empty list, which is the
     /// one spelling the encoder writes for none.
+    ///
+    /// ⚠ **All-or-nothing on `children`, deliberately**: one row missing a
+    /// required member makes the whole directory an `Err`. A replica syncing
+    /// the tree wants that answer. A listing with a person in front of it
+    /// usually does not — decode the rows yourself with
+    /// [`DirectoryEntryData::from_value`] and choose what a bad row costs.
     pub fn from_entity(e: &Entity) -> Result<Self, String> {
         let v = decode_record(e, TYPE_DIRECTORY)?;
         let children = match v.get("children") {

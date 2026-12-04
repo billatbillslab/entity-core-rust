@@ -15,6 +15,10 @@ entity-tree.workspace = true
 # V7.64 §1.4: peer-id path-encoding helper (Base58 → `{peer_id_hex}` for
 # `system/revision/{H}/remotes/{peer_id_hex}` paths).
 entity-crypto.workspace = true
+# §6.8 / revision 14: `internal_scope()` — `pull` dispatches `fetch` and
+# `fetch-entities` at the remote, and a handler that declares no scope gets an
+# empty grant (K-27).
+entity-capability.workspace = true
 async-trait.workspace = true
 ciborium.workspace = true
 thiserror.workspace = true

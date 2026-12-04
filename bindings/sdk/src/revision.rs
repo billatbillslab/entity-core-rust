@@ -174,8 +174,15 @@ pub struct MergeResult {
     /// is `would_conflict` or `merged_with_conflicts`.
     pub conflicts: Vec<String>,
     /// Number of paths that received a merged binding (set + retained).
+    ///
+    /// ⚠ **Counted by the three-way merge only.** A `fast_forward` — what a
+    /// FIRST sync returns — and `already_in_sync` / `remote_empty` adopt or
+    /// keep a head without merging, so this is `0` there even when a whole
+    /// subtree arrived. Do not read `0` as *nothing came over*; read the tree.
+    /// (`K-27` §6.2.)
     pub merged_count: u64,
-    /// Number of paths that were unbound as part of the merge.
+    /// Number of paths that were unbound as part of the merge. Merge-only, as
+    /// [`merged_count`](Self::merged_count).
     pub deleted_count: u64,
 }
 
@@ -238,6 +245,10 @@ pub struct RevisionConfigInput {
     pub prefix: String,
     /// When `true`, every tree.put under this prefix triggers an
     /// auto-version commit. Defaults to `false`.
+    ///
+    /// ⚠ A `set` with `auto_version: false` is a legal config and is answered
+    /// `200` — so a successful `config` dispatch does not mean versioning is
+    /// on. Only a version in `log` proves that (`entity-browser-rust`, K-26).
     pub auto_version: bool,
     /// `"deterministic"` (default) or `"caller-perspective"` —
     /// PROPOSAL-REVISION-AUTO-VERSION-FIX §6D.1.
@@ -753,6 +764,60 @@ impl<'a> RevisionOps<'a> {
         }
     }
 
+    /// Pull `prefix` from the peer `remote` (`EXTENSION-REVISION §4.4.8`):
+    /// the handler fetches from the remote, completes the trie closure with
+    /// `fetch-entities`, and merges into the local DAG — all inside one
+    /// operation, because the closure walk needs the content store.
+    ///
+    /// `remote` is the counterpart's peer-id; `remote_prefix` names its
+    /// subtree when it differs from `prefix`. See [`build_pull_params`].
+    /// A remote with nothing at the prefix is `Ok` with
+    /// `status == "remote_empty"`, not an error.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn pull(
+        &self,
+        prefix: impl Into<String>,
+        remote: impl Into<String>,
+        remote_prefix: Option<String>,
+        depth: Option<usize>,
+        since: Option<Hash>,
+    ) -> impl std::future::Future<Output = Result<MergeResult, SdkError>> + Send + 'static {
+        let params = build_pull_params(prefix.into(), remote.into(), remote_prefix, depth, since);
+        let fut = self
+            .ctx
+            .execute("system/revision", "pull", params, ExecuteOptions::default());
+        async move {
+            let result = fut.await?;
+            if let Some(err) = SdkError::from_handler_result(&result, "system/revision:pull") {
+                return Err(err);
+            }
+            decode_merge_result(&result.result)
+        }
+    }
+
+    /// WASM variant — no `Send` bound.
+    #[cfg(target_arch = "wasm32")]
+    pub fn pull(
+        &self,
+        prefix: impl Into<String>,
+        remote: impl Into<String>,
+        remote_prefix: Option<String>,
+        depth: Option<usize>,
+        since: Option<Hash>,
+    ) -> impl std::future::Future<Output = Result<MergeResult, SdkError>> + 'static {
+        let params = build_pull_params(prefix.into(), remote.into(), remote_prefix, depth, since);
+        let fut = self
+            .ctx
+            .execute("system/revision", "pull", params, ExecuteOptions::default());
+        async move {
+            let result = fut.await?;
+            if let Some(err) = SdkError::from_handler_result(&result, "system/revision:pull") {
+                return Err(err);
+            }
+            decode_merge_result(&result.result)
+        }
+    }
+
     /// Fetch the version chain + root trie nodes under `prefix` from
     /// HEAD backwards. Per `EXTENSION-REVISION §4.4.7`.
     ///
@@ -1231,6 +1296,62 @@ pub fn build_fetch_params(prefix: String, depth: Option<usize>, since: Option<Ha
         fields.push((entity_ecf::text("depth"), entity_ecf::integer(n as i64)));
     }
     fields.push((entity_ecf::text("prefix"), entity_ecf::text(&prefix)));
+    if let Some(h) = since {
+        fields.push((
+            entity_ecf::text("since"),
+            ciborium::Value::Bytes(h.to_bytes().to_vec()),
+        ));
+    }
+    let data = entity_ecf::to_ecf(&ciborium::Value::Map(fields));
+    Entity::new("system/revision/fetch-params", data)
+        .expect("fetch-params entity construction is infallible")
+}
+
+/// Build the params for **`pull`** (`EXTENSION-REVISION §4.4.8`) — the composite
+/// the handler runs as `fetch` against the remote, then `fetch-entities`, then
+/// `merge` into the local DAG.
+///
+/// ⚠ **The entity type is `fetch-params`, deliberately.** §4.1 gives `fetch` and
+/// `pull` one params type, and the handler's own decoder says so: *"both `fetch`
+/// and `pull` consume this type. The `remote` field is consumed by `pull`
+/// (§4.4.8) to identify the peer to pull from; `fetch` itself ignores it."* So
+/// this is not a second shape — it is the same shape carrying the two fields
+/// only `pull` reads.
+///
+/// ⛔ **Why it exists:** [`build_fetch_params`] emits `{depth, prefix, since}`
+/// and can express **neither** `remote` nor `remote_prefix`, so no consumer of
+/// this SDK could issue a `pull` at all — the one operation that keeps a prefix
+/// current between two peers. Found from the consumer side while building
+/// `APP-CONVENTION-FILES` F-11 (`entity-browser-rust`, `K-26`).
+///
+/// - **`remote` is required, and is a peer-id** (the handler dispatches to
+///   `entity://{remote}/system/revision`). The handler answers `400 invalid_params`
+///   (*"remote peer-id is required for pull"*) without it, so it is taken by
+///   value and not as an `Option`: an SDK that lets a caller build a
+///   provably-refused request is not helping.
+/// - **`remote_prefix` maps the REMOTE's subtree onto `prefix`.** Absent, the
+///   handler pulls `prefix` from the remote, which is right only when both peers
+///   address the subtree identically. ⭐ Two of one person's devices do under
+///   `APP-CONVENTION-FILES` (`files/{id}/`, the same id by F-1); **a folder
+///   shared by another person never does**, because the receiving host mints a
+///   *new* id (F-1, F-7) and the share maps one prefix onto the other. That is
+///   the case that makes this field load-bearing rather than a convenience.
+pub fn build_pull_params(
+    prefix: String,
+    remote: String,
+    remote_prefix: Option<String>,
+    depth: Option<usize>,
+    since: Option<Hash>,
+) -> Entity {
+    let mut fields: Vec<(ciborium::Value, ciborium::Value)> = Vec::new();
+    if let Some(n) = depth {
+        fields.push((entity_ecf::text("depth"), entity_ecf::integer(n as i64)));
+    }
+    fields.push((entity_ecf::text("prefix"), entity_ecf::text(&prefix)));
+    fields.push((entity_ecf::text("remote"), entity_ecf::text(&remote)));
+    if let Some(rp) = remote_prefix.as_deref().filter(|s| !s.is_empty()) {
+        fields.push((entity_ecf::text("remote_prefix"), entity_ecf::text(rp)));
+    }
     if let Some(h) = since {
         fields.push((
             entity_ecf::text("since"),
@@ -1998,6 +2119,239 @@ fn decode_envelope(entity: &Entity, op_name: &str) -> Result<DecodedEnvelope, Sd
 mod tests {
     use super::*;
     use crate::sdk::PeerContextBuilder;
+
+    /// Read the keys a `*-params` body actually carries, in encoded order.
+    fn param_keys(entity: &Entity) -> Vec<String> {
+        let val: ciborium::Value =
+            ciborium::de::from_reader(entity.data.as_slice()).expect("params body is ECF");
+        let mut keys: Vec<String> = val
+            .as_map()
+            .expect("params body is a map")
+            .iter()
+            .filter_map(|(k, _)| k.as_text().map(|s| s.to_string()))
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    fn param_text(entity: &Entity, key: &str) -> Option<String> {
+        let val: ciborium::Value = ciborium::de::from_reader(entity.data.as_slice()).ok()?;
+        val.as_map()?
+            .iter()
+            .find(|(k, _)| k.as_text() == Some(key))
+            .and_then(|(_, v)| v.as_text().map(|s| s.to_string()))
+    }
+
+    /// ⛔⛔ **`pull` was unreachable from this SDK, and this is the assertion
+    /// that was missing.** `K-26`, found from the consumer side
+    /// (`entity-browser-rust`, building `APP-CONVENTION-FILES` F-11).
+    ///
+    /// The revision handler's `decode_fetch_params` — **shared by `fetch` and
+    /// `pull`** — matches on five keys: `prefix`, `remote_prefix`, `remote`,
+    /// `since`, `depth`. [`build_fetch_params`] can emit three of them, so a
+    /// caller holding only that builder cannot name the peer to pull from, nor
+    /// map a counterpart's subtree onto its own.
+    ///
+    /// **The falsifier:** delete either `remote` push from
+    /// [`build_pull_params`] and this test reds. The first assertion is the one
+    /// that matters — it is keyed on the **handler's** key spelling, so a rename
+    /// on either side of the wire breaks it rather than going quiet.
+    #[test]
+    fn build_pull_params_can_express_every_key_the_pull_handler_reads() {
+        let full = build_pull_params(
+            "/me/files/abc/".into(),
+            "2KRemotePeer".into(),
+            Some("/them/files/zzz/".into()),
+            Some(7),
+            None,
+        );
+
+        assert_eq!(
+            param_keys(&full),
+            vec!["depth", "prefix", "remote", "remote_prefix"],
+            "the handler reads prefix/remote_prefix/remote/since/depth; a builder that \
+             cannot emit `remote` makes `pull` unreachable (K-26)"
+        );
+        assert_eq!(param_text(&full, "remote").as_deref(), Some("2KRemotePeer"));
+        assert_eq!(
+            param_text(&full, "remote_prefix").as_deref(),
+            Some("/them/files/zzz/"),
+            "F-7: a folder shared by another person has a DIFFERENT prefix at each end, \
+             so this field is load-bearing and not a convenience"
+        );
+
+        // ⚠ The type tag is `fetch-params` on purpose — §4.1 gives `fetch` and
+        // `pull` one params type, and the handler's own decoder says so. A
+        // second type here would be a wire shape nobody reads.
+        assert_eq!(full.entity_type, "system/revision/fetch-params");
+
+        // An omitted `remote_prefix` is ABSENT, never empty-string: the handler
+        // falls back to `prefix`, and `""` would make it pull the peer's root.
+        let minimal = build_pull_params(
+            "/me/files/abc/".into(),
+            "2KRemotePeer".into(),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(param_keys(&minimal), vec!["prefix", "remote"]);
+        let blank = build_pull_params(
+            "/me/files/abc/".into(),
+            "2KRemotePeer".into(),
+            Some(String::new()),
+            None,
+            None,
+        );
+        assert_eq!(
+            param_keys(&blank),
+            vec!["prefix", "remote"],
+            "an empty remote_prefix is dropped, not sent — it would address the peer's ROOT"
+        );
+    }
+
+    /// The key row above is same-side: it reads what the builder wrote. This
+    /// one drives the **handler's `pull`** through [`RevisionOps::pull`], so the
+    /// builder and `decode_fetch_params` have to agree for it to pass. The
+    /// control dispatches `fetch`'s params to `pull` and must be refused at
+    /// `remote` — the exact failure K-26 reported.
+    #[tokio::test(flavor = "current_thread")]
+    async fn pull_through_the_sdk_reaches_the_handler_and_fetch_params_cannot() {
+        let ctx = make_ctx();
+        let pid = ctx.peer_id().to_string();
+        let prefix = format!("/{}/files/k26/", pid);
+
+        let control = ctx
+            .execute(
+                "system/revision",
+                "pull",
+                build_fetch_params(prefix.clone(), None, None),
+                ExecuteOptions::default(),
+            )
+            .await
+            .expect("dispatch");
+        let (code, _) = entity_handler::decode_error_entity(&control.result)
+            .expect("a refusal carries an error body");
+        assert_eq!(
+            (control.status, code.as_deref()),
+            (400, Some("invalid_params")),
+            "fetch's builder cannot name the remote, so pull refuses it (K-26)"
+        );
+
+        // ⚠ This arm used to assert `(502, remote_fetch_failed)` and read it as
+        // *"no route in a single-peer harness"*. It was K-27: `revision`
+        // declared no scope, so the outbound `fetch` was refused before any
+        // route was looked up, and the row pinned the refusal (entity-browser-
+        // rust, `K-27` §5). Pulling from itself reaches its own `fetch` and
+        // finds nothing — an answer only a decoded `remote` AND a dispatched
+        // `fetch` can produce. The cross-peer arm is the next row.
+        let merged = ctx
+            .revision()
+            .pull(prefix, pid, None, None, None)
+            .await
+            .expect("pull must get past param decode and dispatch its fetch");
+        assert_eq!(merged.status, "remote_empty", "{merged:?}");
+    }
+
+    /// ⛔ **`K-27`: a real two-peer `pull`, over an EXPLICIT dial.** The row
+    /// above cannot see this: it pulls from itself, and a `502` there reads
+    /// the same whether the route is missing or the authority is.
+    ///
+    /// It failed `502 remote_fetch_failed` (inner `403`) for two reasons, and
+    /// each one alone is enough to make it fail:
+    /// 1. `system/revision` declared no `internal_scope()`, so its outbound
+    ///    `fetch` ran under `DispatchCeiling::Handler(None)`;
+    /// 2. `connect_and_pool` — the road `connect_to` takes — never kept the
+    ///    responder's signature over the handshake capability, so the
+    ///    credential that relaxes Dimension 4 could not be bundled here and
+    ///    relaxed nothing. The lazy `get_or_connect` road always did.
+    ///
+    /// Only the OWNER is opened (`debug_open_grants`), so it serves the fetch.
+    /// The follower runs the default config: its handler grant is exactly
+    /// what `revision` declares. **Mutations RUN:** delete `internal_scope`,
+    /// or the `keep_the_held_connection_grant` call in `connect_and_pool` —
+    /// each reds this row with `502 remote_fetch_failed`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_two_peer_pull_over_an_explicit_dial_merges_the_remotes_records() {
+        use entity_peer::transport::{MemoryConnector, MemoryListener, MemoryTransportRegistry};
+        use entity_peer::PeerConfig;
+        use std::sync::Arc;
+
+        let reg = MemoryTransportRegistry::new();
+        let follower = PeerContextBuilder::new()
+            .generate_keypair()
+            .connector(Arc::new(MemoryConnector::new(reg.clone())))
+            .build()
+            .expect("follower");
+        let owner = PeerContextBuilder::new()
+            .generate_keypair()
+            .config(PeerConfig {
+                debug_open_grants: true,
+                ..PeerConfig::default()
+            })
+            .connector(Arc::new(MemoryConnector::new(reg.clone())))
+            .build()
+            .expect("owner");
+        let owner_pid = owner.peer_id().to_string();
+        let follower_pid = follower.peer_id().to_string();
+        let listener = MemoryListener::bind(owner_pid.clone(), reg.clone()).expect("bind");
+        let shared = owner.peer_shared();
+        let server = tokio::spawn(async move {
+            let _ = entity_peer::server::run(listener, shared).await;
+        });
+
+        let note =
+            |s: &str| Entity::new("app/note", entity_ecf::to_ecf(&entity_ecf::text(s))).unwrap();
+        let remote_prefix = format!("/{owner_pid}/files/k27/");
+        let from_owner = note("from the owner");
+        owner
+            .store()
+            .put(&format!("{remote_prefix}notes.md"), from_owner.clone())
+            .unwrap();
+        owner
+            .revision()
+            .commit(remote_prefix.clone())
+            .await
+            .expect("owner commit");
+
+        // A pull merges INTO a local head, so the follower has one.
+        let local_prefix = format!("/{follower_pid}/files/k27/");
+        follower
+            .store()
+            .put(&format!("{local_prefix}seed"), note("the follower's own"))
+            .unwrap();
+        follower
+            .revision()
+            .commit(local_prefix.clone())
+            .await
+            .expect("follower commit");
+
+        follower
+            .connect_to(&format!("memory://{owner_pid}"))
+            .await
+            .expect("explicit dial");
+        let merged = follower
+            .revision()
+            .pull(
+                local_prefix.clone(),
+                owner_pid,
+                Some(remote_prefix),
+                None,
+                None,
+            )
+            .await
+            .expect("a two-peer pull over an explicit dial must reach the remote (K-27)");
+        assert_eq!(merged.status, "merged", "{merged:?}");
+        assert_eq!(
+            follower
+                .store()
+                .get(&format!("{local_prefix}notes.md"))
+                .as_ref(),
+            Some(&from_owner),
+            "the owner's record must arrive under the follower's own prefix"
+        );
+        server.abort();
+    }
 
     fn make_ctx() -> PeerContext {
         PeerContextBuilder::new()

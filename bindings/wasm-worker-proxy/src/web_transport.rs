@@ -232,6 +232,7 @@ fn request_request_id(req: &Request) -> RequestId {
         | Request::SetMetadata { request_id, .. }
         | Request::ConnectPeer { request_id, .. }
         | Request::DisconnectPeer { request_id, .. }
+        | Request::RenewPeer { request_id, .. }
         | Request::Get { request_id, .. }
         | Request::Put { request_id, .. }
         | Request::PutCas { request_id, .. }
@@ -266,6 +267,7 @@ fn response_request_id(resp: &Response) -> RequestId {
         | Response::SetMetadata { request_id, .. }
         | Response::ConnectPeer { request_id, .. }
         | Response::DisconnectPeer { request_id, .. }
+        | Response::RenewPeer { request_id, .. }
         | Response::Get { request_id, .. }
         | Response::Put { request_id, .. }
         | Response::PutCas { request_id, .. }

@@ -60,7 +60,14 @@ type WakeFn = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct HandlerInfo {
-    /// The handler's URI pattern (e.g., "system/tree").
+    /// The manifest's `pattern` field (e.g., "system/tree").
+    ///
+    /// ⚠ **Advertisement, not the dispatch key.** It MAY carry a glob
+    /// (`system/content/*`, `system/type/constraint/*`) that the dispatcher
+    /// never reads (core §6.6). The key a call resolves through is the path
+    /// the manifest is bound at, minus `/{peer}/system/handler/`
+    /// (`GUIDE-EXTENSION-DEVELOPMENT` §4.9) — read that when you need to ask
+    /// *is X installed*: [`PeerContext::discover_handler_bindings`] returns it.
     pub pattern: String,
     /// Human-readable name.
     pub name: String,
@@ -69,8 +76,16 @@ pub struct HandlerInfo {
 }
 
 impl HandlerInfo {
-    /// Parse a handler interface entity into HandlerInfo.
-    fn from_entity(entity: &Entity) -> Option<Self> {
+    /// Parse a handler interface entity (`{name, operations, pattern}`, written
+    /// by `core/peer`'s `bootstrap_handler`) into `HandlerInfo`.
+    ///
+    /// `pub` because [`EntitySDK::discover_handlers`] is **not** the only way a
+    /// consumer obtains these entities: it resolves a local `PeerContext`, and a
+    /// peer registered through [`EntitySDK::register_backend_peer`] has none.
+    /// Reading `/{peer}/system/handler/` over the protocol — the only composition
+    /// read that works for a backend-hosted or remote peer — yields the same
+    /// entities, and decoding them is this function.
+    pub fn from_entity(entity: &Entity) -> Option<Self> {
         let value: ciborium::Value = ciborium::from_reader(entity.data.as_slice()).ok()?;
         let map = match &value {
             ciborium::Value::Map(m) => m,
@@ -2484,6 +2499,20 @@ impl EntitySDK {
         async move { r }
     }
 
+    /// Handlers on `peer_id` keyed by binding path — see
+    /// [`PeerContext::discover_handler_bindings`]. Sync underneath; detached
+    /// ready future for parity.
+    pub fn discover_handler_bindings(
+        &self,
+        peer_id: &str,
+    ) -> impl std::future::Future<Output = Result<Vec<(String, HandlerInfo)>, SdkError>> + 'static
+    {
+        let r = self
+            .peer_or_err(peer_id)
+            .map(|pc| pc.discover_handler_bindings());
+        async move { r }
+    }
+
     /// Types registered on `peer_id`. Sync underneath; detached ready
     /// future for parity.
     pub fn discover_types(
@@ -3942,23 +3971,47 @@ impl PeerContext {
     /// Discover handlers registered on this peer by reading system/handler/* entities.
     ///
     /// Uses L0 store access (handler registry is peer-internal metadata).
+    ///
+    /// ⚠ Identifies each handler only by [`HandlerInfo::pattern`], which is
+    /// advertisement. To ask *is X installed*, use
+    /// [`discover_handler_bindings`](Self::discover_handler_bindings).
     pub fn discover_handlers(&self) -> Vec<HandlerInfo> {
+        let mut handlers: Vec<HandlerInfo> = self
+            .discover_handler_bindings()
+            .into_iter()
+            .map(|(_, info)| info)
+            .collect();
+        handlers.sort_by(|a, b| a.pattern.cmp(&b.pattern));
+        handlers
+    }
+
+    /// Every handler manifest on this peer, keyed by its **binding** — the
+    /// path it is bound at, minus `/{peer}/system/handler/` — sorted by it.
+    ///
+    /// The binding is the key a call resolves through (core §6.6,
+    /// `GUIDE-EXTENSION-DEVELOPMENT` §4.9); the manifest's `pattern` MAY carry
+    /// an advertisement-only glob and differs for `system/content` and
+    /// `system/type/constraint`. Join on the binding, never the pattern
+    /// (`K-28`, `entity-browser-rust`).
+    pub fn discover_handler_bindings(&self) -> Vec<(String, HandlerInfo)> {
         let store = self.store();
         let prefix = format!("/{}/system/handler/", self.peer_id_string);
-        let entries = store.list(&prefix);
         let mut handlers = Vec::new();
 
-        for entry in entries {
+        for entry in store.list(&prefix) {
+            let Some(binding) = entry.path.strip_prefix(&prefix) else {
+                continue;
+            };
             let entity = match store.get(&entry.path) {
                 Some(e) => e,
                 None => continue,
             };
             if let Some(info) = HandlerInfo::from_entity(&entity) {
-                handlers.push(info);
+                handlers.push((binding.to_string(), info));
             }
         }
 
-        handlers.sort_by(|a, b| a.pattern.cmp(&b.pattern));
+        handlers.sort_by(|a, b| a.0.cmp(&b.0));
         handlers
     }
 
@@ -4284,6 +4337,17 @@ impl PeerContext {
             .await
             .map_err(|e| SdkError::HandlerError(format!("connect_to({addr}): {e}")))?;
         Ok(endpoint.remote_peer_id().to_string())
+    }
+
+    /// ⭐ **`connect:renew`** (core §4.4) — ask the already-connected
+    /// `remote_peer_id` for the grant its policy gives this peer **now**, and
+    /// present it from here on. The answer to *"they shared it after we
+    /// connected"*: no re-dial, no address. Returns the renewed token's hash.
+    /// See `entity_peer::remote::renew_held_grant`.
+    pub async fn renew(&self, remote_peer_id: &str) -> Result<entity_hash::Hash, SdkError> {
+        entity_peer::remote::renew_held_grant(&self.shared, remote_peer_id)
+            .await
+            .map_err(|e| SdkError::HandlerError(format!("renew({remote_peer_id}): {e}")))
     }
 
     // -- Scoped handles --
@@ -5461,6 +5525,25 @@ mod tests {
                 "handlers should be sorted"
             );
         }
+    }
+
+    /// `K-28`: the binding is what a call resolves through, so it is what
+    /// *is X installed* must read. Every binding is unique and the walk
+    /// returns the same population `discover_handlers` does. ⚠ The SDK's test
+    /// peer bootstraps neither handler whose pattern differs from its binding
+    /// (the K-21a pair), so this row cannot show the two keys diverging; the
+    /// population equality is `core/peer`'s K-21a gate.
+    #[test]
+    fn discover_handler_bindings_keys_on_the_binding_not_the_pattern() {
+        let ctx = make_peer_context();
+        let bound = ctx.discover_handler_bindings();
+        assert_eq!(bound.len(), ctx.discover_handlers().len());
+        let keys: Vec<&str> = bound.iter().map(|(b, _)| b.as_str()).collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(keys, sorted, "sorted by binding, one row per binding");
+        assert!(keys.contains(&"system/tree"));
     }
 
     #[test]

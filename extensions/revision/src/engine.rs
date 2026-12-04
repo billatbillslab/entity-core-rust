@@ -184,6 +184,22 @@ impl RevisionEngine {
         trie::build_trie(store, &filtered)
     }
 
+    /// `root`, with every path `parent_root` binds and `root` does not bound to
+    /// the canonical deletion marker — the same carry-forward
+    /// `commit_logic::perform_commit` applies (`augment_bindings_with_markers`).
+    /// Returns `root` untouched when nothing is missing, so the common write
+    /// (an edit, an add) builds no second trie.
+    fn with_deletion_markers(&self, root: Hash, parent_root: Hash) -> Result<Hash, String> {
+        let store = self.content_store.as_ref();
+        let parent = trie::collect_all_bindings(store, parent_root, "");
+        let current = trie::collect_all_bindings(store, root, "");
+        if parent.keys().all(|p| current.contains_key(p)) {
+            return Ok(root);
+        }
+        let augmented = crate::augment_bindings_with_markers(current, &parent, store);
+        trie::build_trie(store, &augmented)
+    }
+
     /// Execute the per-write auto-version algorithm for one config
     /// (PROPOSAL-REVISION-AUTO-VERSION-FIX §6.1).
     fn auto_version_once(
@@ -263,17 +279,25 @@ impl RevisionEngine {
         // identity IS its root, so the same tree state under the same config
         // minted two different entry hashes depending on which path emitted it.
         let version_root = self.filtered_root(tracked_root, config)?;
+        let head_entry = current_head
+            .and_then(|h| self.content_store.get(&h))
+            .and_then(|e| decode_revision_entry(&e));
+
+        // §6.1 + v3.3 D3 — every path bound in the parent version MUST appear
+        // in this one, live or as the canonical deletion marker, and the
+        // augmentation runs BEFORE the dedup below. `commit_logic::perform_commit`
+        // has always done this; this path did not, so under `auto_version` an
+        // unbind simply vanished from the next version and — absence being *no
+        // opinion* under v3.1 — a delete never travelled through any merge.
+        let version_root = match &head_entry {
+            Some(head) => self.with_deletion_markers(version_root, head.root)?,
+            None => version_root,
+        };
 
         // Dedup: if current head already records this root, nothing to do.
-        if let Some(h) = current_head {
-            if let Some(entry) = self
-                .content_store
-                .get(&h)
-                .and_then(|e| decode_revision_entry(&e))
-            {
-                if entry.root == version_root {
-                    return Ok(EmitOutcome::Settled);
-                }
+        if let Some(entry) = &head_entry {
+            if entry.root == version_root {
+                return Ok(EmitOutcome::Settled);
             }
         }
 
@@ -1661,6 +1685,71 @@ mod tests {
         let entry = decode_revision_entry(&head_entity).unwrap();
         assert_eq!(entry.root, root);
         assert!(entry.parents.is_empty());
+    }
+
+    /// ⭐ §6.1 under `auto_version`: an unbind is a deletion marker in the next
+    /// version, the marker carries forward, and a re-bind is live again. Without
+    /// it a delete is *absence*, which v3.1's merge reads as *no opinion* — so no
+    /// delete under an auto-versioned prefix ever reached another peer
+    /// (found by `entity-browser-rust`'s kept-folder road, `FILES-DELETE-TRAVELS`).
+    #[test]
+    fn auto_version_records_an_unbind_as_a_deletion_marker() {
+        let (store, li) = make_stores();
+        let peer_id = test_peer_id();
+        let engine = RevisionEngine::new(store.clone(), li.clone(), peer_id.clone());
+        install_config(
+            &store,
+            &li,
+            &peer_id,
+            "main",
+            &base_config("project/", true),
+        );
+        let ph = test_ph(&peer_id, "project/");
+        let marker = entity_entity::canonical_deletion_marker_hash();
+        let (a, b) = (sample_hash(0x01), sample_hash(0x02));
+
+        let emit = |bindings: &[(&str, Hash)]| {
+            let map: std::collections::BTreeMap<String, Hash> =
+                bindings.iter().map(|(p, h)| (p.to_string(), *h)).collect();
+            let root = trie::build_trie(store.as_ref(), &map).unwrap();
+            seed_tracked_root(&li, &peer_id, "project/", root);
+            let _ = engine.on_tree_change(
+                &event_for(&peer_id, "project/x", sample_hash(0x09)),
+                &mut ExecutionContext::default(),
+            );
+            let head = li.get(&crate::rev_head_path(&peer_id, &ph)).expect("head");
+            let entry = decode_revision_entry(&store.get(&head).unwrap()).unwrap();
+            let bound = trie::collect_all_bindings(store.as_ref(), entry.root, "");
+            (head, bound)
+        };
+
+        let (v1, bound) = emit(&[("a", a), ("b", b)]);
+        assert_eq!(bound.get("b"), Some(&b));
+
+        let (v2, bound) = emit(&[("a", a)]);
+        assert_ne!(v1, v2, "the unbind made no version");
+        assert_eq!(
+            bound.get("b"),
+            Some(&marker),
+            "the unbind is absence, not a marker"
+        );
+        assert_eq!(bound.get("a"), Some(&a));
+
+        let (v3, _) = emit(&[("a", a)]);
+        assert_eq!(
+            v2, v3,
+            "an unchanged tree after a delete must dedup against the marker version"
+        );
+
+        let (_, bound) = emit(&[("a", a), ("c", sample_hash(0x03))]);
+        assert_eq!(
+            bound.get("b"),
+            Some(&marker),
+            "the marker did not carry forward"
+        );
+
+        let (_, bound) = emit(&[("a", a), ("b", b), ("c", sample_hash(0x03))]);
+        assert_eq!(bound.get("b"), Some(&b), "a re-bind is live again");
     }
 
     /// K-19. REVISION §1 stores prefixes absolute, so `/{peer}/project/` is the

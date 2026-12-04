@@ -1041,6 +1041,31 @@ impl Peer {
         engine.publish(root_hash)
     }
 
+    /// [`publish_root_with_prefix`] at a caller-supplied `published_at` (ms),
+    /// for an artifact that must regenerate byte-identically (a committed
+    /// fixture corpus). See [`PublishRootEngine::publish_at`] for what the
+    /// instant claims.
+    ///
+    /// [`publish_root_with_prefix`]: Self::publish_root_with_prefix
+    /// [`PublishRootEngine::publish_at`]: published_root::PublishRootEngine::publish_at
+    pub fn publish_root_with_prefix_at(
+        &self,
+        root_hash: entity_hash::Hash,
+        prefix: impl Into<String>,
+        published_at: u64,
+    ) -> Result<entity_hash::Hash, published_root::PublishedRootError> {
+        let shared = self.shared();
+        let engine = published_root::PublishRootEngine::new(
+            shared.content_store.clone(),
+            shared.location_index.clone(),
+            shared.keypair.clone_identity(),
+            shared.peer_id.as_str().to_string(),
+            shared.identity_hash,
+            prefix,
+        );
+        engine.publish_at(root_hash, published_at)
+    }
+
     /// The current published-root head hash served by `MANIFEST_GET`, if any.
     pub fn published_root_head(&self) -> Option<entity_hash::Hash> {
         let shared = self.shared();
@@ -1070,6 +1095,14 @@ impl Peer {
         let remote_peer_id = endpoint.remote_peer_id().to_string();
         tracing::info!(remote_peer = %remote_peer_id, addr = %addr, "connected to remote peer");
         Ok(remote_peer_id)
+    }
+
+    /// ⭐ **`connect:renew`** (§4.4): ask the already-connected `remote_peer_id`
+    /// for the grant its policy gives us now, and present it from here on.
+    /// Returns the renewed token's hash. See [`remote::renew_held_grant`].
+    pub async fn renew(&self, remote_peer_id: &str) -> Result<entity_hash::Hash, PeerError> {
+        let shared = self.shared();
+        remote::renew_held_grant(&shared, remote_peer_id).await
     }
 
     /// Run the accept loop with a single listener. Blocks until an error occurs.

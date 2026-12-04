@@ -161,6 +161,24 @@ impl PublishRootEngine {
     /// no-op (returns the existing head) so idempotent tree writes don't churn
     /// the chain. Returns the new (or unchanged) head hash.
     pub fn publish(&self, root_hash: Hash) -> Result<Hash, PublishedRootError> {
+        self.publish_at(root_hash, now_ms())
+    }
+
+    /// [`publish`](Self::publish) with the caller's `published_at` (ms since
+    /// the epoch) in place of the clock — the seam a byte-stable artifact
+    /// needs. Everything else in the signed root (`seq`, `predecessor`, the
+    /// Ed25519 signature) is already a function of its inputs, so one instant
+    /// and one key give one head.
+    ///
+    /// ⚠ `published_at` is a signed claim that this root was signed **no
+    /// earlier than** that instant (`EXTENSION-TREE` §3.3a), so pass the real
+    /// instant or an earlier one, never a later one. Unchecked here, as in
+    /// `entity-core-go`'s `publish.Opts.At`: the claim is the publisher's own.
+    pub fn publish_at(
+        &self,
+        root_hash: Hash,
+        published_at: u64,
+    ) -> Result<Hash, PublishedRootError> {
         let prev = self.current_head();
         if let Some((prev_hash, prev_data)) = &prev {
             if prev_data.root_hash == root_hash {
@@ -176,7 +194,7 @@ impl PublishRootEngine {
             root_hash,
             prefix: self.prefix.clone(),
             seq,
-            published_at: now_ms(),
+            published_at,
             predecessor,
         };
         let entity = pr

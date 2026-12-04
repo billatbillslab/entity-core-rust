@@ -403,6 +403,11 @@ async fn dispatch(
             peer_id,
             remote_peer_id,
         } => handle_disconnect_peer(state, request_id, peer_id, remote_peer_id),
+        Request::RenewPeer {
+            request_id,
+            peer_id,
+            remote_peer_id,
+        } => handle_renew_peer(state, request_id, peer_id, remote_peer_id).await,
         Request::SetInspectEnabled {
             request_id,
             peer_id,
@@ -1751,8 +1756,14 @@ fn handle_discover_handlers(
             }
         }
     };
+    // ⭐ `discover_handler_bindings`, NOT `discover_handlers` — the latter is a
+    // projection that drops the binding path, and the binding is the key a
+    // dispatch resolves through (core §6.6). Filling the wire from the
+    // projection is what made the Worker arm unable to answer *is X installed*
+    // while the Direct arm could (`K-29`, `entity-browser-rust`). The sort order
+    // is the SDK's: by binding.
     let wire: Vec<WireHandlerInfo> = peer_ctx
-        .discover_handlers()
+        .discover_handler_bindings()
         .into_iter()
         .map(WireHandlerInfo::from)
         .collect();
@@ -2209,6 +2220,42 @@ fn handle_disconnect_peer(
         request_id,
         result: None,
     }
+}
+
+/// `connect:renew` over the pooled connection `peer_id → remote_peer_id` — the
+/// Worker twin of `PeerContext::renew`. The owned `Arc<PeerShared>` is lifted
+/// out before the await, as `handle_connect_peer` does.
+async fn handle_renew_peer(
+    state: Rc<RefCell<WorkerState>>,
+    request_id: RequestId,
+    peer_id: String,
+    remote_peer_id: String,
+) -> Response {
+    let shared = {
+        let st = state.borrow();
+        let Some(sdk) = st.sdk.as_ref() else {
+            return Response::RenewPeer {
+                request_id,
+                result: Err(sdk_not_initialized()),
+            };
+        };
+        let Some(peer_ctx) = sdk.peer(&peer_id) else {
+            return Response::RenewPeer {
+                request_id,
+                result: Err(peer_not_found(&peer_id)),
+            };
+        };
+        peer_ctx.peer_shared()
+    };
+    let result = entity_peer::remote::renew_held_grant(&shared, &remote_peer_id)
+        .await
+        .map(|h| h.to_hex())
+        .map_err(|e| WireError {
+            kind: WireErrorKind::Unknown,
+            message: format!("renew {remote_peer_id}: {e}"),
+            detail: None,
+        });
+    Response::RenewPeer { request_id, result }
 }
 
 fn handle_set_inspect_enabled(

@@ -79,3 +79,65 @@ fn manifest_operations(data: &[u8]) -> BTreeSet<String> {
         .filter_map(|(k, _)| k.as_text().map(String::from))
         .collect()
 }
+
+/// ⭐ **The two populations are one SET** (`K-21`a, `entity-browser-rust`'s
+/// suggestion). The op comparison above only runs where both sides agree a
+/// handler exists; a manifest with no handler, or a handler with no manifest,
+/// is invisible to it by construction.
+///
+/// Joined on the manifest's **binding path**, which is the registration path
+/// (`GUIDE-EXTENSION-DEVELOPMENT` §4.9), never on its `pattern` field: that
+/// field MAY carry an advertisement-only glob (`system/content/*`,
+/// `system/type/constraint/*`) the dispatcher does not read (core §6.6).
+#[test]
+fn every_manifest_names_a_registered_handler_and_every_handler_has_one() {
+    let peer = PeerBuilder::new()
+        .keypair(Keypair::from_seed([0x21; 32]))
+        .build()
+        .expect("peer builds");
+    let pid = peer.peer_id().to_string();
+    let qualified = format!("/{pid}/");
+    let manifest_root = format!("/{pid}/system/handler/");
+
+    let manifests: BTreeSet<String> = peer
+        .shared()
+        .location_index
+        .list(&manifest_root)
+        .into_iter()
+        .filter_map(|e| e.path.strip_prefix(&manifest_root).map(String::from))
+        .collect();
+    let registered: BTreeSet<String> = peer
+        .handler_registry()
+        .patterns()
+        .into_iter()
+        .map(|p| p.strip_prefix(&qualified).unwrap_or(&p).to_string())
+        .collect();
+
+    // Advertised and answered by the session, not the dispatcher: `connect`
+    // frames are handled on the connection (§4.7), so no registry entry exists.
+    let session_answered: BTreeSet<String> = ["system/protocol/connect".to_string()].into();
+
+    let unregistered: Vec<_> = manifests
+        .difference(&registered)
+        .filter(|m| !session_answered.contains(*m))
+        .collect();
+    let unadvertised: Vec<_> = registered.difference(&manifests).collect();
+    assert!(
+        manifests.len() >= 20,
+        "read only {} manifests under {manifest_root}; the walk missed them",
+        manifests.len()
+    );
+    assert!(
+        unregistered.is_empty() && unadvertised.is_empty(),
+        "of {} manifests and {} handlers: advertised with no handler {unregistered:?}, \
+         dispatchable with no manifest {unadvertised:?}",
+        manifests.len(),
+        registered.len()
+    );
+    for s in &session_answered {
+        assert!(
+            manifests.contains(s),
+            "{s} is no longer advertised; drop the exception"
+        );
+    }
+}

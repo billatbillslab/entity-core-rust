@@ -2056,17 +2056,28 @@ pub(crate) fn assemble_inbound_grants(
         return InboundGrant { grants, expires_at };
     }
     let advertised = advertised_served_scope(shared);
-    let before = grants.len();
+    // ⚠ **A dropped entry is a grant the operator wrote and the counterpart
+    // never gets**, so it is a `warn!` naming the entry, never a count at
+    // `debug!` (`K-24`, `entity-browser-rust`: every `Share` they authored
+    // named several handlers in one entry, was a subset of no single
+    // advertised entry, and authorized nothing, invisibly). The rule is
+    // right — §5.6 covers a child grant by *some* parent grant, and the
+    // ruling imports that relation — so the remedy is one entry per handler.
     grants.retain(|entry| {
-        entity_capability::advertisement_covers(&advertised, entry, shared.peer_id.as_str())
+        let covered =
+            entity_capability::advertisement_covers(&advertised, entry, shared.peer_id.as_str());
+        if !covered {
+            tracing::warn!(
+                remote = %remote_peer_id.as_str(),
+                handlers = ?entry.handlers.include,
+                operations = ?entry.operations.include,
+                resources = ?entry.resources.include,
+                "§3 advertisement filter dropped a grant entry no single advertised \
+                 handler covers; an entry naming several handlers must be split, one per handler"
+            );
+        }
+        covered
     });
-    if grants.len() != before {
-        tracing::debug!(
-            dropped = before - grants.len(),
-            retained = grants.len(),
-            "§3 advertisement filter dropped uncovered grant entries"
-        );
-    }
     InboundGrant { grants, expires_at }
 }
 
@@ -5742,12 +5753,13 @@ pub(crate) fn handler_error_slot(e: &HandlerError) -> (u32, &'static str) {
     }
 }
 
+/// ⛔ **One error shape: `entity_handler::error_entity`'s `system/protocol/error`.**
+/// This used to be a private copy that wrote `compute/error`, which
+/// `decode_error_entity` does not read — so every sub-dispatch refusal built
+/// here reached its caller with the code EMPTY (`status=403 ` in
+/// `revision:pull`'s `502`; `entity-browser-rust`, `K-27` §6.1).
 fn make_error_response_entity(code: &str, message: &str) -> entity_entity::Entity {
-    let data = entity_ecf::cbor_map! {
-        "code" => entity_ecf::text(code),
-        "message" => entity_ecf::text(message)
-    };
-    entity_entity::Entity::new("compute/error", entity_ecf::to_ecf(&data)).expect("error entity")
+    entity_handler::error_entity(code, message)
 }
 
 /// Path under which `create_handler_grant` binds a handler grant in the tree
@@ -9876,6 +9888,24 @@ mod connect_renew_tests {
              identically on both calls — which is the whole defect this row \
              exists for",
             entry_count(&after)
+        );
+    }
+}
+
+#[cfg(test)]
+mod sub_dispatch_error_shape_tests {
+    /// `K-27` §6.1: a refusal this file builds must carry a code its caller
+    /// can read. **Mutation RUN:** restore the `compute/error` type and the
+    /// decode answers `None`.
+    #[test]
+    fn a_sub_dispatch_refusal_carries_a_code_decode_error_entity_reads() {
+        let e = super::make_error_response_entity("capability_denied", "no authority");
+        assert_eq!(
+            entity_handler::decode_error_entity(&e),
+            Some((
+                Some("capability_denied".to_string()),
+                Some("no authority".to_string())
+            ))
         );
     }
 }

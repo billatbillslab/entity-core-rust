@@ -43,6 +43,34 @@ pub mod conversions;
 
 /// Wire-protocol version. Bumped on any wire-shape change.
 ///
+/// **v15:** `Request::RenewPeer { peer_id, remote_peer_id }` (+ matching
+/// `Response::RenewPeer { result: Result<String, WireError> }`, the renewed
+/// token's hash in hex) — core §4.4 `connect:renew` over the pooled
+/// connection, so a grant the remote authored after the handshake reaches this
+/// peer without the re-dial `DisconnectPeer` costs. Like `DisconnectPeer`, NOT
+/// in `REQUEST_VARIANT_NAMES`: a worker-side connection control, mirroring
+/// `PeerContext::renew`. A v14 host cannot decode it, so the handshake fails
+/// fast.
+///
+/// **v14:** `WireHandlerInfo` gains `binding` — the path the manifest is bound
+/// at, which is the key a dispatch resolves through (core §6.6). The host filled
+/// this struct from `PeerContext::discover_handlers()`, a projection that has
+/// already dropped the binding, so `Response::DiscoverHandlers` carried the
+/// manifest's `pattern` field and nothing else — advertisement, which the
+/// dispatcher never reads and which differs from the key on `system/content` and
+/// `system/type/constraint` in a default build. ⇒ a worker-mode consumer asking
+/// *is X installed* was answered **no** by a peer that has it, while the same
+/// question on the Direct arm was answered correctly: an **arm-split**, and the
+/// kind that reads as *"it works when I try it"*. `K-29`,
+/// `entity-browser-rust`; the local-arm half was `K-28`.
+///
+/// ⚠ **Not `#[serde(default)]`-able into v13.** A `binding` defaulted to empty
+/// is a roster where every lookup misses, and defaulted to `pattern` is the
+/// defect restated — so this is a real bump, and the handshake's fail-fast is
+/// the behaviour wanted. **A cached worker script behind a newly-deployed page
+/// is the ordinary case on the consumer that asked for this** (the v13 note
+/// below says the same thing about the same consumer).
+///
 /// **v13:** the content-addressed triple — `Request::{ContentGet, ContentPut,
 /// ContentHas}` and their `Response`s — so a worker-mode peer can hold and read
 /// an entity that is named **by its hash and by nothing else**. Every one of
@@ -208,7 +236,7 @@ pub mod conversions;
 /// `{ "Ok": null }`, the decoder rejects it. `Option<WireError>` round-trips
 /// cleanly (None = success, Some = failure). Documented in the Phase 3
 /// pilot status notes (§#1) with full hex evidence.
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 15;
 
 /// `Request` variants that mirror an L1 SDK method. Ordering must match
 /// `entity_sdk::L1_WORKER_MIRRORED_SURFACE` — the [coverage check](crate)
@@ -716,6 +744,15 @@ pub enum Request {
         remote_peer_id: String,
     },
 
+    /// `connect:renew` (core §4.4) from `peer_id` (local) over its pooled
+    /// connection to `remote_peer_id`: ask for the grant the remote's policy
+    /// gives us now, and present it from here on. v15+.
+    RenewPeer {
+        request_id: RequestId,
+        peer_id: String,
+        remote_peer_id: String,
+    },
+
     // -- Tree dispatched (S1: peer_id on every variant) --
     Get {
         request_id: RequestId,
@@ -938,6 +975,12 @@ pub enum Response {
         result: Option<WireError>,
     },
 
+    /// The renewed token's content hash, hex, on success.
+    RenewPeer {
+        request_id: RequestId,
+        result: Result<String, WireError>,
+    },
+
     Get {
         request_id: RequestId,
         result: Result<Option<WireEntity>, WireError>,
@@ -1052,8 +1095,35 @@ pub struct WireListingEntry {
 // them across.
 // ---------------------------------------------------------------------------
 
+/// One handler manifest as it crosses the worker boundary, **keyed by its
+/// binding** — the path it is bound at, minus `/{peer}/system/handler/`.
+///
+/// ⛔⛔ **`binding` is the dispatch key; `pattern` is advertisement, and they
+/// are allowed to differ.** Core §6.6: a manifest *"MAY carry
+/// advertisement-only glob notation in their `pattern` field … but the
+/// dispatcher does not interpret this field — the registration path at which
+/// the `system/handler` entity is bound is the literal prefix."* On a default
+/// build `system/content` and `system/type/constraint` differ between the two.
+/// ⇒ a consumer asking *is X installed* joins on `binding`; one joining on
+/// `pattern` is answered **no** by a peer that has it.
+///
+/// ## Why `binding` is here (`K-29`, `entity-browser-rust`)
+///
+/// `PeerContext::discover_handler_bindings` (`K-28`) gave the **local** arm its
+/// dispatch keys, and this wire shape then made the Worker arm the only one that
+/// could not follow §6.6: the host filled it from `discover_handlers()`, which
+/// had already discarded the binding. An app-tier router cannot paper over that
+/// without lying on one arm only, which is the arm-split class that reads as
+/// *"it works when I try it"*.
+///
+/// ⇒ **There is deliberately NO `From<entity_sdk::HandlerInfo>` impl.** That
+/// type does not carry a binding, so an infallible conversion from it could only
+/// invent one — and inventing it as `pattern` is the exact defect. The
+/// conversion is `From<(String, HandlerInfo)>`, so a caller must have the key in
+/// hand.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireHandlerInfo {
+    pub binding: String,
     pub pattern: String,
     pub name: String,
     pub operations: Vec<String>,
@@ -1652,6 +1722,125 @@ mod v13_content_verbs {
         assert!(
             decoded.is_err(),
             "an unknown op must be a decode error, never a silent fall-through"
+        );
+    }
+}
+
+/// v14 handler-binding tests. Same non-execution caveat as
+/// [`v11_wire_shape`] — `wasm_bindgen_test`, no runner in this repo.
+///
+/// What they pin is the one claim the v14 ladder entry makes that a reader
+/// cannot check by eye: that the **binding survives the wire independently of
+/// the pattern**, so a consumer joining on it gets the dispatch key and not the
+/// advertisement. The two spellings are deliberately different in every fixture
+/// here — a fixture where they agree cannot tell a correct join from the
+/// defect, which is how `K-21`a was mis-diagnosed on the consumer side.
+#[cfg(all(test, target_arch = "wasm32"))]
+mod v14_handler_binding {
+    use super::*;
+    use ciborium::Value;
+    use wasm_bindgen_test::*;
+
+    fn roundtrip<T: Serialize + for<'de> Deserialize<'de>>(v: &T) -> T {
+        let mut buf = Vec::new();
+        ciborium::into_writer(v, &mut buf).expect("encode");
+        ciborium::from_reader(buf.as_slice()).expect("decode")
+    }
+
+    /// The §6.6 case, carried end to end: `system/content` is **bound** at a
+    /// bare key and **advertises** a glob. Both reach the other side, and they
+    /// stay distinguishable.
+    #[wasm_bindgen_test]
+    fn a_binding_and_its_advertised_pattern_both_survive_and_stay_distinct() {
+        let wire = WireHandlerInfo {
+            binding: "system/content".into(),
+            pattern: "system/content/*".into(),
+            name: "content".into(),
+            operations: vec!["get".into(), "put".into()],
+        };
+
+        let back = roundtrip(&wire);
+        assert_eq!(
+            back.binding, "system/content",
+            "the dispatch key is what a consumer joins on"
+        );
+        assert_eq!(
+            back.pattern, "system/content/*",
+            "the advertisement is carried as authored — never normalized to the binding, which \
+             would make a drift check compare a value against itself"
+        );
+        assert_ne!(
+            back.binding, back.pattern,
+            "this fixture exists to be a DIVERGENT pair; if these are ever equal the row has \
+             stopped testing anything"
+        );
+    }
+
+    /// A whole `Response::DiscoverHandlers` round-trips with the key attached —
+    /// the shape the proxy actually decodes.
+    #[wasm_bindgen_test]
+    fn the_discover_response_carries_a_key_per_handler() {
+        let resp = Response::DiscoverHandlers {
+            request_id: 7,
+            result: Ok(vec![
+                WireHandlerInfo {
+                    binding: "system/content".into(),
+                    pattern: "system/content/*".into(),
+                    name: "content".into(),
+                    operations: vec!["get".into()],
+                },
+                WireHandlerInfo {
+                    binding: "system/revision".into(),
+                    pattern: "system/revision".into(),
+                    name: "revision".into(),
+                    operations: vec!["pull".into()],
+                },
+            ]),
+        };
+
+        match roundtrip(&resp) {
+            Response::DiscoverHandlers { result: Ok(hs), .. } => {
+                let keys: Vec<&str> = hs.iter().map(|h| h.binding.as_str()).collect();
+                assert_eq!(keys, vec!["system/content", "system/revision"]);
+            }
+            other => panic!("expected DiscoverHandlers, got {other:?}"),
+        }
+    }
+
+    /// ⛔ **A v13 payload does NOT decode, and that is the intended behaviour.**
+    /// `binding` is not `#[serde(default)]`: an empty key is a roster where
+    /// every lookup misses, and a key defaulted to `pattern` is the defect this
+    /// version exists to remove. So the failure is a hard decode error behind a
+    /// handshake that already rejects the mismatch — not a silently degraded
+    /// roster.
+    #[wasm_bindgen_test]
+    fn a_v13_handler_info_is_a_decode_error_rather_than_an_empty_key() {
+        let v13 = Value::Map(vec![
+            (
+                Value::Text("pattern".into()),
+                Value::Text("system/content/*".into()),
+            ),
+            (Value::Text("name".into()), Value::Text("content".into())),
+            (Value::Text("operations".into()), Value::Array(vec![])),
+        ]);
+        let mut buf = Vec::new();
+        ciborium::into_writer(&v13, &mut buf).expect("encode");
+        let decoded: Result<WireHandlerInfo, _> = ciborium::from_reader(buf.as_slice());
+        assert!(
+            decoded.is_err(),
+            "a v13 sender's handler info must not decode into a v14 struct with a blank key"
+        );
+    }
+
+    /// And the version itself, asserted — the ladder's rule is that a wire-shape
+    /// change bumps it, and this struct changed shape.
+    #[wasm_bindgen_test]
+    fn the_shape_change_bumped_the_protocol_version() {
+        assert_eq!(
+            PROTOCOL_VERSION, 14,
+            "`WireHandlerInfo` gained a field; the proxy/host handshake compares versions for \
+             equality, so without the bump a cached worker and a new page both report 13 and the \
+             mismatch escapes the check to fail at decode instead (the v10 ruling)"
         );
     }
 }

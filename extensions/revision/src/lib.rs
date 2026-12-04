@@ -301,6 +301,44 @@ impl Handler for RevisionHandler {
             "tag",
         ]
     }
+
+    /// ⛔ **`pull` DISPATCHES OUTBOUND, so this handler declares a scope**
+    /// (§6.8, revision 14; `K-27`, found by `entity-browser-rust`).
+    ///
+    /// `handle_pull` (§4.4.8) reaches the remote through `ctx.execute_fn` —
+    /// `fetch` once, then `fetch-entities` for up to `PULL_MAX_ROUNDS` rounds.
+    /// Revision 14 gives a handler that declares no scope an EMPTY grant, so
+    /// without this the child ceiling was `DispatchCeiling::Handler(None)` and
+    /// PD-2 refused every cross-peer `pull` at the PULLING peer, before the
+    /// dial, reported to the caller as `502 remote_fetch_failed`.
+    ///
+    /// - **`operations` is exactly the two this handler sends** — `grep
+    ///   'execute_fn('` in this file: `fetch` and `fetch-entities`. Not `pull`
+    ///   (local) and not `merge`.
+    /// - **`peers` is absent, like every other extension's.** Dimension 4 is
+    ///   relaxed by the handshake credential the target minted for us (§1.4
+    ///   PD-2), so the remote this peer may pull from is the one that granted
+    ///   it. ⚠ That relaxation needs the credential's chain resolvable HERE, and
+    ///   the explicit-dial road did not keep it — the second half of `K-27`,
+    ///   fixed at `remote::keep_the_held_connection_grant`. A wildcard here
+    ///   would have hidden that and deleted the check.
+    /// - **`resources` is `/*/*`:** a person may pull any prefix, so it cannot
+    ///   be named at bootstrap; the remote bounds what it serves against its
+    ///   own grant.
+    fn internal_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
+        Some(vec![entity_capability::GrantEntry {
+            readable: true,
+            handlers: entity_capability::PathScope::new(vec!["system/revision".into()]),
+            operations: entity_capability::IdScope::new(vec![
+                "fetch".into(),
+                "fetch-entities".into(),
+            ]),
+            resources: entity_capability::PathScope::new(vec!["/*/*".into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        }])
+    }
 }
 
 // ---------------------------------------------------------------------------
