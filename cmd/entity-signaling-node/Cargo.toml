@@ -1,6 +1,6 @@
 [package]
 name = "entity-signaling-node"
-version = "0.10.0"
+version = "0.11.0"
 edition.workspace = true
 description = "The system/signaling connection node — a peer that runs the rendezvous + reflector and nothing else"
 

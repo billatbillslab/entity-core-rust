@@ -1,6 +1,6 @@
 # entity-core-rust — status
 
-_Updated: 2026-10-07 · public: v0.8.0 (master)_
+_Updated: 2026-12-03 · last release: 0.10.0 (2026-09-21) · next: 0.11.0, prepared on `dev`_
 
 > **A note on the citations below.** Entries name the routing packet, handoff or
 > validation report that produced them — files under `docs/outbox/`,
@@ -18,8 +18,10 @@ references alongside the Go (oracle) and Python peers. Downstream, the
 entity-browser and Godot apps consume its crates as an external dependency — a
 Cargo git dependency pinned to a release tag, or a path dependency on a sibling
 checkout while they are developed together. **A lone clone of this repo builds
-standalone**: measured 2026-09-17 against a clean clone with no siblings present,
-`make test` exit 0 — 131 suites, 2,774 tests.
+standalone**: measured 2026-12-03 against a clean clone with no siblings present,
+`make build` and `make test` exit 0 — 236 test binaries, 4,040 passed, 0 failed, 16
+ignored. It needs `make`, `podman` and network access for the first build (base
+images and crates.io).
 
 The workspace is a strict, cycle-free crate DAG — `core/*` (ECF deterministic
 CBOR → hash → entity → crypto/store/types → capability/wire/handler →
@@ -30,7 +32,7 @@ CLI tools (`entity`, `wire-conformance`, `fetch-published-fixture`). One
 codebase serves three deployment roles: data toolkit, embedded peer, and
 standalone server.
 
-**Maturity: public research-preview, tagged v0.8.0.** Broad feature coverage —
+**Maturity: public research-preview; last release 0.10.0, next 0.11.0.** Broad feature coverage —
 all seven base extension handlers (inbox, continuation, subscription, clock,
 revision, history, query), the identity/role/quorum/attestation trust stack,
 the messaging/transport extensions (relay, route, discovery, registry),
@@ -44,6 +46,24 @@ and tree semantics are interop-validated against the Go and Python peers, not
 just self-tested.
 
 ## Where we left off
+
+_2026-12-03: **0.11.0 is prepared: it implements `ENTITY-CORE-PROTOCOL` 0.8.4, and it is a
+wire break.** The protocol text is the protocol repository's `specs/ENTITY-CORE-PROTOCOL.md`, sha256
+`79f84bb1b76d3e05dfbba9690b745bda845f9965eab1fa6cb2d9e35157548668`. Against the Go
+implementation's cross-implementation oracle, over its check set `sha256:1be2486c…` (the
+digest as the oracle reports it), this implementation's gate exits 0 at **both** hash
+formats: pass 1 **1957 · 1926 P · 31 W · 0 F · 0 S** at SHA-256 and **1957 · 1927 P · 30 W
+· 0 F · 0 S** at SHA-384; the session layer is 0 F over both the `ecs` and `tls13`
+bindings. That run was taken on the last draft before 0.8.4 was folded; the fold moved no
+check, and the one change made here since adds a deadline to a refusal and moves no wire
+shape. Warnings are not failures, and the result is cohort-consistent — the Go and Python
+implementations pass the same check set — not independent proof of correctness._
+
+_A 0.10.0 peer and a 0.11.0 peer cannot complete a handshake. What changed, and what a
+caller must do, is in `CHANGELOG.md` under 0.11.0, beginning with "Changed in ways that can
+break an existing caller" and "Upgrade notes"._
+
+---
 
 _2026-10-07: **Step 1 of the connection-security round is built — seven items — and the
 theme was checks that were correct and never ran.** The protocol authenticated

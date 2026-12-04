@@ -866,7 +866,7 @@ including a change to what `ContentStore::get` means. We reviewed them afterward
 design sound. **The operator never granted `core/*`.**
 
 **Rules.**
-- **Only this seat changes `core/*`, `extensions/*`, `cmd/*`.** A counterpart sends a packet or patch; we gate and
+- **Only this repository's own maintainers change `core/*`, `extensions/*`, `cmd/*`.** A counterpart sends a packet or patch; we gate and
   commit. `bindings/*` edits by a counterpart are still gated and committed here.
 - **A packet announcing work in our tree is an ask, whatever it calls itself.** Row it as one, and answer before it is
   built.

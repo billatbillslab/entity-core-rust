@@ -2,13 +2,13 @@
 
 # entity-core-rust
 
-**`AGENTS-STANDARD.md` is imported above and is always loaded with this file** — it holds the
-ecosystem-wide conventions and wins on those; this file wins on entity-core-rust specifics.
-`METHODOLOGY.md` sits beside them, carried but **not** loaded: open it by trigger (below).
-`CLAUDE.md` is a shim to this file and nothing else.
+**`AGENTS-STANDARD.md` is imported above and always loaded with this file**; it wins on ecosystem
+conventions, this file on entity-core-rust specifics.
+`METHODOLOGY.md` is carried, **not** loaded: open it by trigger (below).
+`CLAUDE.md` is a shim to this file.
 
-⚠ **The overlay carries the routing and watermark rules**; only the rust-specific halves are below.
-It is byte-identical fleet-wide: edit it only as a deliberate act (the next publish reconciles).
+⚠ **The overlay carries the routing and watermark rules**; only rust's halves are below. Edit it only
+deliberately (the next publish reconciles).
 
 ## Overview
 
@@ -28,7 +28,8 @@ repo-relative paths of the artifacts we publish**.
 
 **Out:** module layout beneath a crate root, `#[doc(hidden)]`, anything not `pub`, fixtures and
 vectors we consume rather than ship, `docs/status/` and the routing corpus, and the
-`bindings/wasm-worker-*` internals (wasm32-only, no native consumer).
+`bindings/wasm-worker-*` internals (wasm32-only, no native consumer). **Every member carries the release
+version**; `tools/browser-probes/` is its own `0.0.0` workspace, not shipped.
 
 ⚠ **Artifact paths are surface, and that is the non-obvious half.** A consumer pinning
 `conformance/<file>` has no symbol to compile against and no deprecation to read — it gets a 404.

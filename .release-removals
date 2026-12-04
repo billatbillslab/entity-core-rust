@@ -83,3 +83,21 @@ conformance/vectors-v1.cbor
 # Nothing replaces them. This is called a breaking change in the changelog entry
 # "Removed — EXTENSION-DURABILITY".
 extensions/durability/
+
+# ── The native journal store is retired: `core/store/src/persist.rs` is removed ──
+# This file held the `persist` feature of `entity-store`: `JournaledContentStore`
+# and `JournaledLocationIndex`, an append-only journal beneath the in-memory stores,
+# with the error type `PersistError`. It no longer built on its own, and it rested
+# on the synchronous storage forms this release removes from the storage traits
+# (`ContentStore::get` and the synchronous writes), so it was removed with them
+# rather than rewritten.
+#
+# Where to go instead: the `sqlite` feature of `entity-store` (`SqliteStore`) is the
+# native durable store. In the browser, the `wasm-persist` (OPFS) and
+# `wasm-idb-persist` (IndexedDB) features are unchanged in purpose.
+#
+# What a reader loses: the `persist` feature and the three types above. A build
+# that enabled `features = ["persist"]` fails to resolve the feature and should move
+# to `sqlite`. Existing journal files are not read by any store in this release.
+# This is called a breaking change in the changelog entry for this release.
+core/store/src/persist.rs

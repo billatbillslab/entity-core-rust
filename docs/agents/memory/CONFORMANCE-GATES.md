@@ -547,7 +547,7 @@ handshake test passed.
 
 ⛔ **Nothing else could have reported it.** The unit suite was green because no test drove a second
 `authenticate` on an established session expecting a *new* code; clippy says nothing about a live
-string literal; and go's validator would have reported it as a red row this seat then had to
+string literal; and go's validator would have reported it as a red row we then had to
 diagnose from the outside. **The two-sided equality is the mechanism** — a code that *disappears*
 is as much a decision as one that appears, and the message asks for a sentence about which refusal
 path changed.
@@ -565,7 +565,7 @@ with the causes. Read before measuring, that list cost ten minutes and found a l
 (`D-3`: `SessionWriter::send_close` with no caller — see `WIRE-AND-ENCODING.md`). Read after, it
 would have been a row to diagnose.
 
-Of their five at this seat: one was correct here by construction, one was **live and identical**,
+Of their five in this implementation: one was correct here by construction, one was **live and identical**,
 one was addressed by the same fix, and **two were worse here** — `audience` absent entirely where
 py had it emitted-but-uncompared (`R-AUDIENCE-1`), and §4.10 (e)/(f)/(h) unbuilt (`R-410-1`).
 
@@ -955,7 +955,7 @@ by exactly that difference has not moved.
 same run on the commit's parent (`git worktree add`, a second port) or the numbers are
 uninterpretable — see this file's A/B rule.
 
-⛔ **And a binding a peer does not serve produces NO failing rows anywhere.** While this seat
+⛔ **And a binding a peer does not serve produces NO failing rows anywhere.** While this implementation
 served `ecs` only, go's harness printed **NOT RUN** for its `plain` and `tls13` passes on every
 run, and all four of our `make` verbs stayed green. A declined option is a standing claim about us
 in a sibling's tree; it is worth re-reading, not filing as closed.

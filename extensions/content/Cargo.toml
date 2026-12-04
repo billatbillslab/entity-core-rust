@@ -1,6 +1,6 @@
 [package]
 name = "entity-content"
-version = "0.10.0"
+version = "0.11.0"
 edition.workspace = true
 description = "EXTENSION-CONTENT v3.5 — blob/chunk/descriptor types + chunkers + system/content handler"
 

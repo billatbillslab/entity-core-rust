@@ -13,7 +13,9 @@ release. Published numbers are oracle-pinned and reproducible.
 
 Development lands on `dev`; `master` carries the last release.
 
-This section is the net change from `0.10.0` to the next release. Each item is stated once, in its final
+## [0.11.0] — 2026-12-03
+
+This section is the net change from `0.10.0` to `0.11.0`. Each item is stated once, in its final
 form. An item whose effect was later undone is not listed.
 
 The protocol text this release implements is `ENTITY-CORE-PROTOCOL` 0.8.4 (`specs/ENTITY-CORE-PROTOCOL.md`, sha256
@@ -22,9 +24,16 @@ wire break with 0.8.3 despite its patch-level number; the protocol's own changel
 interoperate with 0.10.0 on the wire**: the connection handshake changed (see
 [Session and handshake](#session-and-handshake)).
 
-### Breaking changes at a glance
+### Changed in ways that can break an existing caller
 
-Each line links to the area that describes it. Every item there carries **Breaking: yes.**
+**Breaking: yes**, on all three counts: exported signatures and error enums changed, behaviour an existing
+caller can observe changed (refusals, stored records, defaults), and the wire format changed — a 0.10.0 peer
+and a 0.11.0 peer cannot complete a handshake. What a caller must do is in [Upgrade notes](#upgrade-notes):
+upgrade every peer that talks to another together, re-obtain tokens and re-subscribe, update exhaustive
+`match`es on the error enums, move to the awaited storage and SDK forms, and treat the IndexedDB upgrade as
+roll-forward only.
+
+At a glance — each line links to the area that describes it, and every item there carries **Breaking: yes.**
 
 - **Wire:** every connection begins with a key exchange; the responder speaks first; the nonce is gone; the
   session proof names its channel. A 0.10.0 peer cannot connect. ([Session](#session-and-handshake))
@@ -137,9 +146,9 @@ Each line links to the area that describes it. Every item there carries **Breaki
   ([Descriptors](#published-type-descriptors))
 - **Liveness records:** a starting peer rewrites every `connected`/`suspect` peer status as `disconnected`
   and removes every `system/connection` entry; a closed session's record is removed, never rewritten
-  `closed`. ([Changed](#changed-in-ways-that-can-break-an-existing-caller))
+  `closed`. ([Peer start](#peer-start-network-and-handler-registration))
 - **Network:** overlapping `maintain-peer` calls for one peer answer as one-at-a-time calls; a waiter on a
-  failed first connection is `502`, not `200`. ([Changed](#changed-in-ways-that-can-break-an-existing-caller))
+  failed first connection is `502`, not `200`. ([Peer start](#peer-start-network-and-handler-registration))
 
 ### Upgrade notes
 
@@ -1494,6 +1503,45 @@ the `409` on a replayed durable request and the `412` are gone, and nothing is p
 
 No published artifact path moved other than the removed `extensions/durability/` crate.
 
+### Peer start, network and handler registration
+
+**Breaking: yes.** Each change below alters an answer or a stored record an existing caller can observe.
+
+**`system/handler:register` refuses a manifest `pattern` that differs from the resource's by any byte.**
+An empty `pattern` and a `pattern` that is not text were treated as absent, and the handler was installed at
+the resource's pattern. Both are now `400 manifest_pattern_mismatch`, and nothing is installed. A null
+`pattern` is absent.
+
+**A peer's start leaves no liveness record claiming a live session** (core §3.13). Before it accepts a
+connection, a starting peer rewrites every `system/peer/status` entry reading `connected` or `suspect` as
+`disconnected`, with no `connection` and no `reason`; an open failure episode's `failing_since` is kept, and
+otherwise set to the start. It removes every `system/connection` entry. A peer that was killed, rather than
+shut down, used to restart with its old `connected` records standing, sometimes for weeks. A store that
+cannot list, read or rewrite these records now fails `build()`. **A closed or failed session's
+`system/connection` record is removed**, no longer rewritten with status `closed`: §3.13 keeps no record of
+a closed session, and `CONNECTION_STATUS_CLOSED` is no longer written. A reader that looked for `closed`
+finds no record.
+
+**Overlapping `maintain-peer` calls for one peer answer as if made one at a time** (EXTENSION-NETWORK
+§4.1). Calls that waited on a first connection that failed answered `200` naming a session that had just
+been dropped, and left a retry continuation bound; they now answer `502 connection_failed` and leave
+nothing. Calls that connect together install one set of lifecycle subscriptions and answer one
+`session_id`. A continuation graph that survived a restart counts as an existing relationship. A first
+call to an unreachable peer is `502`, as before.
+
+**A custom handler with a bare pattern is dispatchable.** `PeerBuilder::handler` (and the SDK builders'
+`handler()`, which forward to it) registered `pattern()` verbatim, while its manifest was written at
+`/{peer_id}/{pattern}` and resolution asks the registry at that qualified prefix. A bare `app/echo` was
+therefore never found, and every dispatch to it was refused `501 unsupported_operation` as a
+tree-only handler with no runnable body. A bare pattern and one qualified with this peer now both
+register at the qualified key (`HandlerRegistry::register_at`, new). **A pattern qualified with another
+peer, or absolute under no peer, now refuses `build()`**; before, it built and could never be reached.
+
+**Hashes a peer authors or checks follow its format, not SHA-256.** On a SHA-384 home format, a
+substitute-source fetch is checked under the format of the hash it was asked for (it could never
+match before, so every fetch was discarded), and the `202` acknowledgement's null result is hashed
+under the home format, as a parsed one is.
+
 ### Error enums
 
 None of these enums is `#[non_exhaustive]`, so an exhaustive `match` downstream must change.
@@ -1527,28 +1575,6 @@ Development lands on `dev`; `master` carries the last release.
 went away, and refusals that a peer can observe changed their `status`/`code` pair. This
 section had said *Documentation* and nothing else, which was a false summary of the
 tree: read it as the correction, not as a late addition.
-
-**`system/handler:register` refuses a manifest `pattern` that differs from the resource's by any byte.**
-An empty `pattern` and a `pattern` that is not text were treated as absent, and the handler was installed at
-the resource's pattern. Both are now `400 manifest_pattern_mismatch`, and nothing is installed. A null
-`pattern` is absent.
-
-**A peer's start leaves no liveness record claiming a live session** (core §3.13). Before it accepts a
-connection, a starting peer rewrites every `system/peer/status` entry reading `connected` or `suspect` as
-`disconnected`, with no `connection` and no `reason`; an open failure episode's `failing_since` is kept, and
-otherwise set to the start. It removes every `system/connection` entry. A peer that was killed, rather than
-shut down, used to restart with its old `connected` records standing, sometimes for weeks. A store that
-cannot list, read or rewrite these records now fails `build()`. **A closed or failed session's
-`system/connection` record is removed**, no longer rewritten with status `closed`: §3.13 keeps no record of
-a closed session, and `CONNECTION_STATUS_CLOSED` is no longer written. A reader that looked for `closed`
-finds no record.
-
-**Overlapping `maintain-peer` calls for one peer answer as if made one at a time** (EXTENSION-NETWORK
-§4.1). Calls that waited on a first connection that failed answered `200` naming a session that had just
-been dropped, and left a retry continuation bound; they now answer `502 connection_failed` and leave
-nothing. Calls that connect together install one set of lifecycle subscriptions and answer one
-`session_id`. A continuation graph that survived a restart counts as an existing relationship. A first
-call to an unreachable peer is `502`, as before.
 
 **A published file is gone.** `conformance/vectors-v1.cbor` has been in every release
 since `v0.8.0` and is **not** in this one. The corpus it carried was superseded and
@@ -1739,17 +1765,6 @@ been true at this seat. Pass 1 **1611 · 1601P · 10W · 0F · 0S**; pass 1b **7
 
 ### Fixed
 
-- **A custom handler with a bare pattern is dispatchable.** `PeerBuilder::handler` (and the SDK builders'
-  `handler()`, which forward to it) registered `pattern()` verbatim, while its manifest was written at
-  `/{peer_id}/{pattern}` and resolution asks the registry at that qualified prefix. A bare `app/echo` was
-  therefore never found, and every dispatch to it was refused `501 unsupported_operation` as a
-  tree-only handler with no runnable body. A bare pattern and one qualified with this peer now both
-  register at the qualified key (`HandlerRegistry::register_at`, new). **A pattern qualified with another
-  peer, or absolute under no peer, now refuses `build()`**; before, it built and could never be reached.
-- **Hashes a peer authors or checks follow its format, not SHA-256.** On a SHA-384 home format, a
-  substitute-source fetch is checked under the format of the hash it was asked for (it could never
-  match before, so every fetch was discarded), and the `202` acknowledgement's null result is hashed
-  under the home format, as a parsed one is.
 - §4.4.17 V6 exclude-pattern validation at the writer, covering `exclude_types` as
   well as `exclude`; the REGISTRY §4 dispatch grammar refuses nothing, and says so
   at the matcher.

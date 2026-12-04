@@ -1,0 +1,3 @@
+# Paths outside this repo's release version surface (read by the release version gate).
+# Browser benchmark probes: own workspaces, publish = false, never shipped; versioned 0.0.0.
+tools/browser-probes/

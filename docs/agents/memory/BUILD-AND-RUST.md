@@ -322,14 +322,14 @@ owning future, and await outside it. **Enforcement:** the `make lint` lane. ⚠ 
 protocol crates, which fail wasm clippy today on two `entity-sdk` warnings they pull in (`lib.rs`'s needless `mut`,
 `follow.rs`'s never-built `Continuation` variant) — a cleanup, owed.
 
-## os error 13 from ANOTHER SEAT: a container mounting the parent directory (2026-11-19)
+## os error 13 from ANOTHER PROJECT: a container mounting the parent directory (2026-11-19)
 
 **Symptom:** `could not parse/generate dep info … Permission denied (os error 13)`, or `could not find Cargo.toml in
-/work`, recurring on re-run, with no container of ours running in parallel. **Cause:** another seat's container
+/work`, recurring on re-run, with no container of ours running in parallel. **Cause:** another project's container
 mounting a parent directory that contains this tree relabels `/work` under ours; seen with an
 `entity-workbench-go` `golang` container running `make test-each-native`. **Check:** `podman ps`, then
 `podman inspect <id> --format '{{range .Mounts}}{{.Source}} {{end}}'` for a mount of the parent directory; wait for it
-to exit, then re-run. ⚠ **A seat that starts a fresh container every minute or two never "exits"** (2026-11-19: a
+to exit, then re-run. ⚠ **A project that starts a fresh container every minute or two never "exits"** (2026-11-19: a
 stream of `golang:1.25` runs, seen in `podman events --since 45m --filter event=start`, which also shows the `--rm`
 ones `podman ps -a` has already forgotten). Then run our lanes **unlabelled**, the same verbs:
 `make <verb> CAP_CPUS="4 --security-opt label=disable"` — podman neither relabels our volumes (so we stop
@@ -350,7 +350,7 @@ A mutation harness has to touch before every mutant, or it measures the other se
 initializer of `CapabilityToken`"*, *"variant `Issuance::Records` has no field named `held`"*, or a field you
 just added *"does not exist"* — while `grep` shows your source is consistent. **Mechanism:** cargo hashes a
 path dependency by its path **relative to the workspace root**, so every worktree of this repo produces the
-same artifact names, and freshness is by mtime: another seat's newer build of a crate you did not touch is
+same artifact names, and freshness is by mtime: another checkout's newer build of a crate you did not touch is
 "fresh" for you, built from its source. **Rule:** one target directory per worktree
 (`CARGO_TARGET_DIR=<worktree>/target`, or `/target` inside it, which `.gitignore` covers), never the main
 checkout's when another agent may build concurrently. A parent-commit A/B build from `git archive` needs its

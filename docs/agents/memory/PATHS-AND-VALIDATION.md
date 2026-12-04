@@ -152,7 +152,7 @@ from here.** Memory is where a finding waits while it is still only prose.
     *"46 is a **minimum**"* floor-not-equality rule **cannot be witnessed with an
     Ed25519 fixture at all** — it needs a non-Ed25519 `key_type` (we have Ed448
     and the `0xFE` experimental-test allocation; neither currently drives it, and
-    that is a gap at this seat). *(py's finding, `ROUTING-2026-10-02-a` §4.3.)*
+    that is a gap here). *(py's finding, `ROUTING-2026-10-02-a` §4.3.)*
 
 - ⛔ **§5.2's id-scope prohibition list is NOT a description of §5.4's wildcard
   set, and reading it as one is F40 run backwards.** *(Candidate: 2026-10-02,

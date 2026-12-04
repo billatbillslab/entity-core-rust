@@ -633,7 +633,7 @@ questions** (F111 — one reading of them refused an author's own session grant 
   and nothing else. *"The receiver knows its own binding, so this needs no field."*
 
 ⚠ **The authority half needed NO CODE here, and that is worth knowing before someone adds
-some**: the authority a request runs under at this seat is only the `capability` it names, and
+some**: the authority a request runs under here is only the `capability` it names, and
 `verify_request` checks `grantee == author`, so a carried request presenting the carrier's grant
 fails the chain step. There is no session-grant fallback to remove. The gate asserts the refusal
 anyway — *"we have no code path for that"* is a claim about today's code.

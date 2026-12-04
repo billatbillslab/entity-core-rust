@@ -77,6 +77,10 @@ Only **`make`** and **`podman`** on the host. Nothing else — no Rust,
 `rustup`, `mise`, or system C toolchain. The Rust version is pinned in
 `rust-toolchain.toml` and baked into the image via `Dockerfile`.
 
+The first build needs network access: the image pulls its base images, and cargo
+fetches dependencies from crates.io. `Cargo.lock` is not committed, so a fresh
+clone resolves the newest versions its manifests allow at that moment.
+
 ---
 
 ## Build & run

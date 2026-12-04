@@ -1,6 +1,6 @@
 [package]
 name = "entity-storage-substitute-sources"
-version = "0.10.0"
+version = "0.11.0"
 edition.workspace = true
 description = "EXTENSION-STORAGE-SUBSTITUTE-SOURCES v1 — chain-consultation substrate (content-half; tree-half is Phase 2)"
 

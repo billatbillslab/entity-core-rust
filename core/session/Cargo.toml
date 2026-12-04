@@ -1,6 +1,6 @@
 [package]
 name = "entity-session"
-version = "0.10.0"
+version = "0.11.0"
 edition.workspace = true
 description = "The `ecs` session layer (§4.0) — Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256"
 

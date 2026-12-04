@@ -1,6 +1,6 @@
 [package]
 name = "webrtc-vectors"
-version = "0.10.0"
+version = "0.11.0"
 edition.workspace = true
 description = "Rust's seat in the §6.5 coordination crossing — emit this impl's vector file, verify a sibling's"
 

@@ -1002,7 +1002,7 @@ building only half the change.
   adding the second stores a signed entity and loses its signature**, and §7.8
   (a) counts a statement only when its signature does: the entity is *present and
   quiet*, nothing refuses, nothing logs. ⚠ go's row
-  `carriage_tree_put_binds_signed_entity` was **green at this seat for the wrong
+  `carriage_tree_put_binds_signed_entity` was **green here for the wrong
   reason** — the old ingest bound it because the row's caller is policy-named — so
   the green row would have gone red at the moment the arm came out, not before.
   **Enforcement:** `rev9_lifetime_and_carriage.rs`, whose two carriage rows are
@@ -1116,9 +1116,9 @@ quote. The doc comment on
 `a_revoke_of_a_hash_that_resolves_to_no_chain_here_is_refused_404` is dated for that reason.
 
 ⚠ **S-9's `BoundedRevocationCache` is a DIFFERENT cache and it stays** (keyed by
-`system/peer`, not by link). Its promotion clause is a **SHOULD** as of rev 10, so this seat
+`system/peer`, not by link). Its promotion clause is a **SHOULD** as of rev 10, so this implementation
 no longer owes the rev-5 *"bind one if the key gains authority while held"* item. go has
-asked arch to delete S-9's cache note as well (`R10-2`); **this seat's sharper argument is
+asked arch to delete S-9's cache note as well (`R10-2`); **our sharper argument is
 that while the note stands the cache is not a "means" at all** — whether a peer holds it
 decides whether an `authenticate` is refused, which is wire-observable, so two conformant
 peers disagree about admission on the same bytes.

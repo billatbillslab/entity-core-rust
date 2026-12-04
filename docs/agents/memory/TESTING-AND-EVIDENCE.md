@@ -1399,7 +1399,7 @@ the green as covering it.
 ⭐ **A published NEGATIVE value is worth more than the positive one alone.** The `tls13` vector
 carries the exporter computed with the empty string where RFC 8446 §7.5 requires `Hash("")` —
 a convention a shipped stack (Haskell `tls` 2.4.3) got wrong. Driving **both** proves the two are
-distinguishable *and* which one this seat computes; the positive alone proves only that we agree
+distinguishable *and* which one this implementation computes; the positive alone proves only that we agree
 with something.
 
 ## A test path that does not reach the thing under test
