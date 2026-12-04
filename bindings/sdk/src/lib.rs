@@ -94,6 +94,11 @@ pub mod reconcile;
 /// `bundle_cross_peer_chain`.
 pub mod cross_peer_cap;
 
+/// `system/capability` — the pure parts a withdrawal is composed from:
+/// the revoke params, the issued-records prefix, and the rule for which issued
+/// tokens carry withdrawn authority (`entity-browser-rust` `B-164`).
+pub mod capability;
+
 /// Typed wrapper for `system/revision` extension ops. Per
 /// `SDK-EXTENSION-OPERATIONS.md §4` (v0.7). Reached via
 /// `PeerContext::revision()`.
@@ -115,10 +120,11 @@ pub use inspect::{
 };
 pub use peer_manager::{PeerManager, PersistedPeer};
 pub use sdk::{
-    content_remove_if_unbound, ChangeType, ContentRemoveOutcome, EntitySDK, FieldInfo, HandlerInfo,
-    HistoryQueryOptions, HistoryQueryResult, HistoryTransition, InspectDispatchEvent,
-    InspectWireDirection, InspectWireEvent, PeerContext, PeerContextBuilder, PeerMetadata,
-    QueryMatch, QueryResults, SdkError, SdkFuture, TreeChangeEvent, TypeInfo, WriteOutcome,
+    content_remove_if_unbound, decode_tree_listing, ChangeType, ContentRemoveOutcome, EntitySDK,
+    FieldInfo, HandlerInfo, HistoryQueryOptions, HistoryQueryResult, HistoryTransition,
+    InspectDispatchEvent, InspectWireDirection, InspectWireEvent, PeerContext, PeerContextBuilder,
+    PeerMetadata, QueryMatch, QueryResults, SdkError, SdkFuture, TreeChangeEvent, TypeInfo,
+    WriteOutcome,
 };
 pub use subscription::{
     RawSubscriptionHandle, SubscribeLimits, SubscribeOptions, SubscriptionInfo, SubscriptionOps,

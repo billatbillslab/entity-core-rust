@@ -1795,7 +1795,7 @@ impl PeerContextBuilder {
 /// connection-cap-bearing dispatch. This is the Rust analog of Go's
 /// `mintOwnerSelfCap`.
 /// Where the owner self-cap is bound, under the peer: SDK-internal (§11.5.7).
-const OWNER_SELF_CAP_PATH: &str = "system/sdk/owner-self-cap";
+pub(crate) const OWNER_SELF_CAP_PATH: &str = "system/sdk/owner-self-cap";
 
 ///
 /// Awaited (K-57): last session's cap, its issuance record and the signature
@@ -2258,14 +2258,11 @@ impl Drop for ChangeStream {
     }
 }
 
-/// Check if a path matches a watch pattern.
-/// Patterns: exact match, or prefix with trailing `/*` for subtree.
+/// Check if a path matches a watch pattern: core §5.4's matcher, which is the
+/// subscription's too (SUBSCRIPTION §4.3). ⛔ The copy this replaced had no
+/// segment boundary, so a watch on `a/b/*` fired on `a/bc/d` (G-20c-1's shape).
 fn watch_pattern_matches(pattern: &str, path: &str) -> bool {
-    if let Some(prefix) = pattern.strip_suffix("/*") {
-        path.starts_with(prefix)
-    } else {
-        path == pattern
-    }
+    entity_capability::matches_pattern(path, pattern)
 }
 
 // ---------------------------------------------------------------------------
@@ -3815,6 +3812,20 @@ impl PeerContext {
         entity: Entity,
     ) -> impl std::future::Future<Output = Result<(Hash, WriteOutcome), SdkError>> + Send + 'static
     {
+        self.put_expecting(path, entity, None)
+    }
+
+    /// [`put`](Self::put) with the wire precondition: `expected_hash` is sent
+    /// on the dispatched put and the kernel checks it atomically (core §3.9).
+    /// `Some(zero)` is *expect absent*. `None` sends none.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn put_expecting(
+        &self,
+        path: impl Into<String>,
+        entity: Entity,
+        expected_hash: Option<Hash>,
+    ) -> impl std::future::Future<Output = Result<(Hash, WriteOutcome), SdkError>> + Send + 'static
+    {
         let entity_hash = entity.content_hash;
         let shared = self.shared.clone();
         let generation = self.generation.clone();
@@ -3827,7 +3838,7 @@ impl PeerContext {
                 }),
                 ..Default::default()
             };
-            let params = build_put_params(&entity)?;
+            let params = build_put_params_expecting(&entity, expected_hash)?;
             let local_identity = shared.identity_hash;
             let execute_fn = entity_peer::connection::make_execute_fn(
                 shared,
@@ -4099,6 +4110,17 @@ impl PeerContext {
         path: impl Into<String>,
         entity: Entity,
     ) -> impl std::future::Future<Output = Result<(Hash, WriteOutcome), SdkError>> + 'static {
+        self.put_expecting(path, entity, None)
+    }
+
+    /// WASM variant of [`put_expecting`](Self::put_expecting) — no `Send` bound.
+    #[cfg(target_arch = "wasm32")]
+    fn put_expecting(
+        &self,
+        path: impl Into<String>,
+        entity: Entity,
+        expected_hash: Option<Hash>,
+    ) -> impl std::future::Future<Output = Result<(Hash, WriteOutcome), SdkError>> + 'static {
         let entity_hash = entity.content_hash;
         let shared = self.shared.clone();
         let generation = self.generation.clone();
@@ -4111,7 +4133,7 @@ impl PeerContext {
                 }),
                 ..Default::default()
             };
-            let params = build_put_params(&entity)?;
+            let params = build_put_params_expecting(&entity, expected_hash)?;
             let local_identity = shared.identity_hash;
             let execute_fn = entity_peer::connection::make_execute_fn(
                 shared,
@@ -4149,39 +4171,36 @@ impl PeerContext {
     /// Returns [`SdkError::Conflict`] (status 409) when the expectation
     /// doesn't match; the caller can re-read and retry.
     ///
-    /// **Atomicity caveat**, and note what it is a caveat *about* — this is
-    /// PA-6, and the answer is that the old comment was the stale artifact.
-    /// It read *"entity-core-rust's `system/tree` handler does not yet support
-    /// native CAS via `expected_hash` in the put params … when the core
-    /// handler gains native CAS, this will become atomic"*. **The handler
-    /// supports it.** `TreeHandler::handle_put` reads `expected_hash` and
-    /// routes to `compare_and_swap_with_context` (or, for the v7.50 all-zero
-    /// hash, `compare_and_create_with_context`), answering `409 hash_mismatch`
-    /// on a lost race; core-go reporting us **passing** the wire CAS-race check
-    /// is a measurement of that path, not a contradiction of it.
+    /// ⭐ **Atomic** (`entity-browser-rust` B-178): `expected_hash` is sent on
+    /// the dispatched put — the zero hash for `None` — and
+    /// `TreeHandler::handle_put` checks it under the same write
+    /// (`compare_and_swap` / `compare_and_create`), answering `409
+    /// hash_mismatch` on a lost race. It was a get-compare-put here, so a
+    /// second writer between the get and the put was overwritten; the
+    /// kernel always supported the precondition (PA-6).
     ///
-    /// What remains true is narrower and is about **this method**: `put_cas`
-    /// still does a get-then-compare-then-put at the SDK layer and does not
-    /// send `expected_hash`, so a second concurrent writer on the same path can
-    /// race it. That is a gap in this wrapper, not in the handler, and closing
-    /// it is a behaviour change on a `SHOULD` path rather than part of the
-    /// 0.8.2.11 admission work — deliberately left for its own diff so the two
-    /// are not measured together.
-    pub async fn put_cas(
+    /// An **owning** future, like [`put`](Self::put), so a host holding the
+    /// context behind a borrow can drop it before awaiting.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn put_cas(
         &self,
-        path: &str,
+        path: impl Into<String>,
         entity: Entity,
         expected: Option<Hash>,
-    ) -> Result<(Hash, WriteOutcome), SdkError> {
-        let current = self.get(path).await?.map(|e| e.content_hash);
-        if current != expected {
-            return Err(SdkError::Conflict {
-                status: status::CONFLICT,
-                code: Some("cas_mismatch".into()),
-                message: format!("tree put_cas: expected {:?}, found {:?}", expected, current),
-            });
-        }
-        self.put(path, entity).await
+    ) -> impl std::future::Future<Output = Result<(Hash, WriteOutcome), SdkError>> + Send + 'static
+    {
+        self.put_expecting(path, entity, Some(expected.unwrap_or_else(Hash::zero)))
+    }
+
+    /// WASM variant of [`put_cas`](Self::put_cas) — no `Send` bound.
+    #[cfg(target_arch = "wasm32")]
+    pub fn put_cas(
+        &self,
+        path: impl Into<String>,
+        entity: Entity,
+        expected: Option<Hash>,
+    ) -> impl std::future::Future<Output = Result<(Hash, WriteOutcome), SdkError>> + 'static {
+        self.put_expecting(path, entity, Some(expected.unwrap_or_else(Hash::zero)))
     }
 
     /// List children under prefix — dispatched through system/tree handler.
@@ -4199,7 +4218,7 @@ impl PeerContext {
         Box::pin(async move {
             let result = dispatched.await?;
             match result.status {
-                200 => parse_listing_result(&result.result),
+                200 => decode_tree_listing(&result.result),
                 status => Err(SdkError::from_handler_result(
                     &result,
                     format!("tree list: {}", prefix),
@@ -4841,6 +4860,15 @@ fn empty_params() -> Entity {
 /// boundary, which is where core-go measured it (a strict go peer answered our
 /// SDK `400`). Same shape as the same-side round-trip pitfall in `AGENTS.md`.
 pub(crate) fn build_put_params(entity: &Entity) -> Result<Entity, SdkError> {
+    build_put_params_expecting(entity, None)
+}
+
+/// [`build_put_params`] with core §3.9's optional `expected_hash` (bytes;
+/// the zero hash is *expect absent*).
+pub(crate) fn build_put_params_expecting(
+    entity: &Entity,
+    expected_hash: Option<Hash>,
+) -> Result<Entity, SdkError> {
     // The `data` field must be sent as a decoded ciborium Value, NOT
     // wrapped as Value::Bytes. entity-core-rust's `system/tree` put
     // handler re-encodes whatever Value it extracts — if we send
@@ -4868,7 +4896,14 @@ pub(crate) fn build_put_params(entity: &Entity) -> Result<Entity, SdkError> {
             entity_ecf::text(&entity.entity_type),
         ),
     ]);
-    let params_map = entity_ecf::Value::Map(vec![(entity_ecf::text("entity"), entity_cbor)]);
+    let mut params = vec![(entity_ecf::text("entity"), entity_cbor)];
+    if let Some(expected) = expected_hash {
+        params.push((
+            entity_ecf::text("expected_hash"),
+            entity_ecf::Value::Bytes(expected.to_bytes()),
+        ));
+    }
+    let params_map = entity_ecf::Value::Map(params);
     Entity::new("system/tree/put-request", entity_ecf::to_ecf(&params_map))
         .map_err(|e| SdkError::TreeError(format!("build put params: {}", e)))
 }
@@ -5028,54 +5063,69 @@ fn parse_content_hash(result: &Entity) -> Result<Hash, SdkError> {
     ))
 }
 
-/// Parse a tree listing result into ListingEntry items.
-fn parse_listing_result(result: &Entity) -> Result<Vec<ListingEntry>, SdkError> {
+/// Decode a `system/tree` listing (`TYPE_TREE_LISTING`:
+/// `{count, entries: {name: {has_children, hash}}, offset, path}`) into its
+/// immediate children.
+///
+/// ⛔ **Strict: a listing it cannot read is `Err`, never fewer entries**
+/// (`entity-browser-rust` `B-164`). The caller that needs this most is one
+/// deciding what to *act on* — which tokens to revoke, which keys to sweep — and
+/// for that caller *"the listing had nothing"* and *"the listing did not
+/// decode"* lead to opposite actions. So a wrong type, a missing `entries` map,
+/// a non-text name, or a `hash` that is neither bytes of a hash nor `null` is
+/// an error. An empty prefix still decodes: the handler answers an empty
+/// `entries` map, not an absent one.
+pub fn decode_tree_listing(result: &Entity) -> Result<Vec<ListingEntry>, SdkError> {
+    let bad = |what: &str| SdkError::TreeError(format!("tree listing: {what}"));
+    if result.entity_type != entity_types::TYPE_TREE_LISTING {
+        return Err(bad(&format!(
+            "expected {}, got {}",
+            entity_types::TYPE_TREE_LISTING,
+            result.entity_type
+        )));
+    }
     let value: ciborium::Value = ciborium::from_reader(result.data.as_slice())
-        .map_err(|e| SdkError::TreeError(format!("parse listing: {}", e)))?;
-    let map = match &value {
-        ciborium::Value::Map(m) => m,
-        _ => return Err(SdkError::TreeError("listing result is not a map".into())),
+        .map_err(|e| bad(&format!("does not decode: {e}")))?;
+    let ciborium::Value::Map(map) = &value else {
+        return Err(bad("not a map"));
     };
-
-    let entries_value = map
+    let entries_map = match map
         .iter()
         .find(|(k, _)| matches!(k, ciborium::Value::Text(s) if s == "entries"))
-        .map(|(_, v)| v);
-
-    let entries_map = match entries_value {
+        .map(|(_, v)| v)
+    {
         Some(ciborium::Value::Map(m)) => m,
-        _ => return Ok(vec![]),
+        Some(_) => return Err(bad("`entries` is not a map")),
+        None => return Err(bad("no `entries`")),
     };
 
-    let mut entries = Vec::new();
+    let mut entries = Vec::with_capacity(entries_map.len());
     for (k, v) in entries_map {
-        let name = match k {
-            ciborium::Value::Text(s) => s.clone(),
-            _ => continue,
+        let ciborium::Value::Text(name) = k else {
+            return Err(bad("an entry name is not text"));
         };
-        let (hash, has_children) = match v {
-            ciborium::Value::Map(m) => {
-                let h = m
-                    .iter()
-                    .find(|(k, _)| matches!(k, ciborium::Value::Text(s) if s == "hash"))
-                    .and_then(|(_, v)| match v {
-                        ciborium::Value::Bytes(b) => Hash::from_bytes(b).ok(),
-                        _ => None,
-                    });
-                let hc = m
-                    .iter()
-                    .find(|(k, _)| matches!(k, ciborium::Value::Text(s) if s == "has_children"))
-                    .and_then(|(_, v)| match v {
-                        ciborium::Value::Bool(b) => Some(*b),
-                        _ => None,
-                    })
-                    .unwrap_or(false);
-                (h, hc)
+        let ciborium::Value::Map(m) = v else {
+            return Err(bad(&format!("entry `{name}` is not a map")));
+        };
+        let field = |key: &str| {
+            m.iter()
+                .find(|(k, _)| matches!(k, ciborium::Value::Text(s) if s == key))
+                .map(|(_, v)| v)
+        };
+        let hash = match field("hash") {
+            Some(ciborium::Value::Bytes(b)) => {
+                Some(Hash::from_bytes(b).map_err(|e| bad(&format!("entry `{name}`: hash: {e}")))?)
             }
-            _ => (None, false),
+            Some(ciborium::Value::Null) | None => None,
+            Some(_) => return Err(bad(&format!("entry `{name}`: hash is not bytes"))),
+        };
+        let has_children = match field("has_children") {
+            Some(ciborium::Value::Bool(b)) => *b,
+            None => false,
+            Some(_) => return Err(bad(&format!("entry `{name}`: has_children is not a bool"))),
         };
         entries.push(ListingEntry {
-            name,
+            name: name.clone(),
             hash,
             has_children,
         });
@@ -8355,6 +8405,14 @@ mod tests {
         assert!(watch_pattern_matches("a/b/*", "a/b/c/d"));
         assert!(watch_pattern_matches("a/b/*", "a/b/"));
         assert!(!watch_pattern_matches("a/b/*", "a/x/c"));
+        assert!(
+            !watch_pattern_matches("a/b/*", "a/bc/d"),
+            "a sibling name is not under the subtree"
+        );
+        assert!(
+            !watch_pattern_matches("a/b/*", "a/b"),
+            "the subtree's root is not under it"
+        );
     }
 
     // Watch stream tests require a tokio runtime.
@@ -8713,6 +8771,59 @@ mod tests {
             matches!(err, Err(SdkError::Conflict { .. })),
             "put_cas with wrong expected hash should conflict"
         );
+    }
+
+    /// ⛔ **B-178, the race the wrapper had**: writers that each expect the path
+    /// absent, run together — exactly one may bind it. A get-then-put lets
+    /// every one of them read *absent* before any of them puts.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn put_cas_expect_absent_lets_exactly_one_concurrent_writer_bind() {
+        let ctx = std::sync::Arc::new(make_peer_context());
+        let pid = ctx.peer_id().to_string();
+        for round in 0..20 {
+            let path = format!("/{}/app/test/cas_race_{round}", pid);
+            let writers: Vec<_> = (0..8)
+                .map(|i| {
+                    let ctx = ctx.clone();
+                    let path = path.clone();
+                    tokio::spawn(async move {
+                        ctx.put_cas(&path, make_entity("test/t", &format!("w{i}")), None)
+                            .await
+                    })
+                })
+                .collect();
+            let mut results = Vec::new();
+            for w in writers {
+                results.push(w.await);
+            }
+            let won = results.iter().filter(|r| matches!(r, Ok(Ok(_)))).count();
+            let lost = results
+                .iter()
+                .filter(|r| matches!(r, Ok(Err(SdkError::Conflict { status: 409, .. }))))
+                .count();
+            assert_eq!(
+                (won, lost),
+                (1, 7),
+                "round {round}: one binds, the rest are told 409"
+            );
+        }
+    }
+
+    /// The precondition is on the wire, so the kernel is the one checking it.
+    #[test]
+    fn put_cas_params_carry_expected_hash_and_a_plain_put_carries_none() {
+        let entity = make_entity("test/t", "v");
+        let key = |p: &Entity| -> Option<Vec<u8>> {
+            let v: ciborium::Value = ciborium::from_reader(p.data.as_slice()).unwrap();
+            v.as_map()?
+                .iter()
+                .find(|(k, _)| k.as_text() == Some("expected_hash"))
+                .and_then(|(_, v)| v.as_bytes().cloned())
+        };
+        assert_eq!(key(&build_put_params(&entity).unwrap()), None);
+        let zero = build_put_params_expecting(&entity, Some(Hash::zero())).unwrap();
+        assert_eq!(key(&zero), Some(Hash::zero().to_bytes()));
     }
 
     /// `mint_chain_capability` rejects an empty grants list rather

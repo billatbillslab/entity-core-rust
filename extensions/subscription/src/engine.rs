@@ -1122,14 +1122,13 @@ impl Engine {
 // Pattern matching
 // ---------------------------------------------------------------------------
 
+/// SUBSCRIPTION §4.3: *"the same matching rules as capability patterns"* —
+/// so this IS core §5.4's matcher, never a copy of it. ⛔ The copy this
+/// replaced stripped `/*` and tested `starts_with` with no segment boundary,
+/// so `/P/secret/*` matched `/P/secretive/x` and delivered its payload under
+/// a grant of only `/P/secret/*` (go `-20-c` §1, G-20c-1).
 fn pattern_matches(pattern: &str, path: &str) -> bool {
-    if pattern == "*" {
-        return true;
-    }
-    if let Some(prefix) = pattern.strip_suffix("/*") {
-        return path.starts_with(prefix) && path.len() > prefix.len();
-    }
-    pattern == path
+    entity_capability::matches_pattern(path, pattern)
 }
 
 // ---------------------------------------------------------------------------
@@ -1344,6 +1343,67 @@ mod tests {
         });
         let action = check_limits(&limits, 5, Instant::now(), None);
         assert!(matches!(action, LimitAction::Terminate(_)));
+    }
+
+    /// G-20c-1: a subtree pattern matches on its prefix WITH the trailing `/`
+    /// (core §5.4). Driven through `on_tree_change_async`, the delivery entry
+    /// point, so a matcher the engine stops calling cannot pass it.
+    #[tokio::test]
+    async fn a_subtree_subscription_is_not_delivered_a_sibling_name_that_shares_its_prefix() {
+        let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let engine = Arc::new(Engine::new(
+            store.clone(),
+            entity_store::Unhooked::over(index.clone()),
+            "peer1".to_string(),
+        ));
+        let token_entity = Entity::new(
+            "system/capability/token",
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                (
+                    entity_ecf::text("granter"),
+                    entity_ecf::Value::Bytes(Hash::zero().to_bytes().to_vec()),
+                ),
+                (
+                    entity_ecf::text("grantee"),
+                    entity_ecf::Value::Bytes(Hash::zero().to_bytes().to_vec()),
+                ),
+            ])),
+        )
+        .unwrap();
+        let token_hash = store.put(token_entity).unwrap();
+        let mut sub = make_sub_data("sub-secret", "/peer1/app/secret/*");
+        sub.deliver_token = token_hash;
+        engine.register(sub);
+
+        let captured: Arc<std::sync::Mutex<Vec<EmitEvent>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_clone = captured.clone();
+        engine.add_emit_hook("test/emit-observer", move |e| {
+            captured_clone.lock().unwrap().push(e.clone());
+        });
+
+        for path in ["/peer1/app/secretive/x", "/peer1/app/secret/x"] {
+            let changed = Hash::compute("app/data", path.as_bytes());
+            let event = TreeChangeEvent {
+                path: path.to_string(),
+                hash: changed,
+                previous_hash: None,
+                new_hash: Some(changed),
+                change_type: ChangeType::Created,
+                context: None,
+            };
+            let mut ctx = ExecutionContext::default();
+            engine.on_tree_change_async(&event, &mut ctx).await.unwrap();
+        }
+
+        let evts = captured.lock().unwrap();
+        let uris: Vec<&str> = evts.iter().map(|e| e.source_change_uri.as_str()).collect();
+        assert_eq!(uris.len(), 1, "one delivery, not two: {uris:?}");
+        assert!(
+            uris[0].ends_with("/peer1/app/secret/x"),
+            "only the path under `/peer1/app/secret/` is delivered; the sibling name is not: {uris:?}"
+        );
     }
 
     #[tokio::test]

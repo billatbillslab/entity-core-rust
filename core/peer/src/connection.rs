@@ -1894,13 +1894,30 @@ fn accept_reentry_grant(
         );
         return;
     }
-    // Only the cap is retained. Its supporting entities (the granter signature
-    // and identity) travel in this grant frame and are consumed by the
-    // `verify_grant_signature` check just above — they are deliberately NOT
-    // stored for re-injection, because we wield this cap **by reference**: the
-    // envelope's `capability` hash is the reference, and the granter resolves
-    // the cap from the ledger it minted it into (arch `cbe9dff`).
-    endpoint.set_originating_capability(cap);
+    // ⛔ **SIGNALING step 1: the cap is kept WITH its proof, and every wield
+    // carries it** (go `-20-e` §1, GR-20e-1). The proof is the granter identity
+    // and the granter's signatures over the cap **that verify** — a decoy in
+    // the grant frame is not carried on. This replaces the by-reference wield
+    // (arch `cbe9dff`), which kept the cap alone and relied on the granter
+    // resolving the rest from the ledger it minted into.
+    let mut proof = HashMap::new();
+    if let Some(granter_entity) = envelope.included.get(&remote_identity_hash) {
+        if let Ok(granter) = entity_types::PeerData::from_entity(granter_entity) {
+            for sig_entity in entity_entity::signatures_by_signer(
+                envelope.included.values(),
+                &cap.content_hash,
+                &remote_identity_hash,
+            ) {
+                if entity_types::SignatureData::from_entity(sig_entity)
+                    .is_ok_and(|sig| entity_handler::signature_verifies(&granter, &sig))
+                {
+                    proof.insert(sig_entity.content_hash, sig_entity.clone());
+                }
+            }
+        }
+        proof.insert(remote_identity_hash, granter_entity.clone());
+    }
+    endpoint.set_originating_capability(cap, proof);
     tracing::info!(
         remote_peer = %remote_peer_id,
         "§6.5: accepted reciprocal reentry grant — this acceptor may now originate"
@@ -2676,7 +2693,13 @@ pub(crate) async fn build_connection_grant_response(
         // ⚠ **`expires_at` moves with `created_at` only when there IS one** —
         // rev 10 made a named key's token non-expiring, so the step must handle
         // `None` rather than assuming the field is there (go hit this).
-        for _ in 0..8 {
+        //
+        // ⛔ **And the bound REFUSES** (G-20c-1 item 4, -K Amendment 3): a
+        // candidate still marked after the last attempt is never returned. The
+        // loop this replaced fell out of its eighth attempt and recorded and
+        // signed that candidate, already revoked, whatever it had just read.
+        let mut attempts = 0;
+        loop {
             // ⛔ A marker that could not be read is `500`, never *not revoked*:
             // handing out a token a marker may name is the defect this loop
             // exists for.
@@ -2689,6 +2712,10 @@ pub(crate) async fn build_connection_grant_response(
                 .await?;
             if !revoked {
                 break;
+            }
+            attempts += 1;
+            if attempts > 8 {
+                return Err(PeerError::NoUnrevokedCandidate);
             }
             cap_token.created_at += 1;
             cap_token.expires_at = cap_token.expires_at.map(|e| e + 1);
@@ -9014,6 +9041,12 @@ fn handshake_error_envelope(inbound: &Envelope, err: &PeerError, default_code: &
         PeerError::NoOriginatingAuthority(s) => {
             (STATUS_FORBIDDEN, "capability_denied".to_string(), s.clone())
         }
+        // This peer could mint no unrevoked token: its failure, §3.3's `500`.
+        PeerError::NoUnrevokedCandidate => (
+            STATUS_INTERNAL_ERROR,
+            "internal_error".to_string(),
+            err.to_string(),
+        ),
     };
     build_error_response(&request_id, status, &code, &message)
         .unwrap_or_else(|_| Envelope::new(inbound.root.clone()))
@@ -9251,6 +9284,7 @@ mod reentry_grant_tests {
     #[derive(Default)]
     struct RecordingEndpoint {
         installed: std::sync::Mutex<Option<entity_entity::Entity>>,
+        proof: std::sync::Mutex<HashMap<entity_hash::Hash, entity_entity::Entity>>,
     }
 
     impl crate::remote::RemoteEndpoint for RecordingEndpoint {
@@ -9263,8 +9297,13 @@ mod reentry_grant_tests {
         fn capability(&self) -> &entity_entity::Entity {
             unreachable!("acceptance installs an originating cap; it reads none")
         }
-        fn set_originating_capability(&self, cap: entity_entity::Entity) {
+        fn set_originating_capability(
+            &self,
+            cap: entity_entity::Entity,
+            proof: HashMap<entity_hash::Hash, entity_entity::Entity>,
+        ) {
             *self.installed.lock().unwrap() = Some(cap);
+            *self.proof.lock().unwrap() = proof;
         }
         fn auth_included(&self) -> &HashMap<entity_hash::Hash, entity_entity::Entity> {
             unreachable!("not dispatched through in these rows")

@@ -4144,6 +4144,15 @@ pub enum PeerError {
     #[error("no originating authority: {0}")]
     NoOriginatingAuthority(String),
 
+    /// ⛔ **The handshake could mint no token a revocation marker does not
+    /// name** (G-20c-1 item 4, -K Amendment 3): every candidate within the
+    /// re-mint bound is already revoked. **This peer's failure, never the
+    /// caller's bytes** — so not a `ConnectionError`, which a handshake answers
+    /// `400 invalid_request`. It answers §3.3's `500 internal_error`; no
+    /// specification defines a more specific code.
+    #[error("every candidate token is revoked")]
+    NoUnrevokedCandidate,
+
     /// ⛔ **§4.0 / §6.12: OUTCOME UNKNOWN.** The transport ended without a
     /// received `CLOSE` (*"truncated, whatever the binding reports"*), **or** a
     /// `CLOSE` arrived over a binding that is not secure — where *"anyone on
@@ -10268,6 +10277,21 @@ mod tests {
     /// mints, which is the point of its negative twin below.
     #[tokio::test]
     async fn test_s65_acceptor_originates_after_reciprocal_grant() {
+        s65_acceptor_originates(false).await;
+    }
+
+    /// ⛔ **SIGNALING step 1: the acceptor CARRIES the reciprocal grant's chain
+    /// when it wields it** (go `-20-e` §1, GR-20e-1). The same round trip with
+    /// the dialer's minted-grant ledger emptied before S originates: a
+    /// by-reference wield leaves C nothing to resolve the signature and the
+    /// granter identity from, and is refused; a carried one verifies from the
+    /// frame alone. Before step 1 this answered `403`.
+    #[tokio::test]
+    async fn the_acceptor_carries_the_reciprocal_grants_chain_so_no_ledger_is_needed() {
+        s65_acceptor_originates(true).await;
+    }
+
+    async fn s65_acceptor_originates(clear_dialers_ledger: bool) {
         use transport::{MemoryListener, MemoryTransportRegistry};
 
         let registry = MemoryTransportRegistry::new();
@@ -10332,17 +10356,19 @@ mod tests {
         let endpoint = endpoint.expect(
             "§6.5: acceptor MUST acquire originating authority from the reciprocal reentry grant",
         );
+        if clear_dialers_ledger {
+            *client_shared.minted_reentry_grants.lock().unwrap() = MintedGrantLedger::default();
+        }
 
         // S ORIGINATES back to C over the reentry endpoint with no explicit
-        // dispatch_cap — so it authors under the reciprocal cap, wielded **by
-        // reference**: the envelope carries the cap hash and nothing else, no
-        // inlined signature or granter identity (arch `cbe9dff`). That makes
-        // this the native gate on the whole references-only round trip — S's
-        // sender emits a bare reference, and C must resolve the cap from the
-        // ledger it minted it into, because a reciprocal cap is never in the
-        // content store. Before the sender flip this path inlined the chain,
-        // which is precisely what hid our double-walk revocation bug (`f227df8`)
-        // until core-go flipped first and V3 direction B went 200 -> 403.
+        // dispatch_cap — so it authors under the reciprocal cap, which it
+        // CARRIES with its signature and granter identity (SIGNALING step 1).
+        // With the ledger intact this row cannot tell carriage from reference —
+        // C still resolves by reference on receipt, as step 1 requires — which
+        // is why it has a cleared-ledger twin. ⚠ The by-reference wield this
+        // replaced is what once hid our double-walk revocation bug (`f227df8`)
+        // until core-go flipped first; the receive half that resolves by
+        // reference is kept, and exercised by the intact-ledger run.
         // The probe reads a path INSIDE the §4.4 floor's `system/tree` resource
         // scope (`system/type/*`) — the same discriminator core-go's
         // `TestAcceptorOriginationReachesTheReciprocalGrant` uses, and for the

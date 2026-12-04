@@ -1368,11 +1368,17 @@ impl TreeHandler {
                                 &format!("removal of {}: no binding at the path", path),
                             );
                         }
-                        Some(actual) => {
+                        // ⛔ The bound hash is NOT named (G-20c-1 item 2, A-67):
+                        // a put-only caller may not read it. A caller with `get`
+                        // asks `tree:get` for it.
+                        Some(_) => {
                             return error_result(
                                 STATUS_CONFLICT,
                                 "hash_mismatch",
-                                &format!("expected_hash zero (expect absent) but binding present at {}: actual {}", path, actual),
+                                &format!(
+                                    "expected_hash zero (expect absent) but binding present at {}",
+                                    path
+                                ),
                             );
                         }
                     }
@@ -1432,10 +1438,11 @@ impl TreeHandler {
                     "hash_mismatch",
                     &format!("no binding at {} for expected_hash", path),
                 ),
-                Err(CasError::Mismatch(actual)) => error_result(
+                // ⛔ The bound hash is not named: see the zero arm above.
+                Err(CasError::Mismatch(_)) => error_result(
                     STATUS_CONFLICT,
                     "hash_mismatch",
-                    &format!("expected_hash mismatch at {}: actual {}", path, actual),
+                    &format!("expected_hash mismatch at {}", path),
                 ),
                 // The pre-write refusal the unconditional remove answers.
                 Err(CasError::Refused(cascade)) => Ok(build_partial_result(*cascade)),
@@ -1609,11 +1616,13 @@ impl TreeHandler {
                             &format!("no binding at {} for expected_hash", path),
                         );
                     }
-                    Err(CasError::Mismatch(actual)) => {
+                    // ⛔ The bound hash is not named (G-20c-1 item 2, A-67): a
+                    // put-only caller may not read it.
+                    Err(CasError::Mismatch(_)) => {
                         return error_result(
                             STATUS_CONFLICT,
                             "hash_mismatch",
-                            &format!("expected_hash mismatch at {}: actual {}", path, actual),
+                            &format!("expected_hash mismatch at {}", path),
                         );
                     }
                     // ⛔ One refusal, one code: the pre-write refusal the
@@ -4315,11 +4324,27 @@ mod tests {
         }
     }
 
+    /// G-20c-1 item 2 (A-67): a CAS `409` never names the bound hash — not in
+    /// the message text and not as bytes anywhere in the answer.
+    fn assert_names_no_bound_hash(result: &HandlerResult, bound: Hash) {
+        let data = &result.result.data;
+        let raw = bound.to_bytes();
+        assert!(
+            !data.windows(raw.len()).any(|w| w == raw.as_slice()),
+            "the 409 carries the bound hash's bytes"
+        );
+        let text = String::from_utf8_lossy(data);
+        assert!(
+            !text.contains(&bound.to_string()),
+            "the 409 names the bound hash: {text}"
+        );
+    }
+
     #[tokio::test]
     async fn test_handler_put_cas_mismatch_returns_409() {
         let tree = make_tree();
         let e1 = make_entity("test", "v1");
-        tree.put_async(&qp("cas/path"), e1).await.unwrap();
+        let bound = tree.put_async(&qp("cas/path"), e1).await.unwrap().0;
 
         let wrong = Hash::compute("test", &entity_ecf::to_ecf(&entity_ecf::text("wrong")));
         let e2 = make_entity("test", "v2");
@@ -4330,6 +4355,7 @@ mod tests {
         let val = decode_cbor(&result.result.data);
         let map = val.as_map().unwrap();
         assert_eq!(cbor_map_get(map, "code").as_text(), Some("hash_mismatch"));
+        assert_names_no_bound_hash(&result, bound);
     }
 
     #[tokio::test]
@@ -4386,13 +4412,14 @@ mod tests {
     async fn test_handler_put_cas_remove_mismatch_returns_409() {
         let tree = make_tree();
         let e1 = make_entity("test", "v1");
-        tree.put_async(&qp("cas/path"), e1).await.unwrap();
+        let bound = tree.put_async(&qp("cas/path"), e1).await.unwrap().0;
 
         let wrong = Hash::compute("test", &entity_ecf::to_ecf(&entity_ecf::text("wrong")));
         let params = put_params_with_expected(None, Some(wrong));
         let ctx = make_handler_context("put", Some(params), Some(vec![qp("cas/path")]));
         let result = tree.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_CONFLICT);
+        assert_names_no_bound_hash(&result, bound);
         // Binding still present
         assert!(tree.location_index.probe(&qp("cas/path")).await.unwrap());
     }
@@ -4434,6 +4461,7 @@ mod tests {
         let ctx = make_handler_context("put", Some(params), Some(vec![qp("cas/taken")]));
         let result = tree.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_CONFLICT);
+        assert_names_no_bound_hash(&result, h1);
         let val = decode_cbor(&result.result.data);
         let map = val.as_map().unwrap();
         assert_eq!(cbor_map_get(map, "code").as_text(), Some("hash_mismatch"));
@@ -4524,12 +4552,13 @@ mod tests {
         // → 409 (you expected absent but the path has a binding).
         let tree = make_tree();
         let e1 = make_entity("test", "v1");
-        tree.put_async(&qp("cas/exists"), e1).await.unwrap();
+        let bound = tree.put_async(&qp("cas/exists"), e1).await.unwrap().0;
 
         let params = put_params_with_expected(None, Some(Hash::zero()));
         let ctx = make_handler_context("put", Some(params), Some(vec![qp("cas/exists")]));
         let result = tree.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_CONFLICT);
+        assert_names_no_bound_hash(&result, bound);
         // Binding still present.
         assert!(tree.location_index.probe(&qp("cas/exists")).await.unwrap());
     }

@@ -168,10 +168,13 @@ pub trait RemoteEndpoint: Send + Sync {
         Some(self.capability().clone())
     }
     /// Install an originating capability acquired *after* construction — the
-    /// §6.5 reciprocal reentry grant (mutual minting). Default no-op: only an
-    /// acceptor endpoint (`InboundReentryEndpoint`) has an authority slot to
-    /// fill; a dialed endpoint already carries the grant the remote issued it.
-    fn set_originating_capability(&self, _cap: Entity) {}
+    /// §6.5 reciprocal reentry grant (mutual minting) — **with its proof**: the
+    /// granter identity and the granter's signature over it, which every
+    /// wield carries (SIGNALING step 1, go `-20-e` §1, GR-20e-1). Default
+    /// no-op: only an acceptor endpoint (`InboundReentryEndpoint`) has an
+    /// authority slot to fill; a dialed endpoint already carries the grant the
+    /// remote issued it.
+    fn set_originating_capability(&self, _cap: Entity, _proof: HashMap<Hash, Entity>) {}
     /// The entities that prove [`originating_capability`](Self::originating_capability)
     /// when it is not the handshake's — `None` means *the handshake's
     /// [`auth_included`](Self::auth_included) is the proof*, which is every
@@ -839,10 +842,14 @@ impl RemoteEndpoint for InboundReentryEndpoint {
     fn originating_capability(&self) -> Option<Entity> {
         self.held_grant.lock().unwrap().clone()
     }
-    fn set_originating_capability(&self, cap: Entity) {
-        // A reciprocal grant is wielded by reference: whatever renewed proof
-        // was here belongs to a different token.
-        *self.renewed_included.lock().unwrap() = None;
+    fn set_originating_capability(&self, cap: Entity, proof: HashMap<Hash, Entity>) {
+        // ⛔ **SIGNALING step 1: a reciprocal grant is wielded WITH its chain,
+        // never by reference** (go `-20-e` §1). The proof replaces whatever
+        // renewed proof was here, which belonged to a different token. Step 2 —
+        // a granter that stops resolving by reference — waits until every seat
+        // carries; until then our receive half keeps resolving
+        // (`minted_reentry_grants`).
+        *self.renewed_included.lock().unwrap() = Some(proof);
         *self.held_grant.lock().unwrap() = Some(cap);
     }
     fn originating_included(&self) -> Option<HashMap<Hash, Entity>> {
@@ -4300,17 +4307,15 @@ pub async fn send_execute(
         }
     };
 
-    // §6.5 mutual minting: wielding a reciprocal cap is **by reference**. The
-    // envelope's `capability` field carries the cap hash and that field IS the
-    // reference — we do NOT inline the cap's signature or the granter identity
-    // into the transported set. The granter is the only peer that ever needs to
-    // resolve them, and it minted the cap into its own delivered-grant ledger,
-    // so it resolves from there (a reciprocal cap is never in the content
-    // store). Inlining would work too, but it masks a receiver that cannot do
-    // the ledger walk — which is exactly how our own double-walk revocation bug
-    // survived until core-go flipped its sender. Settled cross-impl by
-    // entity-system-architecture `cbe9dff` ("EXECUTE-root, not §7a.2a triple":
-    // no new fields, no triple, no included-set chain).
+    // ⛔ §6.5 mutual minting, **SIGNALING step 1** (arch `-20-e`, relayed in go
+    // `-20-e` §1): wielding a reciprocal cap CARRIES it — the cap, the
+    // granter's signature over it and the granter identity, which
+    // `accept_reentry_grant` kept as the endpoint's `originating_included`.
+    // The by-reference wield this replaces (arch `cbe9dff`) is withdrawn in two
+    // steps: every acceptor carries first, and only once every seat has
+    // shipped that does any granter stop resolving by reference (step 2). A
+    // granter that stopped early would break every cross-peer connection from a
+    // seat that had not moved.
     // §4.2a's `audience` is the peer we are dialing, read off the endpoint and
     // not off `uri`: the receiver's address gate compares it with its own
     // peer-id, so a value derived from the address we are sending to would be

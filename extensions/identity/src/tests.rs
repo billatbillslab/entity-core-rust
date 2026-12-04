@@ -786,7 +786,14 @@ async fn create_attestation_rejects_missing_function_for_identity_cert() {
     ]));
     let ctx = build_ctx(&handler, "create_attestation", None, params);
     let result = handler.handle(&ctx).await.expect("handle ok");
-    assert_ne!(result.status, STATUS_OK, "missing function should reject");
+    // ⚠ Pinned as MEASURED, not as ruled correct: §3.3 lists `invalid_params`
+    // as the more-specific 400 "where one applies", and a missing required
+    // param looks like one. Open with go (do go and py answer the same?).
+    assert_eq!(
+        status_code(&result),
+        (400, String::from("invalid_request")),
+        "missing function should reject"
+    );
 }
 
 #[tokio::test]
@@ -811,7 +818,14 @@ async fn create_attestation_rejects_missing_mode_for_identity_cert() {
     ]));
     let ctx = build_ctx(&handler, "create_attestation", None, params);
     let result = handler.handle(&ctx).await.expect("handle ok");
-    assert_ne!(result.status, STATUS_OK, "missing mode should reject");
+    // ⚠ Pinned as MEASURED, not as ruled correct: §3.3 lists `invalid_params`
+    // as the more-specific 400 "where one applies", and a missing required
+    // param looks like one. Open with go (do go and py answer the same?).
+    assert_eq!(
+        status_code(&result),
+        (400, String::from("invalid_request")),
+        "missing mode should reject"
+    );
 }
 
 /// R-4 (cross-impl spec): `:create_quorum` MUST preserve

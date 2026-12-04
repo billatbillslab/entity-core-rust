@@ -334,3 +334,19 @@ one silently. `lookup`/`scan` return `Err`; the sync forms keep their behaviour 
 `a_prefix_ending_in_a_continuation_byte_lists_and_counts_without_panicking` and
 `a_type_glob_is_a_literal_case_sensitive_prefix_as_in_memory`.
 
+
+## A subtree pattern matches on its segment boundary — and the pointer named one copy of three (2026-11-20, G-20c-1)
+
+**Symptom:** a subscription on `/P/secret/*` is delivered `/P/secretive/x`, payload included; a watch on
+`a/b/*` fires on `a/bc/d`; the Worker proxy's `cache_get` serves a sibling name.
+
+**Cause:** three hand-written copies of core §5.4's subtree arm — the subscription engine's
+`pattern_matches`, the SDK's `watch_pattern_matches`, the proxy's `prefix_covers` — each `strip_suffix("/*")`
+then `starts_with`, with no `/` after the prefix. `capability::matches_pattern` had the boundary all along.
+⚠ **The proxy's copy was documented as *byte-for-byte equivalent* to the engine's bug** — the second time a
+divergence the code DOCUMENTS was still one (§ above, B-4). go routed the engine alone; fixing only the
+engine would have left the proxy claiming coverage the worker no longer keeps.
+
+**Rule:** a path matcher calls `entity_capability::matches_pattern`; SUBSCRIPTION §4.3 says it is the same
+matcher. **Gate:** `core/capability/tests/subtree_matcher_sites.rs` — the closed set of non-test files that
+strip a trailing `/*`, each named with why it is not a second matcher, plus a positive control.

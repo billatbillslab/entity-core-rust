@@ -775,6 +775,15 @@ before and after and put the floor in the gate.
   nothing. It now asserts `(400, attestation_not_verified)` and that the path was unbound. The
   ratified *assert the pair* is the enforcement; `status_code(&r)` in the identity tests is the
   helper.
+- ⛔ **Second bite, 2026-11-20 — it hid a wrong CODE, not only a moved request.** The re-mint
+  bound's first row (`a_handshake_whose_every_candidate_is_revoked_delivers_no_token.rs`) asserted
+  *not 200*; pinning the pair showed the refusal answered `400 invalid_request` — blaming an honest
+  dialer's bytes for this peer's failure to mint (`PeerError::ConnectionError` → the handshake's
+  `400`). Fixed with `PeerError::NoUnrevokedCandidate` → `500 internal_error`. **Now a check:**
+  `core/peer/tests/a_refusal_row_asserts_the_pair_not_not_200.rs` — every `assert_ne!` against
+  `200`/`STATUS_OK` is named with what pins the answer beside it. Its first run found two more
+  (identity's `create_attestation_rejects_missing_{function,mode}`), now pinned as measured
+  `(400, invalid_request)` with §3.3's `invalid_params` left open.
 
 ## A claim that holds by coincidence of a default reads exactly like one that holds by construction
 

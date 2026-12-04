@@ -188,6 +188,39 @@ struct CascadeWarning {
 /// If `binding_committed` is false, returns `Err(path)` — the caller should
 /// stop and report a partial result.  Otherwise appends warnings for any
 /// halted consumers and returns `Ok(())`.
+/// Why [`RevisionHandler::apply_snapshot_diff`] wrote nothing more.
+#[derive(Debug)]
+enum ApplyRefusal {
+    /// §9.5: the caller may not `put` this path. Checked before any write,
+    /// so nothing was written: `403 capability_denied`.
+    Denied(String),
+    /// A binding the pipeline rejected (not committed), at this path.
+    Rejected(String),
+}
+
+impl From<String> for ApplyRefusal {
+    fn from(path: String) -> Self {
+        ApplyRefusal::Rejected(path)
+    }
+}
+
+impl ApplyRefusal {
+    /// The operation's answer: `403 capability_denied` for a denial, an
+    /// internal error naming the operation for a rejected binding.
+    fn into_answer(self, op: &str) -> Result<HandlerResult, RevError> {
+        match self {
+            ApplyRefusal::Denied(path) => Ok(error_result(
+                403,
+                "capability_denied",
+                &format!("{op}: the caller's capability does not cover put at {path}"),
+            )),
+            ApplyRefusal::Rejected(path) => {
+                Err(HandlerError::Internal(format!("{op} binding rejected at {path}")).into())
+            }
+        }
+    }
+}
+
 fn collect_cascade_warnings(
     cascade: &CascadeResult,
     path: &str,
@@ -355,6 +388,18 @@ impl Handler for RevisionHandler {
 
     fn pattern(&self) -> &str {
         &self.qualified_pattern
+    }
+
+    /// §9.5 *Serve bound*: caller-authorized binding reads and writes reach
+    /// wherever the caller directs, so REVISION MUST declare `max_scope` — tree
+    /// `get`/`put` on `/*/*`. It only narrows: the caller's capability must
+    /// also cover each path (`authorize_snapshot_diff`). A compiled built-in
+    /// has no stored manifest, so this is where it is declared.
+    fn max_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
+        Some(entity_capability::serve_bound_scope(
+            &["system/tree"],
+            &["get", "put"],
+        ))
     }
 
     fn name(&self) -> &str {
@@ -1768,12 +1813,18 @@ impl RevisionHandler {
         // baseline (§4.4.12 v3.2). Removable set is exactly paths in
         // committed-head-trie ∧ absent-from-target — live-tree-only
         // paths are preserved.
-        let cascade_warnings = self
-            .apply_snapshot_diff(&prefix, &committed_head_bindings, &target_snap_bindings)
+        let cascade_warnings = match self
+            .apply_snapshot_diff(
+                ctx,
+                &prefix,
+                &committed_head_bindings,
+                &target_snap_bindings,
+            )
             .await
-            .map_err(|rejected| {
-                HandlerError::Internal(format!("checkout binding rejected at {}", rejected))
-            })?;
+        {
+            Ok(w) => w,
+            Err(refusal) => return refusal.into_answer("checkout"),
+        };
 
         // Post-op head. Under auto-version OFF it equals target_version; under
         // auto-version ON it is the final intermediate V_N whose root matches
@@ -1915,6 +1966,15 @@ impl RevisionHandler {
                 // pending AV capture, untracked paths, prior app state) are
                 // preserved. Captured BEFORE the head advance below.
                 let local_head_bindings = self.get_version_bindings(local_head).await?;
+                let remote_bindings = self.get_version_bindings(remote_version).await?;
+                // §9.5 before the head moves: a denial below the head write
+                // would leave head at a version whose bindings never landed.
+                if let Err(refusal) = self
+                    .authorize_snapshot_diff(ctx, &prefix, &local_head_bindings, &remote_bindings)
+                    .await
+                {
+                    return refusal.into_answer("fast-forward");
+                }
                 // Fast-forward: just move head to remote
                 self.bind(&head_path, remote_version).await?;
                 // Also advance active branch pointer
@@ -1923,16 +1983,13 @@ impl RevisionHandler {
                     self.bind(&branch_path, remote_version).await?;
                 }
                 // Apply remote bindings to tree
-                let remote_bindings = self.get_version_bindings(remote_version).await?;
-                let ff_warnings = self
-                    .apply_snapshot_diff(&prefix, &local_head_bindings, &remote_bindings)
+                let ff_warnings = match self
+                    .apply_snapshot_diff(ctx, &prefix, &local_head_bindings, &remote_bindings)
                     .await
-                    .map_err(|rejected| {
-                        HandlerError::Internal(format!(
-                            "fast-forward binding rejected at {}",
-                            rejected
-                        ))
-                    })?;
+                {
+                    Ok(w) => w,
+                    Err(refusal) => return refusal.into_answer("fast-forward"),
+                };
 
                 return Ok(merge_status_result(
                     "fast_forward",
@@ -2104,12 +2161,18 @@ impl RevisionHandler {
 
         // Apply merged state to tree
         let current_bindings = self.compute_snapshot_bindings(&prefix).await?;
-        let mut cascade_warnings = self
-            .apply_snapshot_diff(&prefix, &current_bindings, &merge_result.merged_bindings)
+        let mut cascade_warnings = match self
+            .apply_snapshot_diff(
+                ctx,
+                &prefix,
+                &current_bindings,
+                &merge_result.merged_bindings,
+            )
             .await
-            .map_err(|rejected| {
-                HandlerError::Internal(format!("merge binding rejected at {}", rejected))
-            })?;
+        {
+            Ok(w) => w,
+            Err(refusal) => return refusal.into_answer("merge"),
+        };
 
         // Apply deletions (peer-qualified tree paths)
         let del_ctx = ExecutionContext::default();
@@ -2476,12 +2539,18 @@ impl RevisionHandler {
 
         // Apply merged state to tree.
         let current_bindings = self.compute_snapshot_bindings(&prefix).await?;
-        let mut cascade_warnings = self
-            .apply_snapshot_diff(&prefix, &current_bindings, &merge_result.merged_bindings)
+        let mut cascade_warnings = match self
+            .apply_snapshot_diff(
+                ctx,
+                &prefix,
+                &current_bindings,
+                &merge_result.merged_bindings,
+            )
             .await
-            .map_err(|rejected| {
-                HandlerError::Internal(format!("cherry-pick binding rejected at {}", rejected))
-            })?;
+        {
+            Ok(w) => w,
+            Err(refusal) => return refusal.into_answer("cherry-pick"),
+        };
         let del_ctx = ExecutionContext::default();
         for path in &merge_result.deletions {
             let full_path = format!("{}{}", self.qualify_tree_prefix(&prefix), path);
@@ -2688,12 +2757,18 @@ impl RevisionHandler {
 
         // Apply merged state to tree.
         let current_bindings = self.compute_snapshot_bindings(&prefix).await?;
-        let mut cascade_warnings = self
-            .apply_snapshot_diff(&prefix, &current_bindings, &merge_result.merged_bindings)
+        let mut cascade_warnings = match self
+            .apply_snapshot_diff(
+                ctx,
+                &prefix,
+                &current_bindings,
+                &merge_result.merged_bindings,
+            )
             .await
-            .map_err(|rejected| {
-                HandlerError::Internal(format!("revert binding rejected at {}", rejected))
-            })?;
+        {
+            Ok(w) => w,
+            Err(refusal) => return refusal.into_answer("revert"),
+        };
         let del_ctx = ExecutionContext::default();
         for path in &merge_result.deletions {
             let full_path = format!("{}{}", self.qualify_tree_prefix(&prefix), path);
@@ -3949,6 +4024,56 @@ impl RevisionHandler {
         )
     }
 
+    /// ⛔ **§9.5: a binding write into the data namespace is the CALLER'S,
+    /// checked per path, and one denial fails the whole operation**
+    /// (G-20c-1 item 3). *"The handler MUST verify the caller's capability
+    /// covers each write path, with the handler's serve bound as the ceiling,
+    /// using `check_caller_path("put", path, …, "system/tree", …)` … If any
+    /// path is denied, the entire operation MUST fail — no partial writes."*
+    /// [`Self::apply_snapshot_diff`] wrote straight to the index with no check
+    /// at all, so a caller holding revision rights could checkout, merge,
+    /// cherry-pick or revert into paths it may not `put`.
+    ///
+    /// Every path the diff would remove or set is checked, with the filters
+    /// the apply uses, BEFORE any write: a check inside the apply's loops would
+    /// leave the paths ahead of the denied one written. `apply_snapshot_diff`
+    /// calls this first, so no road applies unchecked; a caller that writes
+    /// anything ahead of the apply (fast-forward's head) calls it before that
+    /// write too. A peer-root dispatch is the owner (§6.8 row 3): no check.
+    async fn authorize_snapshot_diff(
+        &self,
+        hctx: &HandlerContext,
+        prefix: &str,
+        current: &BTreeMap<String, Hash>,
+        target: &BTreeMap<String, Hash>,
+    ) -> Result<(), ApplyRefusal> {
+        if hctx.peer_root {
+            return Ok(());
+        }
+        let tree_prefix = self.qualify_tree_prefix(prefix);
+        let marker_hash = entity_entity::canonical_deletion_marker_hash();
+        let removes = current
+            .keys()
+            .filter(|rel| !target.contains_key(*rel) || target.get(*rel) == Some(&marker_hash));
+        let sets = target
+            .iter()
+            .filter(|(_, h)| **h != marker_hash)
+            .map(|(rel, _)| rel);
+        for rel_path in removes.chain(sets) {
+            let full_path = format!("{}{}", tree_prefix, rel_path);
+            if entity_hash::path_is_revision_reserved(&full_path) {
+                continue;
+            }
+            if hctx
+                .check_caller_path("put", &full_path, "system/tree", &self.local_peer_id)
+                .is_err()
+            {
+                return Err(ApplyRefusal::Denied(full_path));
+            }
+        }
+        Ok(())
+    }
+
     /// Apply diff between current and target bindings to the tree.
     ///
     /// Accepts a bare prefix (e.g., `"data/"`) and qualifies it with `local_peer_id`
@@ -3960,10 +4085,11 @@ impl RevisionHandler {
     /// `Err(rejected_path)`.
     async fn apply_snapshot_diff(
         &self,
+        hctx: &HandlerContext,
         prefix: &str,
         current: &BTreeMap<String, Hash>,
         target: &BTreeMap<String, Hash>,
-    ) -> Result<Vec<CascadeWarning>, String> {
+    ) -> Result<Vec<CascadeWarning>, ApplyRefusal> {
         let tree_prefix = self.qualify_tree_prefix(prefix);
         let ctx = ExecutionContext::default();
         let mut warnings = Vec::new();
@@ -4002,6 +4128,10 @@ impl RevisionHandler {
         // over the prefix a caller may choose.
         let reserved =
             |rel: &str| entity_hash::path_is_revision_reserved(&format!("{}{}", tree_prefix, rel));
+
+        // §9.5: every path checked before the first write (see the function).
+        self.authorize_snapshot_diff(hctx, prefix, current, target)
+            .await?;
 
         // Remove paths not in target, plus paths whose target binding
         // is the canonical deletion marker.
@@ -5123,6 +5253,38 @@ mod tests {
         Entity::new("system/revision/params", data).unwrap()
     }
 
+    /// The owner acting (§6.8 row 3): a peer-root dispatch takes no row-1
+    /// check. For rows about a revision operation's MECHANICS, which a
+    /// hand-built context with no principal would now refuse at §9.5's
+    /// per-path check (`authorize_snapshot_diff`), as it should.
+    fn owner_ctx(operation: &str, params: Entity) -> HandlerContext {
+        let mut ctx = make_ctx(operation, params);
+        ctx.peer_root = true;
+        ctx
+    }
+
+    /// Arm §6.8 row 1 as the dispatcher does: `principal` as the caller's
+    /// capability and REVISION's declared `max_scope` as the ceiling.
+    fn arm_row1(ctx: &mut HandlerContext, mut principal: entity_capability::CapabilityToken) {
+        ctx.peer_root = false;
+        // Row 1 resolves the principal's granter from the envelope (PR-8): the
+        // local peer here, as `test_peer_id`'s key.
+        let granter = entity_crypto::Keypair::from_seed([42u8; 32])
+            .peer_entity()
+            .unwrap();
+        principal.granter = entity_capability::Granter::Single(granter.content_hash);
+        ctx.included.insert(granter.content_hash, granter);
+        ctx.serve_bound = Some(entity_capability::ServeBound::from_manifest_or_declared(
+            None,
+            Some(entity_capability::serve_bound_scope(
+                &["system/tree"],
+                &["get", "put"],
+            )),
+            &principal,
+        ));
+        ctx.principal_capability = Some(principal);
+    }
+
     fn make_ctx(operation: &str, params: Entity) -> HandlerContext {
         let peer_id = test_peer_id();
         let qualified = format!("/{}/system/revision", peer_id);
@@ -6092,7 +6254,7 @@ mod tests {
         // Setup: commit v1, create branch, commit v2 on main
         put_entity(store.as_ref(), li.as_ref(), "data/foo", "v1");
         let params = make_params("data/", vec![]);
-        let ctx = make_ctx("commit", params);
+        let ctx = owner_ctx("commit", params);
         handler.handle(&ctx).await.unwrap();
 
         // Create a branch at current head
@@ -6103,18 +6265,18 @@ mod tests {
                 ("name", entity_ecf::text("feature")),
             ],
         );
-        let ctx = make_ctx("branch", params);
+        let ctx = owner_ctx("branch", params);
         handler.handle(&ctx).await.unwrap();
 
         // Modify and commit again
         put_entity(store.as_ref(), li.as_ref(), "data/foo", "v2");
         let params = make_params("data/", vec![]);
-        let ctx = make_ctx("commit", params);
+        let ctx = owner_ctx("commit", params);
         handler.handle(&ctx).await.unwrap();
 
         // Checkout the feature branch (should revert data/foo to v1)
         let params = make_params("data/", vec![("branch", entity_ecf::text("feature"))]);
-        let ctx = make_ctx("checkout", params);
+        let ctx = owner_ctx("checkout", params);
         let result = handler.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_OK);
     }
@@ -6321,20 +6483,20 @@ mod tests {
         // v1: base
         put_entity(store.as_ref(), li.as_ref(), "data/foo", "base");
         let params = make_params("data/", vec![]);
-        let ctx = make_ctx("commit", params);
+        let ctx = owner_ctx("commit", params);
         handler.handle(&ctx).await.unwrap();
 
         // v2: add bar
         put_entity(store.as_ref(), li.as_ref(), "data/bar", "bar_content");
         let params = make_params("data/", vec![]);
-        let ctx = make_ctx("commit", params);
+        let ctx = owner_ctx("commit", params);
         let r2 = handler.handle(&ctx).await.unwrap();
         let v2 = extract_version_hash(&r2.result);
 
         // v3: change foo (forget bar for now, but it's still there)
         put_entity(store.as_ref(), li.as_ref(), "data/foo", "modified");
         let params = make_params("data/", vec![]);
-        let ctx = make_ctx("commit", params);
+        let ctx = owner_ctx("commit", params);
         handler.handle(&ctx).await.unwrap();
 
         // Cherry-pick v2 (should be a no-op merge since bar is already there)
@@ -6346,7 +6508,7 @@ mod tests {
             ),
         ]));
         let params = Entity::new("system/revision/cherry-pick-params", params_data).unwrap();
-        let ctx = make_ctx("cherry-pick", params);
+        let ctx = owner_ctx("cherry-pick", params);
         let result = handler.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_OK);
     }
@@ -6359,13 +6521,13 @@ mod tests {
         // v1: foo=original
         put_entity(store.as_ref(), li.as_ref(), "data/foo", "original");
         let params = make_params("data/", vec![]);
-        let ctx = make_ctx("commit", params);
+        let ctx = owner_ctx("commit", params);
         handler.handle(&ctx).await.unwrap();
 
         // v2: foo=changed
         put_entity(store.as_ref(), li.as_ref(), "data/foo", "changed");
         let params = make_params("data/", vec![]);
-        let ctx = make_ctx("commit", params);
+        let ctx = owner_ctx("commit", params);
         let r2 = handler.handle(&ctx).await.unwrap();
         let v2 = extract_version_hash(&r2.result);
 
@@ -6378,7 +6540,7 @@ mod tests {
             ),
         ]));
         let params = Entity::new("system/revision/revert-params", params_data).unwrap();
-        let ctx = make_ctx("revert", params);
+        let ctx = owner_ctx("revert", params);
         let result = handler.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_OK);
     }
@@ -6400,13 +6562,13 @@ mod tests {
         // v1: only `foo`.
         put_entity(store.as_ref(), li.as_ref(), "data/foo", "v1-foo");
         let params = make_params("data/", vec![]);
-        let ctx = make_ctx("commit", params);
+        let ctx = owner_ctx("commit", params);
         handler.handle(&ctx).await.unwrap();
 
         // v2: adds `bar`.
         put_entity(store.as_ref(), li.as_ref(), "data/bar", "v2-bar-added");
         let params = make_params("data/", vec![]);
-        let ctx = make_ctx("commit", params);
+        let ctx = owner_ctx("commit", params);
         let r2 = handler.handle(&ctx).await.unwrap();
         let v2 = extract_version_hash(&r2.result);
 
@@ -6426,7 +6588,7 @@ mod tests {
             ),
         ]));
         let params = Entity::new("system/revision/revert-params", params_data).unwrap();
-        let ctx = make_ctx("revert", params);
+        let ctx = owner_ctx("revert", params);
         let result = handler.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_OK);
 
@@ -6447,14 +6609,14 @@ mod tests {
         // v1
         put_entity(store.as_ref(), li.as_ref(), "data/foo", "v1");
         let params = make_params("data/", vec![]);
-        let ctx = make_ctx("commit", params);
+        let ctx = owner_ctx("commit", params);
         let r1 = handler.handle(&ctx).await.unwrap();
         let v1 = extract_version_hash(&r1.result);
 
         // v2 (child of v1)
         put_entity(store.as_ref(), li.as_ref(), "data/foo", "v2");
         let params = make_params("data/", vec![]);
-        let ctx = make_ctx("commit", params);
+        let ctx = owner_ctx("commit", params);
         let r2 = handler.handle(&ctx).await.unwrap();
         let v2 = extract_version_hash(&r2.result);
 
@@ -6470,7 +6632,7 @@ mod tests {
             ),
         ]));
         let params = Entity::new("system/revision/merge-params", params_data).unwrap();
-        let ctx = make_ctx("merge", params);
+        let ctx = owner_ctx("merge", params);
         let result = handler.handle(&ctx).await.unwrap();
 
         assert_eq!(result.status, STATUS_OK);
@@ -6561,7 +6723,7 @@ mod tests {
             &format!("/{}/data/file2", pid),
             "content2",
         );
-        let ctx = make_ctx("commit", make_params("data/", vec![]));
+        let ctx = owner_ctx("commit", make_params("data/", vec![]));
         let r1 = handler.handle(&ctx).await.unwrap();
         let v1 = extract_version_hash(&r1.result);
 
@@ -6572,7 +6734,7 @@ mod tests {
             &format!("/{}/data/file3", pid),
             "content3",
         );
-        let ctx = make_ctx("commit", make_params("data/", vec![]));
+        let ctx = owner_ctx("commit", make_params("data/", vec![]));
         handler.handle(&ctx).await.unwrap();
 
         // Checkout to v1
@@ -6584,7 +6746,7 @@ mod tests {
             ),
         ]));
         let params = Entity::new("system/revision/checkout-params", params_data).unwrap();
-        let ctx = make_ctx("checkout", params);
+        let ctx = owner_ctx("checkout", params);
         let result = handler.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_OK);
 
@@ -6625,7 +6787,7 @@ mod tests {
             &format!("{}file2", qualified_prefix),
             "content2",
         );
-        let ctx = make_ctx("commit", make_params(&qualified_prefix, vec![]));
+        let ctx = owner_ctx("commit", make_params(&qualified_prefix, vec![]));
         let r1 = handler.handle(&ctx).await.unwrap();
         let v1 = extract_version_hash(&r1.result);
 
@@ -6636,7 +6798,7 @@ mod tests {
             &format!("{}file3", qualified_prefix),
             "content3",
         );
-        let ctx = make_ctx("commit", make_params(&qualified_prefix, vec![]));
+        let ctx = owner_ctx("commit", make_params(&qualified_prefix, vec![]));
         handler.handle(&ctx).await.unwrap();
 
         // Checkout to v1 (qualified prefix in params — tests idempotent qualification)
@@ -6651,7 +6813,7 @@ mod tests {
             ),
         ]));
         let params = Entity::new("system/revision/checkout-params", params_data).unwrap();
-        let ctx = make_ctx("checkout", params);
+        let ctx = owner_ctx("checkout", params);
         let result = handler.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_OK);
 
@@ -6740,7 +6902,7 @@ mod tests {
 
         // Base version on a branch; both peers will diverge from it.
         put_entity(store.as_ref(), inner_li.as_ref(), &qp("data/base"), "v0");
-        let ctx = make_ctx("commit", make_params("data/", vec![]));
+        let ctx = owner_ctx("commit", make_params("data/", vec![]));
         let base = handler.handle(&ctx).await.unwrap();
         let base_v = extract_version_hash(&base.result);
 
@@ -6758,7 +6920,7 @@ mod tests {
 
         // Local diverges: modify base.
         put_entity(store.as_ref(), inner_li.as_ref(), &qp("data/base"), "local");
-        let ctx = make_ctx("commit", make_params("data/", vec![]));
+        let ctx = owner_ctx("commit", make_params("data/", vec![]));
         let local = handler.handle(&ctx).await.unwrap();
 
         // Build a remote divergent version: roll head back, write different data, commit, then push head forward.
@@ -6775,7 +6937,7 @@ mod tests {
             &qp("data/extra"),
             "remote_only",
         );
-        let ctx = make_ctx("commit", make_params("data/", vec![]));
+        let ctx = owner_ctx("commit", make_params("data/", vec![]));
         let remote = handler.handle(&ctx).await.unwrap();
         let remote_v = extract_version_hash(&remote.result);
 
@@ -6794,7 +6956,7 @@ mod tests {
             ),
         ]));
         let params = Entity::new("system/revision/merge-params", params_data).unwrap();
-        let ctx = make_ctx("merge", params);
+        let ctx = owner_ctx("merge", params);
         let _ = handler.handle(&ctx).await.unwrap();
 
         let log = spy.log();
@@ -7223,7 +7385,7 @@ mod tests {
 
         // v1: base state
         put_entity(store.as_ref(), li.as_ref(), &qp("data/shared"), "base");
-        let ctx = make_ctx("commit", make_params("data/", vec![]));
+        let ctx = owner_ctx("commit", make_params("data/", vec![]));
         let r = handler.handle(&ctx).await.unwrap();
         let v1 = extract_version_hash(&r.result);
 
@@ -7234,7 +7396,7 @@ mod tests {
             &qp("data/shared"),
             "local_edit",
         );
-        let ctx = make_ctx("commit", make_params("data/", vec![]));
+        let ctx = owner_ctx("commit", make_params("data/", vec![]));
         let r = handler.handle(&ctx).await.unwrap();
         let v2_local = extract_version_hash(&r.result);
 
@@ -7246,7 +7408,7 @@ mod tests {
             &qp("data/shared"),
             "remote_edit",
         );
-        let ctx = make_ctx("commit", make_params("data/", vec![]));
+        let ctx = owner_ctx("commit", make_params("data/", vec![]));
         let r = handler.handle(&ctx).await.unwrap();
         let v2_remote = extract_version_hash(&r.result);
 
@@ -7263,7 +7425,7 @@ mod tests {
             (entity_ecf::text("strategy"), entity_ecf::text("keep-both")),
         ]));
         let params = Entity::new("system/revision/merge-params", params_data).unwrap();
-        let ctx = make_ctx("merge", params);
+        let ctx = owner_ctx("merge", params);
         let result = handler.handle(&ctx).await.unwrap();
 
         assert_eq!(result.status, STATUS_OK);
@@ -7572,7 +7734,9 @@ mod tests {
             fields.push((entity_ecf::text(*k), entity_ecf::text(*v)));
         }
         let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(fields));
-        make_ctx(
+        // The owner, so §9.5's row-1 check passes; a row about a caller
+        // arms one (`arm_row1`).
+        owner_ctx(
             "merge",
             Entity::new("system/revision/merge-params", data).unwrap(),
         )
@@ -7921,6 +8085,182 @@ mod tests {
         }
     }
 
+    /// A caller capability reaching `system/revision` and `system/tree` over
+    /// `resources` only.
+    fn row1_cap(resources: &[&str]) -> entity_capability::CapabilityToken {
+        let mut cap = k34_cap(&["system/revision", "system/tree"]);
+        cap.grants[0].resources =
+            entity_capability::PathScope::new(resources.iter().map(|r| r.to_string()).collect());
+        cap
+    }
+
+    fn bound_at(li: &MemoryLocationIndex, rel: &str) -> Option<Hash> {
+        li.get(&format!("/{}/{}", test_peer_id(), rel))
+    }
+
+    fn assert_capability_denied(r: &HandlerResult, label: &str) {
+        assert_eq!(
+            (
+                r.status,
+                entity_handler::decode_error_entity(&r.result)
+                    .and_then(|(c, _)| c)
+                    .as_deref()
+            ),
+            (403, Some("capability_denied")),
+            "{label}"
+        );
+    }
+
+    /// ⛔ G-20c-1 item 3 (EXTENSION-REVISION §9.5): checkout's and merge's
+    /// binding writes are the CALLER'S — *"`check_caller_path("put", path, …)`
+    /// … If any path is denied, the entire operation MUST fail — no partial
+    /// writes."* A caller holding revision rights whose capability does not
+    /// cover `put` at `data/foo` is refused `403 capability_denied`, and
+    /// NOTHING moves: not the binding, and on fast-forward not the head either
+    /// (it was written ahead of the bindings). A covering caller is the
+    /// control. Before the fix every arm answered 200 and wrote `data/foo`.
+    #[tokio::test]
+    async fn a_checkout_or_merge_into_a_path_the_caller_may_not_put_writes_nothing() {
+        let pid = test_peer_id();
+        for covered in [true, false] {
+            let cap = || {
+                if covered {
+                    row1_cap(&["/*/*"])
+                } else {
+                    row1_cap(&[&format!("/{pid}/other/*")])
+                }
+            };
+            // checkout: v1 on branch `feature`, v2 on main; check out feature.
+            let (store, li) = make_stores();
+            let handler = make_handler(store.clone(), li.clone());
+            put_entity(store.as_ref(), li.as_ref(), "data/foo", "v1");
+            handler
+                .handle(&owner_ctx("commit", make_params("data/", vec![])))
+                .await
+                .unwrap();
+            let branch = make_params(
+                "data/",
+                vec![
+                    ("action", entity_ecf::text("create")),
+                    ("name", entity_ecf::text("feature")),
+                ],
+            );
+            handler.handle(&owner_ctx("branch", branch)).await.unwrap();
+            put_entity(store.as_ref(), li.as_ref(), "data/foo", "v2");
+            handler
+                .handle(&owner_ctx("commit", make_params("data/", vec![])))
+                .await
+                .unwrap();
+            let before = bound_at(&li, "data/foo");
+            let mut ctx = make_ctx(
+                "checkout",
+                make_params("data/", vec![("branch", entity_ecf::text("feature"))]),
+            );
+            arm_row1(&mut ctx, cap());
+            let r = handler.handle(&ctx).await.unwrap();
+            if covered {
+                assert_eq!(r.status, STATUS_OK, "control: a covering caller checks out");
+                assert_ne!(bound_at(&li, "data/foo"), before, "control: data/foo moved");
+            } else {
+                assert_capability_denied(&r, "checkout by a caller who may not put data/foo");
+                assert_eq!(bound_at(&li, "data/foo"), before, "checkout wrote data/foo");
+            }
+
+            // merge, fast-forward: head at v1, merge v2.
+            let (store, li) = make_stores();
+            let handler = make_handler(store.clone(), li.clone());
+            put_entity(store.as_ref(), li.as_ref(), "data/foo", "v1");
+            let r1 = handler
+                .handle(&owner_ctx("commit", make_params("data/", vec![])))
+                .await
+                .unwrap();
+            let v1 = extract_version_hash(&r1.result);
+            put_entity(store.as_ref(), li.as_ref(), "data/foo", "v2");
+            let r2 = handler
+                .handle(&owner_ctx("commit", make_params("data/", vec![])))
+                .await
+                .unwrap();
+            let v2 = extract_version_hash(&r2.result);
+            let head_path = rev_head_path(&pid, &test_ph("data/"));
+            li.set(&head_path, v1);
+            put_entity(store.as_ref(), li.as_ref(), "data/foo", "v1");
+            let before = bound_at(&li, "data/foo");
+            let params = Entity::new(
+                "system/revision/merge-params",
+                entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                    (entity_ecf::text("prefix"), entity_ecf::text("data/")),
+                    (
+                        entity_ecf::text("remote_version"),
+                        entity_ecf::Value::Bytes(v2.to_bytes().to_vec()),
+                    ),
+                ])),
+            )
+            .unwrap();
+            let mut ctx = make_ctx("merge", params);
+            arm_row1(&mut ctx, cap());
+            let r = handler.handle(&ctx).await.unwrap();
+            if covered {
+                assert_eq!(
+                    r.status, STATUS_OK,
+                    "control: a covering caller fast-forwards"
+                );
+                assert_eq!(li.get(&head_path), Some(v2), "control: head moved to v2");
+            } else {
+                assert_capability_denied(&r, "fast-forward by a caller who may not put data/foo");
+                assert_eq!(li.get(&head_path), Some(v1), "fast-forward moved head");
+                assert_eq!(
+                    bound_at(&li, "data/foo"),
+                    before,
+                    "fast-forward wrote data/foo"
+                );
+            }
+        }
+    }
+
+    /// G-20c-1 item 3, the other two binding roads (§9.5's table): cherry-pick
+    /// and revert. Same caller, same answer, `data/foo` unmoved.
+    #[tokio::test]
+    async fn a_cherry_pick_or_revert_into_a_path_the_caller_may_not_put_writes_nothing() {
+        let pid = test_peer_id();
+        for op in ["cherry-pick", "revert"] {
+            let (store, li) = make_stores();
+            let handler = make_handler(store.clone(), li.clone());
+            put_entity(store.as_ref(), li.as_ref(), "data/foo", "original");
+            handler
+                .handle(&owner_ctx("commit", make_params("data/", vec![])))
+                .await
+                .unwrap();
+            put_entity(store.as_ref(), li.as_ref(), "data/foo", "changed");
+            let r2 = handler
+                .handle(&owner_ctx("commit", make_params("data/", vec![])))
+                .await
+                .unwrap();
+            let v2 = extract_version_hash(&r2.result);
+            put_entity(store.as_ref(), li.as_ref(), "data/foo", "later");
+            handler
+                .handle(&owner_ctx("commit", make_params("data/", vec![])))
+                .await
+                .unwrap();
+            let before = bound_at(&li, "data/foo");
+            let params = Entity::new(
+                &format!("system/revision/{op}-params"),
+                entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                    (entity_ecf::text("prefix"), entity_ecf::text("data/")),
+                    (
+                        entity_ecf::text("version"),
+                        entity_ecf::Value::Bytes(v2.to_bytes().to_vec()),
+                    ),
+                ])),
+            )
+            .unwrap();
+            let mut ctx = make_ctx(op, params);
+            arm_row1(&mut ctx, row1_cap(&[&format!("/{pid}/other/*")]));
+            let r = handler.handle(&ctx).await.unwrap();
+            assert_capability_denied(&r, &format!("{op} by a caller who may not put data/foo"));
+            assert_eq!(bound_at(&li, "data/foo"), before, "{op} wrote data/foo");
+        }
+    }
+
     /// ⛔ K-34: a path whose strategy names a merge handler is DELEGATED (§5.3):
     /// `EXECUTE app/merge/test merge` with `{base, local, remote}`, and the
     /// handler's entity is what the path merges to — no conflict. It was a
@@ -7942,9 +8282,12 @@ mod tests {
                 merged.content_hash,
             ));
             if as_caller {
-                ctx.principal_capability = Some(k34_cap(&["system/revision", "app/merge/test"]));
-            } else {
-                ctx.peer_root = true;
+                // §9.5: the caller's capability also covers the bindings the
+                // merge writes, under `system/tree`.
+                arm_row1(
+                    &mut ctx,
+                    k34_cap(&["system/revision", "app/merge/test", "system/tree"]),
+                );
             }
             let r = handler.handle(&ctx).await.unwrap();
             assert_eq!(r.status, STATUS_OK, "as_caller={as_caller}");
@@ -7999,7 +8342,7 @@ mod tests {
         for (label, principal) in [
             (
                 "caller without the merge handler",
-                Some(k34_cap(&["system/revision"])),
+                Some(k34_cap(&["system/revision", "system/tree"])),
             ),
             ("no caller (row 2)", None),
         ] {
@@ -8015,14 +8358,34 @@ mod tests {
                 merged.clone(),
                 merged.content_hash,
             ));
-            ctx.principal_capability = principal;
+            let row2 = principal.is_none();
+            match principal {
+                Some(p) => arm_row1(&mut ctx, p),
+                None => ctx.peer_root = false,
+            }
             let r = handler.handle(&ctx).await.unwrap();
-            assert_eq!(r.status, STATUS_OK, "{label}");
-            assert_eq!(
-                h7_status(&r),
-                "merged_with_conflicts",
-                "{label}: f stays a conflict"
-            );
+            if row2 {
+                // §9.5 + §6.3: a merge serving no caller has no authority for
+                // its binding writes (*"if authority is null … DENY"*), so it
+                // binds nothing — before G-20c-1 it bound them unchecked.
+                assert_eq!(
+                    (
+                        r.status,
+                        entity_handler::decode_error_entity(&r.result)
+                            .and_then(|(c, _)| c)
+                            .as_deref()
+                    ),
+                    (403, Some("capability_denied")),
+                    "{label}: a merge with no caller writes no binding"
+                );
+            } else {
+                assert_eq!(r.status, STATUS_OK, "{label}");
+                assert_eq!(
+                    h7_status(&r),
+                    "merged_with_conflicts",
+                    "{label}: f stays a conflict"
+                );
+            }
             assert!(
                 seen.calls.lock().unwrap().is_empty(),
                 "{label}: the merge handler was dispatched without the caller's authority"
@@ -8084,7 +8447,8 @@ mod tests {
         for (k, v) in rule {
             extra.push((*k, entity_ecf::text(*v)));
         }
-        make_ctx("pull", make_params("data/", extra))
+        // The owner, as `h7_merge_ctx`.
+        owner_ctx("pull", make_params("data/", extra))
     }
 
     /// `REV-PER-CALL-REJECTS` on `pull` (§3c.3 item 4): *"before anything is

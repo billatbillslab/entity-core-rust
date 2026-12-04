@@ -316,13 +316,13 @@ async fn dispatch(
             handle_unsubscribe(state, request_id, sub_id)
         }
 
-        // Phase 1.x — the wire format is in place; SDK dispatch is TODO.
-        // Returning a typed error keeps the proxy's `proxy_method!` happy
-        // (it expects Response::<Op> { result: Result<_, WireError> }).
-        Request::PutCas { request_id, .. } => Response::PutCas {
+        Request::PutCas {
             request_id,
-            result: Err(not_yet_wired("put_cas")),
-        },
+            peer_id,
+            path,
+            entity,
+            expected,
+        } => handle_put_cas(state, request_id, peer_id, path, entity, expected).await,
         Request::Execute {
             request_id,
             peer_id,
@@ -1299,6 +1299,96 @@ async fn handle_put(
             request_id,
             result: Err(WireError::from(e)),
         },
+    }
+}
+
+/// `PutCas`: the SDK's [`put_cas`](entity_sdk::PeerContext::put_cas), which
+/// sends `expected_hash` and lets the kernel check it under the write (core
+/// §3.9). **The zero hash is *expect absent*** — the wire field is not
+/// optional, and zero is the kernel's own spelling. It was `not_yet_wired`:
+/// the proxy sent `expected` and nothing executed it (`entity-browser-rust`
+/// B-178).
+///
+/// A refusal is the inner `Err(CasFailure)`. Its `actual` is read **after**
+/// the refusal, so it is what the path holds now — the re-read hint, not part
+/// of the check, which the kernel already made.
+async fn handle_put_cas(
+    state: Rc<RefCell<WorkerState>>,
+    request_id: RequestId,
+    peer_id: String,
+    path: String,
+    entity: WireEntity,
+    expected: WireHash,
+) -> Response {
+    let fail = |e: WireError| Response::PutCas {
+        request_id,
+        result: Err(e),
+    };
+    let sdk_entity = match entity_entity::Entity::try_from(entity) {
+        Ok(e) => e,
+        Err(e) => return fail(conversion_error("put_cas.entity", &e)),
+    };
+    let expected = match entity_hash::Hash::try_from(expected) {
+        Ok(h) => h,
+        Err(e) => return fail(conversion_error("put_cas.expected", &e)),
+    };
+    let fut = {
+        let st = state.borrow();
+        let Some(sdk) = st.sdk.as_ref() else {
+            return fail(sdk_not_initialized());
+        };
+        let Some(peer_ctx) = sdk.peer(&peer_id) else {
+            return fail(peer_not_found(&peer_id));
+        };
+        peer_ctx.put_cas(
+            path.clone(),
+            sdk_entity,
+            (!expected.is_zero()).then_some(expected),
+        )
+    };
+    match fut.await {
+        Ok((hash, entity_sdk::WriteOutcome::Committed)) => Response::PutCas {
+            request_id,
+            result: Ok(Ok(WireHash::from(hash))),
+        },
+        // As `handle_put`: the wire has no halted arm, so a halt is an error
+        // that says the binding landed.
+        Ok((hash, entity_sdk::WriteOutcome::Halted(cascade))) => {
+            fail(WireError::from(entity_sdk::SdkError::TreeError(format!(
+                "written as {hash}, and a consumer halted: {:?}",
+                cascade
+                    .consumers_halted
+                    .iter()
+                    .map(|h| h.consumer_name.as_str())
+                    .collect::<Vec<_>>()
+            ))))
+        }
+        Err(entity_sdk::SdkError::Conflict { .. }) => {
+            let now = {
+                let st = state.borrow();
+                st.sdk
+                    .as_ref()
+                    .and_then(|s| s.peer(&peer_id))
+                    .map(|p| p.get(&path))
+            };
+            let actual = match now {
+                Some(get) => match get.await {
+                    Ok(e) => e.map(|e| WireHash::from(e.content_hash)),
+                    Err(e) => return fail(WireError::from(e)),
+                },
+                None => return fail(peer_not_found(&peer_id)),
+            };
+            let kind = if actual.is_some() {
+                CasFailureKind::Mismatch
+            } else {
+                CasFailureKind::NotFound
+            };
+            Response::PutCas {
+                request_id,
+                result: Ok(Err(CasFailure { kind, actual })),
+            }
+        }
+        Err(e) => fail(WireError::from(e)),
     }
 }
 

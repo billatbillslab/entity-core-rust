@@ -191,6 +191,16 @@ struct SubscriptionEntry {
     snapshot_received: bool,
 }
 
+/// One covering subscription's view of a path ([`WorkerProxy::cache_slots`]).
+#[derive(Debug, Clone)]
+pub struct MirrorSlot {
+    /// This subscription's initial snapshot has arrived, so its mirror is
+    /// authoritative for the prefix: a path it does not hold is absent.
+    pub seeded: bool,
+    /// What this subscription's mirror holds at the path.
+    pub held: Option<WireEntity>,
+}
+
 /// Per-event delivery for [`WorkerProxy::observe_with_events`]. Shape
 /// mirrors the Direct-mode `entity_sdk::TreeChangeEvent` so consumer code
 /// looks the same on both arms.
@@ -1307,16 +1317,46 @@ impl<T: Transport> WorkerProxy<T> {
     ) -> Result<WireHash, ProxyError> {
         // Issue the put first. If it fails, no point waiting.
         let hash = self.put(peer_id, path.clone(), entity).await?;
+        self.wait_for_cache(&path, hash, timeout_ms).await
+    }
 
+    /// [`put_cas`](Self::put_cas), then [`put_and_wait_for_cache`](Self::put_and_wait_for_cache)'s
+    /// wait: a write bound on what was read (`entity-browser-rust` B-178) that a
+    /// caller can read back from the cache once it resolves. A refusal is the
+    /// inner `Err(CasFailure)` and waits for nothing — nothing was written.
+    pub async fn put_cas_and_wait_for_cache(
+        &self,
+        peer_id: String,
+        path: String,
+        entity: WireEntity,
+        expected: WireHash,
+        timeout_ms: u32,
+    ) -> Result<Result<WireHash, CasFailure>, ProxyError> {
+        match self
+            .put_cas(peer_id, path.clone(), entity, expected)
+            .await?
+        {
+            Ok(hash) => self.wait_for_cache(&path, hash, timeout_ms).await.map(Ok),
+            Err(refused) => Ok(Err(refused)),
+        }
+    }
+
+    /// Wait until the cache mirror at `path` holds `hash`, for a write that
+    /// already answered. A path no live subscription covers cannot be
+    /// observed, so it resolves at once (the caller should subscribe first).
+    async fn wait_for_cache(
+        &self,
+        path: &str,
+        hash: WireHash,
+        timeout_ms: u32,
+    ) -> Result<WireHash, ProxyError> {
         // Check if any active subscription's prefix covers this path.
         // If not, we have no way to observe cache updates for it — return
         // the put's hash and let the caller decide (the usual interpretation
         // is "caller should subscribe before relying on cache reflection").
         let covered = {
             let reg = self.subscriptions.borrow();
-            reg.entries
-                .values()
-                .any(|e| prefix_covers(&e.prefix, &path))
+            reg.entries.values().any(|e| prefix_covers(&e.prefix, path))
         };
         if !covered {
             return Ok(hash);
@@ -1328,7 +1368,7 @@ impl<T: Transport> WorkerProxy<T> {
         const POLL_INTERVAL_MS: u32 = 5;
         let max_polls = (timeout_ms / POLL_INTERVAL_MS).max(1);
         for _ in 0..max_polls {
-            if let Some(cached) = self.cache_get(&path) {
+            if let Some(cached) = self.cache_get(path) {
                 if cached.content_hash.0 == hash.0 {
                     return Ok(hash);
                 }
@@ -1338,14 +1378,14 @@ impl<T: Transport> WorkerProxy<T> {
 
         // One final check — the cache may have updated in the last poll
         // interval after our last read.
-        if let Some(cached) = self.cache_get(&path) {
+        if let Some(cached) = self.cache_get(path) {
             if cached.content_hash.0 == hash.0 {
                 return Ok(hash);
             }
         }
 
         Err(ProxyError::Transport(format!(
-            "put_and_wait_for_cache: timeout after {timeout_ms}ms; cache did not reflect new hash at {path}. \
+            "wait_for_cache: timeout after {timeout_ms}ms; cache did not reflect new hash at {path}. \
              A `put` succeeded but no matching `Event::Change` was observed within the timeout. \
              Either the worker is unhealthy, or no subscription's prefix covers this path."
         )))
@@ -1677,15 +1717,14 @@ impl<T: Transport + 'static> WorkerProxy<T> {
 ///   `entity_subscription::engine::pattern_matches(`
 ///       `wasm_worker_host::prefix_to_pattern(prefix), path)`
 ///
-/// Keep this byte-for-byte equivalent to those two functions. If either
-/// changes, change this. Inlined composition:
-///
-/// `prefix_to_pattern`: `"*"` or `".../*"` → unchanged; trailing `'/'`
-///   → append `"*"`; else → unchanged.
-/// `pattern_matches`: `"*"` → all; `pat.strip_suffix("/*")` = `stem`
-///   → `path.starts_with(stem) && path.len() > stem.len()` (note: NO
-///   path-segment-boundary requirement — `/a/b/*` matches `/a/bc`); else
-///   → `pattern == path` (exact).
+/// Keep this equivalent to those two functions. If either changes, change
+/// this. Composition: `prefix_to_pattern` (`"*"` or `".../*"` → unchanged;
+/// trailing `'/'` → append `"*"`; else → unchanged), then the engine's
+/// `pattern_matches`, which IS core §5.4's `matches_pattern` (SUBSCRIPTION
+/// §4.3) — so this calls it rather than restating it. ⛔ Both this and the
+/// engine once carried a copy with no segment boundary (`/a/b/*` matched
+/// `/a/bc`); the engine's delivered a sibling name's payload (G-20c-1), and a
+/// fix to one alone would make this claim coverage the worker never keeps.
 ///
 /// NOTE: this governs LIVE delivery only. The initial `Event::Snapshot`
 /// is built host-side from a raw `list_entities(prefix)` prefix scan,
@@ -1697,22 +1736,14 @@ impl<T: Transport + 'static> WorkerProxy<T> {
 /// `docs/SPEC-AMBIGUITIES.md` "worker snapshot/live mirror-population
 /// asymmetry".
 fn prefix_covers(prefix: &str, path: &str) -> bool {
-    if prefix == "*" {
-        return true;
-    }
-    // prefix_to_pattern then pattern_matches, fused. A wire prefix that
-    // already ends "/*" and one that ends "/" both become pattern ".../*"
-    // → same stem (the part before the trailing "/" or "/*").
-    let stem = prefix
-        .strip_suffix("/*")
-        .or_else(|| prefix.strip_suffix('/'));
-    match stem {
-        // Subtree pattern: starts_with(stem) AND strictly longer. No
-        // segment boundary — mirrors pattern_matches exactly.
-        Some(stem) => path.starts_with(stem) && path.len() > stem.len(),
-        // No trailing "/" or "/*" → exact pattern, literal equality.
-        None => path == prefix,
-    }
+    let pattern = if prefix == "*" || prefix.ends_with("/*") {
+        std::borrow::Cow::Borrowed(prefix)
+    } else if prefix.ends_with('/') {
+        std::borrow::Cow::Owned(format!("{prefix}*"))
+    } else {
+        std::borrow::Cow::Borrowed(prefix)
+    };
+    entity_capability::matches_pattern(path, &pattern)
 }
 
 impl<T: Transport> WorkerProxy<T> {
@@ -1739,6 +1770,26 @@ impl<T: Transport> WorkerProxy<T> {
             }
         }
         None
+    }
+
+    /// ⛔ **What every subscription covering `path` can say about it**, so a
+    /// caller can tell the four answers apart (`entity-browser-rust` `B-177`):
+    /// *here*; *absent* (a covering mirror has its snapshot and does not hold
+    /// it); *not seeded yet* (covering subscriptions exist and none has its
+    /// snapshot); *not covered* (an empty vec). [`Self::cache_get`] folds the
+    /// last three into one `None`, and *not seeded yet* is not absence: a writer
+    /// that took it for absence wrote a default over a record the snapshot was
+    /// about to deliver.
+    pub fn cache_slots(&self, path: &str) -> Vec<MirrorSlot> {
+        let reg = self.subscriptions.borrow();
+        reg.entries
+            .values()
+            .filter(|entry| prefix_covers(&entry.prefix, path))
+            .map(|entry| MirrorSlot {
+                seeded: entry.snapshot_received,
+                held: entry.mirror.get(path).cloned(),
+            })
+            .collect()
     }
 
     /// Synchronous prefix scan over the cache. Returns all `(path, entity)`

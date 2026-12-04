@@ -17,6 +17,8 @@ entity-peer = { path = "../../core/peer", default-features = false, features = [
 # Reused verbatim by the Direct-arm establisher — `negotiate`, `WebRtcParty`,
 # `WebRtcIo`, `pair_key`, `SessionId`, candidate types, `VerificationPolicy`.
 entity-signaling = { workspace = true }
+# `matches_pattern`: `prefix_covers` is the engine's matcher, core §5.4's.
+entity-capability = { workspace = true }
 # `EntityUri::is_peer_id` — the same anti-mismatch guard the Worker arm keeps.
 entity-entity = { workspace = true }
 # The `LiveEstablish` / `WebRtcIo` traits are `async_trait`.

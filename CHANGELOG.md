@@ -56,6 +56,9 @@ Each line links to the area that describes it. Every item there carries **Breaki
   ([Compute](#compute))
 - **Revision:** prefixes are absolute everywhere, and `/` now means every namespace this peer holds.
   ([Revision](#revision-tree-and-history))
+- **Revision:** `checkout`, `merge`, `cherry-pick` and `revert` check the caller's `put` on every path they
+  bind, before any write; a caller without it is `403 capability_denied` and nothing moves.
+  ([Revision](#revision-tree-and-history))
 - **Identity, quorum, attestation, signatures:** `system/signature` loses `algorithm`; `keep` is the one
   way to store a signature; many identity and quorum answers changed.
   ([Signatures and identity](#signatures-attestation-quorum-and-identity))
@@ -114,6 +117,12 @@ with `PeerError::ConnectionError`.
 ### Session and handshake
 
 #### Breaking
+
+- **An acceptor carries the reciprocal reentry grant's proof when it wields it** (`EXTENSION-SIGNALING`,
+  step 1 of two): the grant, the granter's signature over it and the granter identity ride in every request
+  it originates over that connection, instead of the grant's hash alone. A granter still resolves a grant
+  sent by reference. `RemoteEndpoint::set_originating_capability` takes the proof as a second argument.
+  **Breaking: yes** (trait signature).
 
 **Breaking: yes.** The connection handshake follows `ENTITY-CORE-PROTOCOL` §4.0–§4.7 as of 0.8.3.26 and
 later:
@@ -336,6 +345,19 @@ keeps its record. API:
   that we are its grantee. The target decides the rest. The executing handler's own grant still bounds all
   four dimensions.
 - The §6.5 reentry grant reads the capability its root names, never one chosen by type from `included`.
+
+#### Fixed
+
+- **A subscription pattern matches a subtree only on its segment boundary** (core §5.4, as
+  `EXTENSION-SUBSCRIPTION` §4.3 requires). `/P/secret/*` matched `/P/secretive/x` and delivered that entity
+  under a grant of `/P/secret/*` only. The subscription engine now uses the capability matcher itself, and so
+  do the SDK's watch filter and the Worker proxy's cache coverage, which had the same defect. A `/*/…`
+  pattern now matches across peers as a capability pattern does.
+- **A CAS `409 hash_mismatch` no longer names the hash bound at the path.** A caller that may only `put`
+  learned it from the message; one that may `get` asks for it.
+- **A handshake whose every candidate token is already revoked is refused** with `500 internal_error`
+  (`PeerError::NoUnrevokedCandidate`). After eight collisions the responder recorded, signed and delivered
+  the last candidate, which a revocation marker named.
 
 ### Signatures, attestation, quorum and identity
 
@@ -703,6 +725,12 @@ the published-root head, or the seed policy entry's install-once check.
   a snapshot. With neither prefix it binds relative paths in this peer's namespace (was `400 invalid_path`).
 - A snapshot with an unreadable interior trie node is refused, not diffed, merged or checked out over the
   part that read.
+- **The binding writes of `checkout`, `merge` (including fast-forward), `cherry-pick` and `revert` are
+  authorized by the caller's capability, path by path** (`EXTENSION-REVISION` §9.5). Every path the
+  operation would bind or unbind is checked with `put` under `system/tree`, with the handler's serve bound
+  as the ceiling, before the first write; one path denied is `403 capability_denied` and nothing is
+  written, head included. These writes were not checked at all. A merge that serves no caller and is not
+  the peer's own act binds nothing. The revision handler declares `max_scope` (tree `get`/`put` on `/*/*`).
 
 #### Added
 
@@ -818,7 +846,8 @@ None of these enums is `#[non_exhaustive]`, so an exhaustive `match` downstream 
   removed `InvalidNonce`, `InvalidSignature`, `MissingSignature`, `SignerMismatch`.
 - `entity_wire::WireError`: added `ClosedWrapper`, `NonCanonicalEcf`, `RootHashMismatch`,
   `UnsupportedContentHashFormat`.
-- `entity_peer::PeerError`: added `ConnectionBroken`, `NoOriginatingAuthority`, `NotAdmitted`, `Storage`.
+- `entity_peer::PeerError`: added `ConnectionBroken`, `NoOriginatingAuthority`, `NotAdmitted`,
+  `NoUnrevokedCandidate`, `Storage`.
 - `entity_store::StoreError`: added `Full`. `entity_store::CasError`: added `Refused`.
 - `entity_tree::TreeError`: added `Refused`.
 - `entity_content::VerifyError`: added `Unreadable`.
