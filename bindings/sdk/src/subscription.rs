@@ -876,13 +876,6 @@ impl PeerContext {
             // requires (spec §3.1).
             let mut included = std::collections::HashMap::new();
             included.insert(token_hash, token_entity);
-            let opts = ExecuteOptions {
-                resource: Some(ResourceTarget {
-                    targets: vec![pattern.clone()],
-                    exclude: vec![],
-                }),
-                ..Default::default()
-            };
             let local_identity = shared.identity_hash;
             // Present the peer's owner self-cap as the caller capability for
             // LOCAL subscriptions. The subscription handler's include_payload
@@ -899,9 +892,39 @@ impl PeerContext {
             // include_payload needs a remote-honored `tree:get` grant supplied
             // by the caller — the follow-helper capability path.
             let caller_cap = if remote_pid.is_none() {
-                Some(owner_cap)
+                Some(owner_cap.clone())
             } else {
                 None
+            };
+
+            // ⛔ **And it goes in `opts.capability`, not only in the propagated
+            // field, because §6.8 row 1 reads the PRINCIPAL (0.8.3.1).** The
+            // owner self-cap is precisely what §6.8 calls *"a standing
+            // capability a principal armed for this handler"* — the peer
+            // arming its own authority for a dispatch it is making on its own
+            // behalf. The propagated `caller_capability` beside it is
+            // attribution and stays for the history pathway; it is no longer
+            // what the §2.3 read-auth check consults.
+            //
+            // ⚠ **The field moved; the intent did not.** The paragraph above
+            // has always said the cap is presented *so the include_payload
+            // check passes* — before the row-1 unit that check read the
+            // attribution field, which is exactly the conflation §6.8 names.
+            // `l1_subscribe_with_payload_bundles_the_changed_entity` fails if
+            // this is dropped; `l1_subscribe_hashes_only_by_default` is the
+            // control that fails if presenting it authorizes more than the
+            // payload bundle.
+            let opts = ExecuteOptions {
+                resource: Some(ResourceTarget {
+                    targets: vec![pattern.clone()],
+                    exclude: vec![],
+                }),
+                capability: if remote_pid.is_none() {
+                    owner_cap.to_entity().ok()
+                } else {
+                    None
+                },
+                ..Default::default()
             };
             let execute_fn = entity_peer::connection::make_execute_fn(
                 shared.clone(),

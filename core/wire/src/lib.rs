@@ -12,6 +12,9 @@ use entity_hash::Hash;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+mod canonical;
+pub use canonical::require_canonical_ecf;
+
 /// Default maximum frame size: 16 MiB (spec recommendation).
 pub const DEFAULT_MAX_FRAME_SIZE: u32 = 16 * 1024 * 1024;
 
@@ -285,6 +288,19 @@ pub fn encode_envelope(envelope: &Envelope) -> Vec<u8> {
 /// are passed to `decode_entity` as their on-wire slice, preserving the
 /// sender's `data`-field encoding. See `decode_entity` for the rationale.
 pub fn decode_envelope(data: &[u8]) -> Result<Envelope, WireError> {
+    // ⭐ **The admission boundary** (`ENTITY-CORE-PROTOCOL` §1.11; ECF §9.2
+    // item 1; 0.8.2.27, 0.8.3.23). One total pass over the raw frame, before
+    // any field is interpreted, refusing every member of the non-canonical
+    // class at every position — including the envelope map's own keys, which
+    // the hand-rolled loop below never presents to `cbor_item_end` as a group.
+    //
+    // Installed HERE rather than at the four ingress call sites (TCP,
+    // http-live, http-connection, relay-forwarder) because every one of them
+    // reaches this function, and a check that has to be remembered four times
+    // is a check with three ways to go missing. See `canonical.rs` for the
+    // `invalid_request` / `non_canonical_ecf` split.
+    require_canonical_ecf(data)?;
+
     let (major, count, head_size) = parse_cbor_head(data, 0)?;
     if major != 5 {
         return Err(WireError::CborDecode(format!(
@@ -754,6 +770,27 @@ pub enum WireError {
     /// choice (this is never the `(a2)` truncated shape).
     #[error("CBOR tag (major type 6) at byte {offset}: tags are not part of ECF (ENTITY-CBOR-ENCODING §6.3)")]
     CborTag { offset: usize },
+
+    /// A frame that **decodes as CBOR and is not canonical ECF** in some way
+    /// other than a tag — `400 non_canonical_ecf` (`ENTITY-CORE-PROTOCOL`
+    /// §1.11, §4.7; `ENTITY-CBOR-ENCODING` §9.2; 0.8.2.27, 0.8.3.23).
+    ///
+    /// The members: a non-minimal integer argument, an indefinite length,
+    /// map keys out of §1.3 order, a duplicate map key, a non-shortest float.
+    /// [`WireError::CborTag`] is the sixth and keeps its own variant (see
+    /// `canonical.rs` for why).
+    ///
+    /// ⛔ **Separate from [`WireError::CborDecode`] for the reason `0.8.3.23`
+    /// pins:** these bytes decode, so *re-encode canonically* is the caller's
+    /// remedy and `invalid_request` would send them to fix a frame that is not
+    /// broken. §9's `CORE-PREADMISSION-REFUSAL-1` arm (a1) no longer says
+    /// non-canonical contents are `invalid_request`.
+    ///
+    /// `reason` is `&'static str` rather than a nested enum on purpose: it is a
+    /// diagnostic for a human reading a log, and the **code** — which is what a
+    /// peer observes — is the same for every member.
+    #[error("non-canonical ECF at byte {offset}: {reason}")]
+    NonCanonicalEcf { offset: usize, reason: &'static str },
 
     /// EOF arrived **part-way through a frame** — after at least one byte of
     /// the length prefix, or with fewer than `expected` payload bytes read.

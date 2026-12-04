@@ -4089,6 +4089,15 @@ mod tests {
             HandlerContext {
                 handler_grant: None,
                 caller_capability: None,
+                // §6.8 row 3: the peer invoking its own tree handler directly
+                // with no caller and no capability — the peer acting as tree
+                // owner, which takes no Level-2 check. This fixture is about
+                // the §3.4 root tracker, not about authorization, and this is
+                // the row that used to be reached through `authorize_path`'s
+                // `!is_external` early return.
+                principal_capability: None,
+                serve_bound: None,
+                peer_root: true,
                 execute,
                 params: params_entity,
                 pattern: qp("system/tree"),
@@ -10329,7 +10338,7 @@ mod tests {
                 protocols: vec!["entity-core/1.0".to_string()],
                 hash_formats: entity_protocol::default_advertised_hash_formats(fmt),
                 key_types: entity_protocol::default_advertised_key_types(),
-                timestamp: None,
+                timestamp: entity_protocol::hello_timestamp_now(),
             };
             entity_entity::Envelope::new(
                 entity_protocol::build_connect_execute(
@@ -10729,7 +10738,7 @@ mod tests {
                 protocols: vec!["entity-core/1.0".to_string()],
                 hash_formats: vec![],
                 key_types: vec![dialer.key_type().label().to_string()],
-                timestamp: None,
+                timestamp: entity_protocol::hello_timestamp_now(),
             };
             entity_entity::Envelope::new(
                 entity_protocol::build_connect_execute(
@@ -10888,7 +10897,7 @@ mod tests {
                 protocols: versions.iter().map(|s| s.to_string()).collect(),
                 hash_formats: vec![],
                 key_types: vec![dialer.key_type().label().to_string()],
-                timestamp: None,
+                timestamp: entity_protocol::hello_timestamp_now(),
             };
             entity_entity::Envelope::new(
                 entity_protocol::build_connect_execute(
@@ -12291,7 +12300,7 @@ mod tests {
             protocols: entity_protocol::default_advertised_protocols(),
             hash_formats: entity_protocol::default_advertised_hash_formats(fmt),
             key_types: entity_protocol::default_advertised_key_types(),
-            timestamp: None,
+            timestamp: entity_protocol::hello_timestamp_now(),
         };
         let hello_exec = entity_protocol::build_connect_execute(
             "silent-hello",
@@ -12341,6 +12350,69 @@ mod tests {
         .await;
         assert_eq!(baseline.peer_id, dialer.peer_id().as_str());
 
+        // --- ⭐ **1.15 ①: un-gate the acceptor's loop by pinging it once.**
+        //
+        // ⛔ **This step did not exist and the row passed without it.**
+        // `EXTENSION-NETWORK` 1.15 ① now forbids the accepting end to ping a
+        // *client-style initiator*: a ping is a request, and core §4.1 forbids
+        // an unsolicited request to an initiator that has not shown it reads
+        // inbound EXECUTEs — the request corrupts its next read. The
+        // counterpart below is precisely that: a raw socket half that
+        // handshakes and then reads nothing. So under 1.15 ① the acceptor is
+        // **right** not to probe it, and the row's old premise is withdrawn.
+        //
+        // The obligation §5.0 still imposes — the ACCEPTING end runs the loop
+        // and demotes a silent counterpart — is unchanged for a counterpart
+        // that has shown it serves inbound requests, and §5.0 names a
+        // `connect:ping` of the initiator's own as exactly that signal. So we
+        // send one, and then go silent. What this row measures is unchanged;
+        // what changed is that the counterpart now has to be the kind of peer
+        // the rule lets us probe.
+        //
+        // `is_gated_until_the_initiator_pings` is the other half: it holds the
+        // OLD shape — handshake, never ping — and asserts the acceptor does
+        // NOT demote. The two rows together are 1.15 ①: this one proves the
+        // gate opens, that one proves it was closed.
+        let ping_params = entity_entity::Entity::new(
+            "system/network/ping",
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                (
+                    entity_ecf::text("sequence"),
+                    entity_ecf::Value::Integer(1.into()),
+                ),
+                (
+                    entity_ecf::text("timestamp"),
+                    entity_ecf::Value::Integer(entity_protocol::hello_timestamp_now().into()),
+                ),
+            ])),
+        )
+        .expect("ping params");
+        let ping_exec = entity_protocol::build_connect_execute_at(
+            &format!("/{}/system/protocol/connect", server.peer_id()),
+            "silent-ping",
+            "ping",
+            &ping_params,
+        )
+        .expect("ping execute");
+        write_frame(
+            &mut client.writer,
+            &entity_wire::encode_envelope(&entity_entity::Envelope::new(ping_exec)),
+        )
+        .await
+        .expect("the initiator's own ping goes out");
+        let pong = read_frame(&mut client.reader, DEFAULT_MAX_FRAME_SIZE)
+            .await
+            .expect("and is answered — §5.0: every end answers every ping");
+        assert_eq!(
+            entity_protocol::parse_execute_response(
+                &entity_wire::decode_envelope(&pong).expect("decodes")
+            )
+            .expect("parses")
+            .status,
+            200,
+            "the pong confirms the un-gating signal was actually delivered"
+        );
+
         // --- And now we go silent, holding the socket. `client` stays in scope,
         //     so nothing closes; we simply never read again, so nothing answers.
         let d = wait_liveness_status(
@@ -12361,6 +12433,180 @@ mod tests {
 
         drop(client);
         serve.abort();
+    }
+
+    /// ⭐ **`EXTENSION-NETWORK` 1.15 ① `[MUST]` — the accepting end does NOT
+    /// ping a client-style initiator, and this is the row that proves the gate
+    /// is closed.**
+    ///
+    /// *"A ping is a request, and core forbids a responder to send an
+    /// unsolicited request to an initiator that has not indicated it accepts
+    /// inbound dispatch: such a client-style initiator does not read inbound
+    /// EXECUTEs, and the request corrupts its next read (§4.1)."* And the
+    /// consequence 1.15 ① states in terms: *"a core-only client that never
+    /// pings is never probed, and a silent one is detected only when the
+    /// transport fails."*
+    ///
+    /// ⛔ **The counterpart here is byte-for-byte the one
+    /// `a12_keepalive_runs_on_the_accepted_connection_too` uses, MINUS the
+    /// ping** — and that sibling asserts `disconnected`. So the pair is the
+    /// whole rule: identical inputs, opposite verdicts, and the single
+    /// difference is whether the initiator showed it serves inbound requests.
+    /// Neither row alone measures 1.15 ①: this one passes against a peer whose
+    /// keepalive is simply broken, and that one passes against a peer that
+    /// ignores the gate entirely.
+    ///
+    /// ⚠ **An absence is asserted, so the wait has to be long enough to be
+    /// evidence.** `max_missed = 2` at `interval_ms = 30` / `timeout_ms = 40`
+    /// puts the §5.4.1 detection bound at `3×30 + 2×40 = 170ms` and the
+    /// `disconnected` escalation at `210ms`; the row waits well past both, so
+    /// *"no demotion"* means the loop declined to ping rather than that the
+    /// clock had not caught up.
+    ///
+    /// **Mutation RUN:** making `may_originate_keepalive` return `true`
+    /// unconditionally — i.e. deleting the gate — reddens this row with
+    /// `disconnected` / `keepalive-miss`, which is precisely the false
+    /// demotion of a live client-style initiator that 1.15 ① exists to stop.
+    #[tokio::test]
+    async fn a12_the_acceptor_is_gated_until_the_initiator_pings() {
+        use entity_wire::{read_frame, write_frame, DEFAULT_MAX_FRAME_SIZE};
+        let _home_format_guard = HOME_FORMAT_TEST_LOCK.read().await;
+
+        let short = keepalive::KeepaliveConfig {
+            interval_ms: 30,
+            timeout_ms: 40,
+            max_missed: 2,
+            enabled: true,
+        };
+        let server = PeerBuilder::new()
+            .keypair(Keypair::from_seed([0x7au8; 32]))
+            .keepalive(short.clone())
+            .build()
+            .unwrap();
+        let server_shared = server.shared();
+        server.start_engines(&server_shared);
+
+        let (mut client, server_side) = crate::transport::memory_transport_pair();
+        let shared_for_task = server_shared.clone();
+        let serve = tokio::spawn(async move {
+            let _ = connection::handle_connection(server_side, shared_for_task).await;
+        });
+
+        let dialer = IdentityKeypair::from(Keypair::from_seed([0x7bu8; 32]));
+        let dialer_hash = dialer.peer_entity().unwrap().content_hash;
+        let fmt = entity_hash::HASH_ALGORITHM_SHA256;
+
+        let hello = entity_protocol::HelloData {
+            peer_id: dialer.peer_id().as_str().to_string(),
+            nonce: vec![13u8; 32],
+            protocols: entity_protocol::default_advertised_protocols(),
+            hash_formats: entity_protocol::default_advertised_hash_formats(fmt),
+            key_types: entity_protocol::default_advertised_key_types(),
+            timestamp: entity_protocol::hello_timestamp_now(),
+        };
+        let hello_exec = entity_protocol::build_connect_execute(
+            "gated-hello",
+            "hello",
+            &hello.to_entity().unwrap(),
+        )
+        .unwrap();
+        write_frame(
+            &mut client.writer,
+            &entity_wire::encode_envelope(&entity_entity::Envelope::new(hello_exec)),
+        )
+        .await
+        .expect("hello goes out");
+        let hello_resp = read_frame(&mut client.reader, DEFAULT_MAX_FRAME_SIZE)
+            .await
+            .expect("hello response");
+        let issued = entity_protocol::HelloData::from_entity(
+            &entity_protocol::parse_execute_response(
+                &entity_wire::decode_envelope(&hello_resp).expect("decodes"),
+            )
+            .expect("parses")
+            .result,
+        )
+        .expect("the response carries a hello")
+        .nonce;
+
+        let auth = entity_protocol::build_authenticate_envelope(&dialer, &issued, fmt)
+            .expect("authenticate");
+        write_frame(&mut client.writer, &entity_wire::encode_envelope(&auth))
+            .await
+            .expect("authenticate goes out");
+        let auth_resp = read_frame(&mut client.reader, DEFAULT_MAX_FRAME_SIZE)
+            .await
+            .expect("authenticate response");
+        assert_eq!(
+            entity_protocol::parse_execute_response(
+                &entity_wire::decode_envelope(&auth_resp).expect("decodes")
+            )
+            .expect("parses")
+            .status,
+            200,
+            "the handshake must COMPLETE — 1.15 ① gates the PING, not the connection"
+        );
+
+        // The acceptor wrote `connected` at handshake, as it does for any peer.
+        let _ = wait_liveness_status(
+            &server_shared,
+            &dialer_hash,
+            crate::peer_status::PEER_STATUS_CONNECTED,
+        )
+        .await;
+
+        // --- And now we go silent, having NEVER pinged. `client` stays in
+        //     scope so nothing closes; we never read, so nothing could answer
+        //     a ping even if one were sent. Under 1.15 ① none is.
+        let bound = short.disconnect_bound_ms();
+        tokio::time::sleep(std::time::Duration::from_millis(bound * 3)).await;
+
+        let now = liveness_status_of(&server_shared, &dialer_hash)
+            .expect("the acceptor still holds a status entity for us");
+        assert_eq!(
+            now.status,
+            crate::peer_status::PEER_STATUS_CONNECTED,
+            "1.15 ①: a client-style initiator that never pinged MUST NOT be \
+             probed, so it cannot be demoted for not answering — waited {}ms, \
+             which is 3x the {}ms §5.4.1 disconnect bound. Got reason {:?}",
+            bound * 3,
+            bound,
+            now.reason
+        );
+
+        drop(client);
+        serve.abort();
+    }
+
+    /// `EXTENSION-NETWORK` 1.15 ③ — the detection bound is
+    /// `(max_missed + 1) × interval_ms + max_missed × timeout_ms`, **150 s at
+    /// the defaults**, with `disconnected` one grace period later at 160 s.
+    ///
+    /// ⚠ **1.11–1.14 stated ≈ 100 s and this tree's doc comment repeated it.**
+    /// The old figure (`interval × max_missed + timeout`) under-counts twice:
+    /// suppression lets the first ping wait up to two intervals after the last
+    /// exchange, and each miss costs a sleep *plus* a `timeout_ms` wait. 1.15
+    /// restated the bound as §5.4's loop already computed it, so no behaviour
+    /// moved — only the number a consumer is told to rely on, which is
+    /// exactly the kind of claim that is wrong in prose and right in code
+    /// until someone checks.
+    #[test]
+    fn the_detection_bound_is_150s_at_defaults() {
+        let cfg = keepalive::KeepaliveConfig::default();
+        assert_eq!(cfg.interval_ms, 30_000);
+        assert_eq!(cfg.timeout_ms, 10_000);
+        assert_eq!(cfg.max_missed, 3);
+        assert_eq!(
+            cfg.detection_bound_ms(),
+            150_000,
+            "§5.4.1: (3+1)x30000 + 3x10000 = 150000. 100000 is the withdrawn \
+             1.11-1.14 figure"
+        );
+        assert_eq!(
+            cfg.disconnect_bound_ms(),
+            160_000,
+            "§5.4.1: `disconnected` follows one grace period later"
+        );
     }
 
     /// ⛔ **§5.0 `[MUST]` — a context-free DIALER answers the acceptor's ping, or

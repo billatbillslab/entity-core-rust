@@ -149,6 +149,11 @@ fn preadmission_disposition(e: &entity_wire::WireError) -> (u32, &'static str) {
         // like any other member"*, which is why it routes through this same
         // function and not through a private emission.
         entity_wire::WireError::CborTag { .. } => (STATUS_BAD_REQUEST, "non_canonical_ecf"),
+        // The rest of the same class — non-minimal integer, indefinite length,
+        // keys out of §1.3 order, duplicate key, non-shortest float (§1.11; ECF
+        // §9.2; 0.8.2.27, 0.8.3.23). The tag arm above was the only member this
+        // tree refused until 0.8.3.23; these have been required since 0.8.2.27.
+        entity_wire::WireError::NonCanonicalEcf { .. } => (STATUS_BAD_REQUEST, "non_canonical_ecf"),
         // §4.11's framing row, and the code is `invalid_request` **because the
         // bytes did not decode** — not merely because nothing else matched.
         // The neighbouring code `non_canonical_ecf` is the arm directly above:
@@ -700,22 +705,47 @@ pub async fn handle_connection(
                 // connection would take every unrelated in-flight request with
                 // it, and §5.2a's corollary contemplates a coded answer
                 // precisely so it need not.
-                if let entity_wire::WireError::IncludedKeyMismatch { .. } = e {
-                    // Root-only decode: the part of the envelope that is not in
-                    // question. Nothing but `request_id` is read from it —
-                    // `decode_envelope_root` says why at its own definition.
-                    let request_id = entity_wire::decode_envelope_root(&frame)
-                        .ok()
-                        .and_then(|root| {
-                            let value: ciborium::Value =
-                                ciborium::from_reader(root.data.as_slice()).ok()?;
-                            value.as_map()?.iter().find_map(|(k, v)| {
-                                (k.as_text() == Some("request_id"))
-                                    .then(|| v.as_text().map(String::from))
-                                    .flatten()
-                            })
+                // ⭐ **Recover the `request_id` for EVERY arm whose frame
+                // decoded, not just this one** (§4.11; §4.1).
+                //
+                // §4.11 allows an uncorrelated refusal only *"where the id is
+                // unavailable."* For the three arms whose bytes **do** decode
+                // — a mis-keyed `included` map, a CBOR tag, and the rest of
+                // the non-canonical class — the id is sitting in the root and
+                // is therefore available, so an uncorrelated answer is a
+                // choice rather than a necessity. A caller correlates by
+                // `request_id`; an uncorrelated refusal is invisible to it and
+                // it blocks to its own §6.11(c) deadline exactly as if we had
+                // dropped the frame. **That is the silent-drop defect
+                // `0.8.2.25` closed, re-entering through the correlation
+                // field** — measured here by
+                // `a_non_canonical_params_frame_is_refused_non_canonical_ecf`,
+                // which timed out against a peer that answered with an empty
+                // id.
+                //
+                // Root-only decode: the part of the envelope that is not in
+                // question. Nothing but `request_id` is read from it —
+                // `decode_envelope_root` says why at its own definition, and
+                // it deliberately does not run the canonical walk, so it still
+                // reads a frame this loop just refused as non-canonical.
+                // Genuinely undecodable bytes yield `""`, which is §4.11's
+                // best-effort uncorrelated frame and the behaviour below is
+                // unchanged for them.
+                let recovered_request_id = entity_wire::decode_envelope_root(&frame)
+                    .ok()
+                    .and_then(|root| {
+                        let value: ciborium::Value =
+                            ciborium::from_reader(root.data.as_slice()).ok()?;
+                        value.as_map()?.iter().find_map(|(k, v)| {
+                            (k.as_text() == Some("request_id"))
+                                .then(|| v.as_text().map(String::from))
+                                .flatten()
                         })
-                        .unwrap_or_default();
+                    })
+                    .unwrap_or_default();
+
+                if let entity_wire::WireError::IncludedKeyMismatch { .. } = e {
+                    let request_id = recovered_request_id;
                     tracing::warn!(
                         remote_peer = %remote_peer_id,
                         request_id = %request_id,
@@ -778,13 +808,23 @@ pub async fn handle_connection(
                 // `read_frame` arms above, which close because the stream there
                 // is genuinely desynchronized.
                 let (status, code) = preadmission_disposition(&e);
-                tracing::warn!(remote_peer = %remote_peer_id, error = %e, status, code, "refusing undecodable frame (§4.11 framing arm)");
-                send_preadmission_refusal(
-                    &resp_tx,
-                    "",
+                tracing::warn!(
+                    remote_peer = %remote_peer_id,
+                    request_id = %recovered_request_id,
+                    error = %e,
                     status,
                     code,
-                    &format!("frame is not a decodable ECF envelope: {e}"),
+                    "refusing frame at admission (§4.11)"
+                );
+                send_preadmission_refusal(
+                    &resp_tx,
+                    // Correlated when the frame decoded far enough to carry an
+                    // id — the non-canonical class always does — and `""`, the
+                    // best-effort uncorrelated frame, when it did not.
+                    &recovered_request_id,
+                    status,
+                    code,
+                    &format!("frame is not admissible ECF: {e}"),
                 );
                 continue;
             }
@@ -906,6 +946,43 @@ pub async fn handle_connection(
         // frame because the dispatch is spawned; `None` when reentry is disabled
         // for this connection, in which case no loop was spawned either.
         let reentry_activity = reentry_activity_handle.clone();
+
+        // ⭐ **1.15 ①'s trigger: the initiator pinged us, so it serves inbound
+        // requests on this connection and our loop may now probe it**
+        // (`EXTENSION-NETWORK` §5.0 — *"by core's inbound-dispatch signal, or
+        // by sending a `connect:ping` of its own, since every end that
+        // implements this extension serves pings"*).
+        //
+        // ⚠ **Only a `connect:ping` counts — read the operation, not the mere
+        // arrival of a frame.** An ordinary inbound EXECUTE proves the
+        // initiator *sends* requests, which every client does; the question is
+        // whether it *serves* them, and answering it from "we got a frame"
+        // would un-gate exactly the client-style initiators §4.1 protects.
+        //
+        // Set BEFORE the dispatch rather than after it, and deliberately: the
+        // fact being recorded is that the counterpart **sent** a ping, which is
+        // what demonstrates it runs a keepalive loop and therefore reads
+        // inbound EXECUTEs. Whether our own answer is a pong or a refusal says
+        // nothing about the counterpart.
+        if let Some(ep) = reentry_activity_handle.as_ref() {
+            if let Ok(fields) = entity_protocol::decode_execute_fields(&envelope.root.data) {
+                // ⚠ `strip_peer_prefix` over the normalized URI, **not**
+                // `extract_handler_path` alone. §4.3 permits both spellings and
+                // an established counterpart sends the FULLY QUALIFIED one
+                // (`/{pid}/system/protocol/connect`), which does not compare
+                // equal to the bare `CONNECT_PATH`. Measured the same way the
+                // dialer-side pong arm in `remote.rs` records: without the
+                // strip, this arm never fires and
+                // `a12_keepalive_runs_on_the_accepted_connection_too` never
+                // reaches `disconnected` — the gate stays shut forever and the
+                // accepted-side loop silently never pings anyone.
+                let bare =
+                    EntityUri::strip_peer_prefix(EntityUri::extract_handler_path(&fields.uri));
+                if fields.operation == "ping" && bare == entity_protocol::CONNECT_PATH {
+                    ep.note_initiator_serves_inbound();
+                }
+            }
+        }
         // Only the network feature reads it; without that feature there is no
         // observe-address responder to reflect anything.
         #[cfg(feature = "network")]
@@ -2383,8 +2460,15 @@ pub(crate) async fn dispatch_request(
     let handler_path_owned = EntityUri::qualify_path(bare_path, local_pid.as_str());
     let handler_path = handler_path_owned.as_str();
 
-    // Post-qualify validation: verify absolute path structure
-    if let Err(msg) = EntityUri::validate_absolute_path(handler_path) {
+    // Post-qualify validation: verify absolute path structure, then §1.5's
+    // form clause on the first segment (0.8.3.21 — *"a segment that decodes as
+    // a peer-id in a form §1.5 does not admit names no peer"*). Both are
+    // `400 invalid_path`; the second is a separate call only because the §1.5
+    // table lives in `entity-crypto`, which `entity-entity` cannot depend on
+    // without a cycle. See `entity_crypto::check_path_peer_id_form`.
+    if let Err(msg) = EntityUri::validate_absolute_path(handler_path)
+        .and_then(|()| entity_crypto::check_path_peer_id_form(handler_path))
+    {
         return build_error_response(
             &verified.request_id,
             STATUS_BAD_REQUEST,
@@ -2751,6 +2835,15 @@ pub(crate) async fn dispatch_request(
     );
 
     let mut builder = HandlerContext::builder(envelope.root.clone(), params)
+        // §6.8 row 1's PRINCIPAL and the attribution field are the same value
+        // on exactly this one dispatch kind, and different values on the other
+        // two — `make_execute_fn` propagates `caller_capability` unchanged down
+        // a sub-dispatch chain for history attribution, and a peer-root
+        // dispatch's capability is *"informational, not a security
+        // assertion"*. They are set separately here so that *"never a
+        // propagated one"* (§6.8 row 1) is a property of the producer rather
+        // than a rule each consumer has to re-derive from the dispatch kind.
+        .principal_capability(verified.capability.clone())
         .caller_capability(verified.capability)
         .pattern(resolved.pattern.clone())
         .suffix(resolved.suffix.clone())
@@ -2771,6 +2864,16 @@ pub(crate) async fn dispatch_request(
         builder = builder.session_peer_id(sp);
     }
     if let Some(g) = handler_grant {
+        // §6.3 `serve_bound` / `ctx.serve_bound` (0.8.3.2, 0.8.3.3): the
+        // manifest's `max_scope` when this handler declares one, else its own
+        // grant. Built here rather than at the access sites because only the
+        // dispatcher holds the manifest, and *"never absent"* is only true if
+        // the same place that proves the grant also publishes the bound — the
+        // refusal above guarantees `g` exists, so the bound does too.
+        builder = builder.serve_bound(entity_capability::ServeBound::from_manifest(
+            resolved.manifest.as_ref(),
+            &g,
+        ));
         builder = builder.handler_grant(g);
     }
     if let Some(rt) = resource_target {
@@ -5007,7 +5110,26 @@ pub fn make_execute_fn(
                 // case. (§6.8 empty grants stay valid — an empty `grants` array
                 // is a present grant that covers nothing, and it correctly denies
                 // here rather than being absent.)
-                if let Some(ref rt) = resource_target {
+                //
+                // ⛔ **And the check is UNCONDITIONAL, which is `RZ-2`.** This
+                // was `if let Some(rt) = resource_target { … }` — a dispatch
+                // naming no resource ran **no check of any dimension**, not
+                // even `handlers` and `operations`. §5.2's conditional is on
+                // the RESOURCE DIMENSION alone (*"when `resource` is present"*);
+                // `handlers`, `operations` and `peers` are unconditional, and
+                // `check_permission` already skips the resource dimension for a
+                // `None` target. Measured before the fix in
+                // `rz_level2_sub_dispatch_gap.rs`: both capabilities covering
+                // nothing, and the access authorized anyway — *"bounded by
+                // nothing"*, which is what this function's own comment had said
+                // in prose and routed as a design question.
+                //
+                // The control that says this is a real gate rather than a
+                // gate-shaped no-op is the resource row beside it: one field is
+                // the difference, and under the old code it was the difference
+                // between "checked against the deputy's grant" and "checked
+                // against nothing".
+                {
                     let target_peer = EntityUri::extract_peer(&qualified, local_pid.as_str());
                     let allowed = match ceiling {
                         // The peer dispatching in its own namespace as root.
@@ -5017,7 +5139,7 @@ pub fn make_execute_fn(
                                 &operation,
                                 &resolved.pattern,
                                 &target_peer,
-                                Some(rt),
+                                resource_target.as_ref(),
                                 grant,
                                 local_pid.as_str(),
                             )
@@ -5028,7 +5150,7 @@ pub fn make_execute_fn(
                         tracing::warn!(
                             handler_path = %qualified,
                             operation = %operation,
-                            targets = ?rt.targets,
+                            targets = ?resource_target.as_ref().map(|rt| &rt.targets),
                             "sub-dispatch denied: §5.2 resource dimension"
                         );
                         return Ok(entity_handler::HandlerResult::error(
@@ -5036,8 +5158,14 @@ pub fn make_execute_fn(
                             make_error_response_entity(
                                 "capability_denied",
                                 &format!(
-                                    "capability does not grant {} on {} for the requested resource",
-                                    operation, qualified
+                                    "capability does not grant {} on {}{}",
+                                    operation,
+                                    qualified,
+                                    if resource_target.is_some() {
+                                        " for the requested resource"
+                                    } else {
+                                        ""
+                                    }
                                 ),
                             ),
                         ));
@@ -5147,19 +5275,103 @@ pub fn make_execute_fn(
                 // (no capability constraints); capability_hash intentionally
                 // absent (this is sub-dispatch, not a fresh caller-attributable
                 // request).
+                // ⛔ **A locally-armed principal arrives with NO ENVELOPE, so
+                // the dispatcher owes its granter entity to the frame
+                // resolver.** PR-8 canonicalizes a capability's `resources`
+                // patterns against **its own granter's** namespace, and
+                // `resolve_granter_peer_id` resolves that from `included` and
+                // fails closed when it cannot — correctly, because guessing
+                // `local` is the V1' escalation. On the wire the granter rides
+                // in the envelope; a continuation's `dispatch_capability` has
+                // no envelope at all, so without this the standing principal
+                // every `0.8.3.1` row-1 check reads would be **unresolvable**
+                // and refuse every advance. This is the same shape as
+                // `ingest_envelope_signatures`: the consumer's contract names
+                // material, and something local has to produce it.
+                //
+                // Resolved from the content store, which is the authority for
+                // what a hash means here — not substituted with the local peer
+                // id, so a granter this peer has never seen still fails closed.
+                // ⛔ **`opts.capability` IS §6.8 row 1's standing principal on
+                // the local branch, and reading it only on the remote branch
+                // was `RZ-1`.** §6.8 names the two shapes a principal takes —
+                // *"the caller's verified capability … or a standing
+                // capability a principal armed for this handler (an
+                // installation grant; a continuation's `dispatch_capability`)"*
+                // — and `EXTENSION-CONTINUATION` 1.26 §3.6b says the advance's
+                // Level 2 is `check_caller_path` with `dispatch_capability` as
+                // that standing principal. This closure read the field at
+                // `outbound_sub_dispatch_authorized` and nowhere else, so a
+                // LOCAL advance exercised no principal at all: measured in
+                // `rz_level2_sub_dispatch_gap.rs` as a principal covering
+                // nothing passing against a ceiling covering everything.
+                //
+                // **Set, never inherited** — per-dispatch, like
+                // `reactive_trigger` and unlike `caller_capability`. A child
+                // armed with no standing capability has no principal, which is
+                // §6.8 row 2, not an inherited one.
+                //
+                // A decode failure logs and yields `None`, which **denies** at
+                // every row-1 site rather than widening — the access still has
+                // to find a principal it does not have.
+                let principal_token = opts.capability.as_ref().and_then(|cap_entity| {
+                    match entity_capability::CapabilityToken::from_entity(cap_entity) {
+                        Ok(t) => Some(t),
+                        Err(e) => {
+                            tracing::warn!(
+                                pattern = %resolved.pattern,
+                                operation = %operation,
+                                error = %e,
+                                "internal dispatch: opts.capability does not decode as a \
+                                 capability — this access has no §6.8 row-1 principal"
+                            );
+                            None
+                        }
+                    }
+                });
+
+                let mut child_included = included.clone();
+                if let Some(h) = principal_token
+                    .as_ref()
+                    .and_then(|t: &entity_capability::CapabilityToken| t.granter.as_single())
+                {
+                    if !child_included.contains_key(h) {
+                        if let Some(e) = shared.content_store.get(h) {
+                            child_included.insert(*h, e);
+                        }
+                    }
+                }
+
                 let mut builder = HandlerContext::builder(execute, params)
                     .pattern(resolved.pattern.clone())
                     .suffix(resolved.suffix.clone())
                     .request_id(request_id.clone())
                     .operation(operation.clone())
                     .execute_fn(child_execute_fn)
-                    .included(included.clone());
+                    .included(child_included);
                 if let Some(g) = child_handler_grant {
+                    // §6.3 `serve_bound` for the CHILD — its own manifest's
+                    // `max_scope`, else its own grant (0.8.3.2 / 0.8.3.3).
+                    // `resolved` is the child's resolution, so `max_scope` is
+                    // read off the handler that is about to run, never
+                    // inherited from the dispatcher.
+                    builder = builder.serve_bound(entity_capability::ServeBound::from_manifest(
+                        resolved.manifest.as_ref(),
+                        &g,
+                    ));
                     builder = builder.handler_grant(g);
                 }
                 if let Some(c) = parent_caller_capability.clone() {
                     builder = builder.caller_capability(c);
                 }
+                if let Some(t) = principal_token {
+                    builder = builder.principal_capability(t);
+                }
+                // §6.8's third row: a peer-root dispatch is the peer acting as
+                // tree owner and takes NO Level-2 check. The ceiling is the one
+                // place that distinguishes it from a handler's sub-dispatch, so
+                // the bit is read from there rather than re-derived.
+                builder = builder.peer_root(matches!(ceiling, DispatchCeiling::PeerRoot));
                 if let Some(rt) = resource_target {
                     builder = builder.resource_target(rt);
                 }

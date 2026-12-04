@@ -115,7 +115,9 @@ impl HttpConnection {
             protocols: vec!["entity-core/1.0".to_string()],
             hash_formats: local_hash_formats.clone(),
             key_types: entity_protocol::default_advertised_key_types(),
-            timestamp: None,
+            // §3.8 required member (0.8.3.22) — the http-live dial. See
+            // `HelloData::timestamp`.
+            timestamp: entity_protocol::hello_timestamp_now(),
         };
         let hello_entity = hello
             .to_entity()

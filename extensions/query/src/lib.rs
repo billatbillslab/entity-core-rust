@@ -497,14 +497,35 @@ impl QueryHandler {
     ///    table says the filter is *"applied to entities with paths"* there;
     ///    only **pathless** results are authorized by `type_scope` alone.
     ///
-    /// **The authority for 6b is the caller's capability and therefore EXTERNAL
-    /// dispatch only** — the same scope, for the same measured reason, as
-    /// `TreeHandler::authorize_path`: on an in-process sub-dispatch
-    /// `caller_capability` is propagated *for attribution* (`make_execute_fn`
-    /// says so at the site that writes it), so reading it as an authorization
-    /// input refuses legitimate traffic. That gate is new here and it is a
-    /// widening; it is stated because the previous code gated on the capability
-    /// being *present*, which is the shape that cost us five days at `tree:put`.
+    /// **The authority for 6b is §6.8 ROW 1, and the row is decided here
+    /// because every result this filter emits is one the caller asked for and
+    /// whose path reaches them** (`0.8.3.1`; ceiling `0.8.3.2`). §6.3's
+    /// listing-filter paragraph says so for the general case — *"when ANY
+    /// handler returns a multi-entry result whose entries are tree paths …
+    /// the authority is §6.8 row 1 … and the check is therefore
+    /// `check_caller_path`, never one `check_path_permission` call"* — and
+    /// §5.5.2 points `find` at that paragraph by name.
+    ///
+    /// So the discriminator is the **principal**, not the door:
+    ///
+    /// - peer-root → no check (§6.8 row 3);
+    /// - a principal is present → row 1, `check_caller_path`: the principal's
+    ///   capability **and** this handler's serve bound, both MUST pass;
+    /// - no principal → the enumeration serves nobody, which is row 2 — the
+    ///   executing handler's own grant, and only that.
+    ///
+    /// ⚠ **This replaced an `is_external` gate, and the change is the same one
+    /// `TreeHandler::authorize_path` made.** `is_external` was correct while
+    /// the only principal this tree could name was the wire caller's verified
+    /// capability; it names a strictly smaller set than *"an access that
+    /// exercises a principal's authority"* now that a standing capability can
+    /// arm one. Leaving it here would have been the half-swept state — a rule
+    /// promoted at one site and not swept at its restatements — and §6.3's
+    /// listing filter is explicitly a rule about **any** enumerating handler.
+    ///
+    /// The frame stays the literal `system/tree`: what is authorized is a tree
+    /// read, and that is true of the ceiling half as much as the principal
+    /// half.
     ///
     /// **6a is not gated, and that is deliberate.** `type_scope` is a
     /// *constraint* carried by `ctx.matching_grant` — the grant that authorized
@@ -522,32 +543,14 @@ impl QueryHandler {
         constraints: &QueryConstraints,
         ctx: &HandlerContext,
     ) -> Vec<QueryMatch> {
-        // Step 6b's authority. `None` = no path check: a peer-root or in-process
-        // dispatch, bounded by §5.2's `DispatchCeiling` rather than by this.
-        let path_authority = if ctx.is_external {
-            ctx.caller_capability.as_ref()
-        } else {
-            None
-        };
-
-        // The cap's own granter frame (PR-8). Fail CLOSED when it cannot be
-        // resolved (§1.11) — a frame we cannot compute is not a frame we may
-        // guess at, and §5.5.3 requires an out-of-scope entity to be
-        // indistinguishable from a non-existent one, so the answer is an empty
-        // result rather than an error.
-        let granter_peer_id = match path_authority {
-            Some(cap) => {
-                match entity_capability::resolve_granter_peer_id(
-                    &cap.granter,
-                    &self.local_peer_id,
-                    |h| ctx.included.get(h),
-                ) {
-                    Some(g) => Some(g),
-                    None => return Vec::new(),
-                }
-            }
-            None => None,
-        };
+        // Step 6b's row, decided once for this dispatch because every
+        // candidate below is the same KIND of access — see the doc comment.
+        // PR-8's granter frame is resolved inside `check_caller_path`, and it
+        // fails CLOSED there (§1.11): a frame we cannot compute is not one we
+        // may guess at, and §5.5.3 requires an out-of-scope entity to be
+        // indistinguishable from a non-existent one, so the answer is a
+        // dropped result rather than an error.
+        let serves_a_principal = ctx.principal_capability.is_some();
 
         candidates
             .into_iter()
@@ -572,55 +575,61 @@ impl QueryHandler {
                     // have a path, so a pathless one is dropped.
                     return constraints.scope == "content_store";
                 }
-                match (path_authority, granter_peer_id.as_deref()) {
-                    (Some(cap), Some(granter)) => entity_capability::check_path_permission(
+                // §6.8 row 3 — the peer acting as tree owner takes no check.
+                if ctx.peer_root {
+                    return true;
+                }
+                // ⛔ **The frame is the handler that OWNS the operation, never
+                // the handler running the check `[MUST]` (§6.3, 0.8.2.23 —
+                // K4/K5).** This line passed `ctx.pattern`, which is
+                // `system/query`: the running handler. What is being authorized
+                // is a **tree read** — `get` on a tree path — so the authority
+                // being spent is `system/tree`, and whether the caller reaches
+                // it through the query surface is their route, not a second
+                // grant they must separately hold.
+                //
+                // The frame runs UPSTREAM of every dimension, so a wrong one is
+                // indistinguishable from a broken matcher, and it was wrong in
+                // **both** directions here:
+                //
+                // - it **refused** a conformant caller — a capability split
+                //   `{system/query: find}` + `{system/tree: get}` had the `get`
+                //   grant discarded unread, because no grant naming
+                //   `system/tree` survives a `handlers` test against
+                //   `system/query`, and the surviving `{system/query: find}`
+                //   grant then fails `operations` on `get`. Every result was
+                //   dropped.
+                // - it **admitted** one it should not — a caller holding
+                //   `{handlers:[system/query], operations:[find, get],
+                //   resources:[/{p}/*]}` was authorized for tree reads through
+                //   this surface while holding no tree grant at all.
+                //
+                // `system/tree` is the literal every worked example in the
+                // corpus passes (`EXTENSION-QUERY` §5.5 step 6b's own
+                // pseudocode, `EXTENSION-HISTORY` §4.2, `EXTENSION-COMPUTE`
+                // §7.2, `EXTENSION-SUBSCRIPTION` §2.3) and the literal core-go
+                // passes at the same site (`ext/query/handler.go:605`). The
+                // other frame-bearing sites in this tree were already correct:
+                // `core/tree` passes `ctx.pattern` and is conformant because
+                // there owner **is** runner — which §6.3 names explicitly, so a
+                // literal here and `ctx.pattern` there are the same rule, not
+                // two.
+                let verdict = if serves_a_principal {
+                    ctx.check_caller_path(
                         "get",
                         &candidate.path,
-                        cap,
-                        // ⛔ **The frame is the handler that OWNS the operation,
-                        // never the handler running the check `[MUST]` (§6.3,
-                        // 0.8.2.23 — K4/K5).** This line passed `ctx.pattern`,
-                        // which is `system/query`: the running handler. What is
-                        // being authorized is a **tree read** — `get` on a tree
-                        // path — so the authority being spent is `system/tree`,
-                        // and whether the caller reaches it through the query
-                        // surface is their route, not a second grant they must
-                        // separately hold.
-                        //
-                        // The frame runs UPSTREAM of every dimension, so a wrong
-                        // one is indistinguishable from a broken matcher, and it
-                        // was wrong in **both** directions here:
-                        //
-                        // - it **refused** a conformant caller — a capability
-                        //   split `{system/query: find}` + `{system/tree: get}`
-                        //   had the `get` grant discarded unread, because no
-                        //   grant naming `system/tree` survives a `handlers`
-                        //   test against `system/query`, and the surviving
-                        //   `{system/query: find}` grant then fails `operations`
-                        //   on `get`. Every result was dropped.
-                        // - it **admitted** one it should not — a caller holding
-                        //   `{handlers:[system/query], operations:[find, get],
-                        //   resources:[/{p}/*]}` was authorized for tree reads
-                        //   through this surface while holding no tree grant at
-                        //   all.
-                        //
-                        // `system/tree` is the literal every worked example in
-                        // the corpus passes (`EXTENSION-QUERY` §5.5 step 6b's own
-                        // pseudocode, `EXTENSION-HISTORY` §4.2,
-                        // `EXTENSION-COMPUTE` §7.2, `EXTENSION-SUBSCRIPTION`
-                        // §2.3) and the literal core-go passes at the same site
-                        // (`ext/query/handler.go:605`). The other three
-                        // frame-bearing sites in this tree were already correct:
-                        // `core/tree` passes `ctx.pattern` and is conformant
-                        // because there owner **is** runner — which §6.3 names
-                        // explicitly, so a literal here and `ctx.pattern` there
-                        // are the same rule, not two.
                         "system/tree",
                         &self.local_peer_id,
-                        granter,
-                    ),
-                    _ => true,
-                }
+                    )
+                } else {
+                    ctx.check_own_behalf_path(
+                        "get",
+                        &candidate.path,
+                        "system/tree",
+                        &self.local_peer_id,
+                    )
+                };
+                verdict.is_ok()
             })
             .collect()
     }
@@ -822,6 +831,14 @@ mod tests {
         HandlerContext {
             handler_grant: None,
             caller_capability: None,
+            // §6.8 row 3: a bare fixture is the PEER invoking the handler
+            // directly — no caller, no capability — which takes no Level-2
+            // check. This is what step 6b's old `is_external` gate gave these
+            // fixtures implicitly. A fixture that wants row 1 uses
+            // `external_find_ctx`.
+            principal_capability: None,
+            serve_bound: None,
+            peer_root: true,
             execute: params.clone(),
             params,
             pattern: "test_peer/system/query".to_string(),
@@ -1239,9 +1256,26 @@ mod tests {
             delegation_caveats: None,
         });
         ctx.included.insert(granter_hash, granter_entity);
-        // §6.3's authority is the caller's VERIFIED capability, which
-        // `caller_capability` is on an inbound wire EXECUTE and nowhere else —
-        // see `filter_by_capability`.
+        // §6.8 row 1's PRINCIPAL is the caller's verified capability, which is
+        // what `caller_capability` is on an inbound wire EXECUTE and nowhere
+        // else — so the fixture sets the principal field too, and clears the
+        // peer-root row. The serve bound is the own-grant default (`/*/*`), so
+        // the ceiling admits everything and every row below measures the
+        // PRINCIPAL half, which is what they are for.
+        let own = entity_capability::CapabilityToken {
+            grants: entity_capability::default_handler_self_grant(),
+            granter: entity_capability::Granter::Single(entity_hash::Hash::zero()),
+            grantee: entity_hash::Hash::zero(),
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+        };
+        ctx.principal_capability = ctx.caller_capability.clone();
+        ctx.serve_bound = Some(entity_capability::ServeBound::for_handler(None, &own));
+        ctx.handler_grant = Some(own);
+        ctx.peer_root = false;
         ctx.is_external = true;
         ctx
     }
@@ -1845,6 +1879,14 @@ mod sqlite_handler_tests {
         HandlerContext {
             handler_grant: None,
             caller_capability: None,
+            // §6.8 row 3: a bare fixture is the PEER invoking the handler
+            // directly — no caller, no capability — which takes no Level-2
+            // check. This is what step 6b's old `is_external` gate gave these
+            // fixtures implicitly. A fixture that wants row 1 uses
+            // `external_find_ctx`.
+            principal_capability: None,
+            serve_bound: None,
+            peer_root: true,
             execute: params.clone(),
             params,
             pattern: "test_peer/system/query".to_string(),

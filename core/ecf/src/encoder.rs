@@ -145,6 +145,19 @@ fn encode_integer(output: &mut Vec<u8>, i: ciborium::value::Integer) {
 /// Encode a floating point number with shortest representation.
 ///
 /// Per ECF spec: use the shortest encoding that preserves the value.
+///
+/// **Public because the DECODE boundary needs this writer, not a second
+/// implementation of its rule** (`ENTITY-CBOR-ENCODING` §4.1 Rule 4 / Rule 4a;
+/// §9.2 item 1). `entity_wire`'s canonical walker detects a non-shortest float
+/// by re-encoding the decoded value through *this* function and comparing
+/// bytes — so the check cannot false-positive on anything our own encoder
+/// emits, and the shortest-float table (including Rule 4a's exact special
+/// values) stays in one place. A reimplementation in the decoder is a copy that
+/// drifts, and the drift is only visible cross-impl.
+pub fn encode_cbor_float(output: &mut Vec<u8>, f: f64) {
+    encode_float(output, f)
+}
+
 fn encode_float(output: &mut Vec<u8>, f: f64) {
     // Try half-precision (16-bit)
     if let Some(half_bits) = try_encode_half(f) {

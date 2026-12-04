@@ -279,6 +279,21 @@ impl SystemContentHandler {
     }
 
     fn handle_ingest(&self, ctx: &HandlerContext) -> HandlerResult {
+        // ⛔ **NOT §6.8 row 1, and deliberately left alone when the `0.8.3.1`
+        // ceiling landed.** The namespace selected here is an **entitlement**
+        // subject — *may this caller ingest into this namespace at all* — and
+        // the real caller-serving write is the downstream `system/tree:put`,
+        // which runs its own row-1 check with the tree handler's serve bound.
+        // Stacking a second ceiling here would bound the namespace gate by
+        // *this* handler's declared reach, which is not what §6.8 selects it
+        // against.
+        //
+        // One of the three shapes `entity-core-go`'s gate re-classification
+        // found (`ROUTING-2026-10-01-i` §2); the other two in this tree are
+        // `extensions/registry`'s `pin-bindings` gate and
+        // `core/peer/src/http_live/scope.rs`. **A shared helper cannot decide
+        // the row; the call site must.**
+        //
         // §6.3 path_required + §3.3's other two arms + §5.2's subject rule
         // (0.8.2.20) — see `handle_get`. The selected path is the namespace the
         // §6.4.2 bindings are written under, resolved once here and used below.

@@ -77,30 +77,75 @@ impl Handler for HistoryHandler {
 }
 
 impl HistoryHandler {
+    /// §6.8's row for ONE access, decided here: a tree path this handler
+    /// touches **for its caller**.
+    ///
+    /// Both of this handler's operations are caller-serving — `query` returns
+    /// the path's transitions to the caller and `rollback` writes the path on
+    /// their instruction — so the row is row 1 whenever a principal armed the
+    /// access, and row 2 (the handler's own grant, and only that) when none
+    /// did. The frame is the literal `system/tree` at both: the authority
+    /// being spent is a tree read or write, and reaching it through the
+    /// history surface is the caller's route, not a second grant they must
+    /// hold (§6.3's frame rule; `EXTENSION-HISTORY` §4.2 is one of its three
+    /// worked examples).
+    ///
+    /// ⚠ **Not a shared path-check helper in the sense go's gate caught** —
+    /// it is a two-operation handler whose two operations are the same row,
+    /// so the classification is a fact about this handler rather than a rule
+    /// applied by a helper. A third operation that touched a path on the
+    /// handler's own behalf would call `check_own_behalf_path` directly.
+    fn authorize_caller_tree_access(
+        &self,
+        ctx: &HandlerContext,
+        mapped_permission: &str,
+        path: &str,
+    ) -> Result<(), entity_handler::Row1Refusal> {
+        if ctx.peer_root {
+            return Ok(());
+        }
+        if ctx.principal_capability.is_some() {
+            ctx.check_caller_path(mapped_permission, path, "system/tree", &self.local_peer_id)
+        } else {
+            ctx.check_own_behalf_path(mapped_permission, path, "system/tree", &self.local_peer_id)
+        }
+    }
+
     fn handle_query(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         let params = decode_params(ctx)?;
 
         let raw_path = params.path;
         let path = self.canonicalize_path(&raw_path);
 
-        // Dual capability check: target path requires "get" access
-        if let Some(ref cap) = ctx.caller_capability {
-            if !entity_capability::check_permission(
-                "get",
-                &format!("/{}/system/tree", self.local_peer_id),
-                &self.local_peer_id,
-                Some(&entity_capability::ResourceTarget {
-                    targets: vec![path.clone()],
-                    exclude: vec![],
-                }),
-                cap,
-                &self.local_peer_id,
-            ) {
-                return Ok(HandlerResult::error(
-                    STATUS_FORBIDDEN,
-                    error_entity("access_denied", "insufficient capability for target path"),
-                ));
-            }
+        // ⛔ **§6.8 ROW 1: the caller named this path and its CONTENT reaches
+        // them, so the access exercises the caller's authority — the
+        // principal's capability AND this handler's serve bound, both MUST
+        // pass** (`0.8.3.1`, ceiling `0.8.3.2`; `EXTENSION-HISTORY` §4.2 is
+        // one of §6.3's three worked examples for the frame).
+        //
+        // Three things changed here and each was its own defect:
+        //
+        // 1. **It was `if let Some(cap)`** — a check wrapped in *"if we have
+        //    something to check with"*, which is the shape `0.8.3.17` closes:
+        //    an absent authority has no grants and DENIES. The row below is
+        //    now total.
+        // 2. **It called `check_permission`, the four-dimension DISPATCH
+        //    check.** §6.3's handler-level check consults three — `handlers`,
+        //    `operations`, `resources` — and the `peers` dimension belongs to
+        //    the dispatch boundary, which has already run. Re-asking it here
+        //    is not a stricter check, it is a different question.
+        // 3. **It omitted the ceiling.** A single call on the caller's
+        //    capability alone *"is not row 1"* in §6.3's words.
+        //
+        // No principal → the access serves nobody, which is row 2: the
+        // executing handler's own grant, and only that. Frame is the literal
+        // `system/tree` because what is authorized is a TREE read reached
+        // through the history surface (§6.3's frame rule, 0.8.2.23).
+        if let Err(refusal) = self.authorize_caller_tree_access(ctx, "get", &path) {
+            return Ok(HandlerResult::error(
+                STATUS_FORBIDDEN,
+                error_entity("access_denied", refusal.message()),
+            ));
         }
 
         let head_pointer_path = format!("/{}/system/history/head{}", self.local_peer_id, path);
@@ -189,24 +234,15 @@ impl HistoryHandler {
         let path = self.canonicalize_path(&raw_path);
         let target_hash = params.target_hash;
 
-        // Dual capability check: rollback requires "put" access to target path
-        if let Some(ref cap) = ctx.caller_capability {
-            if !entity_capability::check_permission(
-                "put",
-                &format!("/{}/system/tree", self.local_peer_id),
-                &self.local_peer_id,
-                Some(&entity_capability::ResourceTarget {
-                    targets: vec![path.clone()],
-                    exclude: vec![],
-                }),
-                cap,
-                &self.local_peer_id,
-            ) {
-                return Ok(HandlerResult::error(
-                    STATUS_FORBIDDEN,
-                    error_entity("access_denied", "insufficient capability for target path"),
-                ));
-            }
+        // §6.8 row 1, same reasoning as `handle_query` — see
+        // `authorize_caller_tree_access`. `rollback` WRITES the target path on
+        // the caller's behalf, so the mapped permission is `put`; §6.7 is
+        // act-neutral and the rule is the same for both verbs.
+        if let Err(refusal) = self.authorize_caller_tree_access(ctx, "put", &path) {
+            return Ok(HandlerResult::error(
+                STATUS_FORBIDDEN,
+                error_entity("access_denied", refusal.message()),
+            ));
         }
 
         // Validate target_hash is in the path's history
@@ -511,8 +547,21 @@ mod tests {
     use super::*;
     use entity_store::{MemoryContentStore, MemoryLocationIndex};
 
+    /// ⚠ **MUST decode as a peer-id.** This was
+    /// `"TestPeerABCDEFGH123456789ABCDEFGHJKLMNPQRSTUVW"` — Base58-shaped and
+    /// not a peer id — which is the same fixture class that cost a whole
+    /// suite the day `0.8.2.29` landed. §6.8 row 1 resolves the principal's
+    /// granter to a peer id (PR-8) and fails closed when it cannot, so the
+    /// authorization rows below need a real one.
+    fn local_peer_entity() -> Entity {
+        entity_crypto::peer_entity_from_components(&[0x11u8; 32]).expect("peer entity")
+    }
+
     fn test_peer_id() -> String {
-        "TestPeerABCDEFGH123456789ABCDEFGHJKLMNPQRSTUVW".to_string()
+        entity_types::PeerData::from_entity(&local_peer_entity())
+            .expect("peer data")
+            .canonical_peer_id()
+            .expect("canonical peer id")
     }
 
     fn make_handler() -> HistoryHandler {
@@ -530,6 +579,14 @@ mod tests {
         HandlerContext {
             handler_grant: None,
             caller_capability: None,
+            // §6.8 row 3: a bare fixture is the PEER invoking the handler
+            // directly with no caller and no capability, which takes no
+            // Level-2 check. These rows are about transition recording and
+            // rollback mechanics, not authorization; the authorization rows
+            // arm a principal.
+            principal_capability: None,
+            serve_bound: None,
+            peer_root: true,
             execute,
             params,
             pattern: handler.qualified_pattern.clone(),
@@ -621,6 +678,159 @@ mod tests {
         let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(fields));
         let entity = Entity::new(entity_types::TYPE_HISTORY_TRANSITION, data).unwrap();
         handler.content_store.put(entity).unwrap()
+    }
+
+    /// ⛔ **§6.8 ROW 1 at this handler's two access sites `[MUST]`**
+    /// (`0.8.3.1`, ceiling `0.8.3.2`; `EXTENSION-HISTORY` §4.2 is one of
+    /// §6.3's three worked examples for the frame).
+    ///
+    /// `query` returns a path's transitions to the caller and `rollback`
+    /// writes the path on their instruction, so both exercise the CALLER's
+    /// authority over a **tree** path reached through the history surface.
+    /// Three things this file could not see before:
+    ///
+    /// 1. **The check was `if let Some(cap)`** — absent authority skipped the
+    ///    check instead of denying (`0.8.3.17`). Row (a) is that: a dispatch
+    ///    that is not peer-root and carries no principal is refused.
+    /// 2. **It called `check_permission`**, the four-dimension dispatch check,
+    ///    where §6.3's handler-level check consults three.
+    /// 3. **It omitted the ceiling.** Row (c) is the ceiling half, and it is
+    ///    the one no other row in this file can reach: under the own-grant
+    ///    default the bound admits everything and the principal decides alone.
+    #[tokio::test]
+    async fn history_authorizes_the_tree_path_against_the_caller_and_the_serve_bound() {
+        let handler = make_handler();
+        let peer = test_peer_id();
+        let query_params = |path: &str| {
+            let d = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
+                entity_ecf::text("path"),
+                entity_ecf::text(path),
+            )]));
+            Entity::new(entity_types::TYPE_HISTORY_QUERY_PARAMS, d).unwrap()
+        };
+        let granter = local_peer_entity();
+        let granter_hash = granter.content_hash;
+        let own = entity_capability::CapabilityToken {
+            grants: entity_capability::default_handler_self_grant(),
+            granter: entity_capability::Granter::Single(granter_hash),
+            grantee: Hash::zero(),
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+        };
+        let cap = |resources: Vec<String>| entity_capability::CapabilityToken {
+            grants: vec![entity_capability::GrantEntry {
+                handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
+                resources: entity_capability::PathScope::new(resources),
+                operations: entity_capability::IdScope::new(vec!["get".into()]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            }],
+            ..own.clone()
+        };
+        // A wire caller: principal + ceiling armed together, the way the
+        // dispatcher arms them.
+        let wire = |path: &str, principal, bound| {
+            let mut ctx = make_ctx(&handler, "query", query_params(path));
+            ctx.peer_root = false;
+            ctx.is_external = true;
+            ctx.included.insert(granter_hash, granter.clone());
+            ctx.handler_grant = Some(own.clone());
+            ctx.principal_capability = principal;
+            ctx.serve_bound = Some(bound);
+            ctx
+        };
+        let wide_bound = entity_capability::ServeBound::for_handler(None, &own);
+        let app_only = entity_capability::ServeBound::for_handler(
+            Some(cap(vec![format!("/{}/app/*", peer)]).grants),
+            &own,
+        );
+
+        // (a) NO PRINCIPAL is §6.8 **row 2**, not a skipped check: the access
+        // serves nobody, so the authority is *the executing handler's own
+        // grant, and only that*. Measured with a NARROW own grant, because
+        // the bootstrap default is `/*/*` and under it row 2 and the old
+        // `if let Some(cap)` fail-open are indistinguishable — which is
+        // exactly the pair of readings a wide default hides.
+        let narrow_own = entity_capability::CapabilityToken {
+            grants: cap(vec![format!("/{}/app/*", peer)]).grants,
+            ..own.clone()
+        };
+        let mut a = wire("other/doc", None, wide_bound.clone());
+        a.handler_grant = Some(narrow_own.clone());
+        assert_eq!(
+            handler.handle(&a).await.unwrap().status,
+            STATUS_FORBIDDEN,
+            "row 2 binds: the handler's own grant does not cover \
+             /{peer}/other/doc. Under the old `if let Some(cap)` this was \
+             unchecked — an absent authority is not an absent question \
+             (§6.3; 0.8.3.17)"
+        );
+        let mut a_ok = wire("app/doc", None, wide_bound.clone());
+        a_ok.handler_grant = Some(narrow_own);
+        assert_eq!(
+            handler.handle(&a_ok).await.unwrap().status,
+            200,
+            "CONTROL: inside its own grant the same own-behalf access is served"
+        );
+        let mut a_none = wire("app/doc", None, wide_bound.clone());
+        a_none.handler_grant = None;
+        assert_eq!(
+            handler.handle(&a_none).await.unwrap().status,
+            STATUS_FORBIDDEN,
+            "and row 2 with NO own grant denies — 0.8.3.13 refuses the \
+             dispatch before this is reachable in production, so this is the \
+             fail-closed floor under it"
+        );
+
+        // (b) the principal half: covered path serves, uncovered refuses.
+        let covered = wire(
+            "app/doc",
+            Some(cap(vec![format!("/{}/app/*", peer)])),
+            wide_bound.clone(),
+        );
+        assert_eq!(
+            handler.handle(&covered).await.unwrap().status,
+            200,
+            "CONTROL: a caller whose capability covers the tree path is served \
+             — without this every row here is satisfied by a handler that \
+             refuses everything"
+        );
+        let uncovered = wire(
+            "other/doc",
+            Some(cap(vec![format!("/{}/app/*", peer)])),
+            wide_bound,
+        );
+        assert_eq!(
+            handler.handle(&uncovered).await.unwrap().status,
+            STATUS_FORBIDDEN,
+            "the principal half: the caller's capability does not cover \
+             /{peer}/other/doc"
+        );
+
+        // (c) the CEILING half — the row no other test in this file can see.
+        let over_bound = wire(
+            "other/doc",
+            Some(cap(vec!["/*/*".to_string()])),
+            app_only.clone(),
+        );
+        assert_eq!(
+            handler.handle(&over_bound).await.unwrap().status,
+            STATUS_FORBIDDEN,
+            "the caller covers the path and the SERVE BOUND does not — *Both \
+             MUST pass*. A peer that checks only the caller's capability \
+             answers 200 here"
+        );
+        let in_bound = wire("app/doc", Some(cap(vec!["/*/*".to_string()])), app_only);
+        assert_eq!(
+            handler.handle(&in_bound).await.unwrap().status,
+            200,
+            "CONTROL: inside the declared bound the same caller is served, so \
+             the row above is not a ceiling that refuses everything"
+        );
     }
 
     #[tokio::test]

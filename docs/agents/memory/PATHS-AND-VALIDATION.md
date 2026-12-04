@@ -128,3 +128,55 @@ from here.** Memory is where a finding waits while it is still only prose.
   short id, a non-Base58 id, a whole suite on the wrong path shape) wearing one error, and
   2026-10-01's were a single fact wearing 18 unrelated test names. **Neither churn was the
   finding; in both cases the finding was what the churn revealed.**
+
+- ⚠ **Under `0.8.3.21` a fabricated placeholder peer-id is no longer a peer-id
+  anywhere — and the failure it produces is a DENY that names the wrong
+  subsystem.** *(Candidate: 2026-10-02. `entity-core-go` warned the cohort first
+  — `ROUTING-2026-10-02-d` §2 — and they were right.)*
+
+  §1.5 now admits one `hash_type` per `key_type`, so a hand-typed 46-char Base58
+  string fails at the dispatch, path and scope-readability gates. **The breakage
+  does not say "peer-id" anywhere.** Ours surfaced as *"a granter-local resource
+  must cover the GRANTER's own namespace"* — a capability-frame message, in a
+  test about resource frames, caused entirely by `REMOTE_GRANTER` being
+  `"2KRemoteGranterBase58xxxxxxxxxxxxxxxxxxxxxxxxx"`. `entity-core-py` had 26 such
+  tests break and reports the same misattribution (*"no mention of peer-ids
+  anywhere"*). **Budget for the misattribution, not just the edit.**
+
+  Two consequences that are easy to miss:
+
+  - **A fixture id cannot be made by mutating a real one.** Appending or changing
+    a character changes the decoded `(key_type, hash_type)` pair. Derive:
+    `PeerId::from_public_key(&[seed; 32])`.
+  - ⚠ **Every canonical Ed25519 peer-id is exactly 46 characters**, so §5.4's
+    *"46 is a **minimum**"* floor-not-equality rule **cannot be witnessed with an
+    Ed25519 fixture at all** — it needs a non-Ed25519 `key_type` (we have Ed448
+    and the `0xFE` experimental-test allocation; neither currently drives it, and
+    that is a gap at this seat). *(py's finding, `ROUTING-2026-10-02-a` §4.3.)*
+
+- ⛔ **§5.2's id-scope prohibition list is NOT a description of §5.4's wildcard
+  set, and reading it as one is F40 run backwards.** *(Candidate: 2026-10-02,
+  building Tranche A.)*
+
+  §5.2 says id-scope *"MUST NOT apply the §5.4 path transforms: no leading-`/`
+  universal-scope reading, **no `/*/` interior peer-wildcard**, no
+  peer-relative→`/{local}/…` qualification."* Read while writing a **path**-scope
+  table that enumeration parses as *what the wildcard space is*, and §5.4's own
+  `matches_pattern` — which **does** define the interior peer-wildcard, recursing
+  on the sub-path — is 1,400 lines away in the same document.
+
+  Four Tranche A cells were written on the wrong reading; the implementation was
+  right and the cells went red. **F40 is applying the path matcher to an id
+  scope; this is applying the id scope's prohibitions to the path matcher**, and
+  it fails **CLOSED** (under-grant), which is why no existing row would ever have
+  caught it. A seat making this mistake in an *implementation* rather than a test
+  narrows every grant silently.
+
+  **Enforcement:** the path matcher's behaviour is `matches_pattern`'s own
+  pseudocode (§5.4) and nothing else — **read it, do not infer it from a
+  prohibition stated about a different scope type**. The measured facts, which
+  are worth keeping because two of them are counter-intuitive: a bare `*` in a
+  **path** scope canonicalizes to `/{local}/*` and is **peer-scoped, not
+  universal**; a bare `*` in an **id** scope **is** universal, because the id
+  matcher never canonicalizes; `/*/x` consumes **exactly one** segment and is not
+  a prefix. Routed for an editorial fix as `RZ-H`.

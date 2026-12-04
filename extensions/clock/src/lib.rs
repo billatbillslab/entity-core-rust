@@ -753,6 +753,12 @@ mod tests {
         HandlerContext {
             handler_grant: None,
             caller_capability: None,
+            // Row-1 defaults for a hand-built context: no principal and no
+            // ceiling, which DENIES at every §6.8 row-1 site. A fixture that
+            // needs row 1 to pass arms both, the way the dispatcher does.
+            principal_capability: None,
+            serve_bound: None,
+            peer_root: false,
             execute,
             params,
             pattern: format!("/{}/system/clock", test_peer_id()),

@@ -319,24 +319,39 @@ impl SubscriptionHandler {
         // surface as a direct tree:get, just enforced server-side before push.
         // 403 payload_unauthorized when missing. Caller with subscribe-but-not-
         // get still receives lean hashes-only deliveries by omitting the flag.
+        //
+        // ⛔ **§6.3 names this check as a worked example of ROW 1, and says in
+        // as many words that the caller's capability alone is half of it**
+        // (`0.8.3.1`): *"`EXTENSION-SUBSCRIPTION` §2.3 already states this rule
+        // in the imperative … It is quoted here for its FRAME, which is
+        // correct. That read serves the caller's request, so its AUTHORITY is
+        // §6.8 row 1 and its check is `check_caller_path` — the caller's
+        // capability alone is half of it."* So the ceiling joins the principal
+        // here, and the frame stays the literal `system/tree`.
+        //
+        // ⚠ **No row-2 fallback at this site, deliberately, and it is the one
+        // place in this unit where that is the right answer.** Everywhere else
+        // an absent principal means *the access serves nobody* and falls to the
+        // handler's own grant. Here the thing being authorized is not a path
+        // the handler decided to touch — it is a **request field the caller
+        // set**, asking the server to bundle content it will push later. An
+        // access with no principal cannot satisfy a precondition stated about
+        // a principal, so it refuses, which is also exactly what the
+        // `None => false` arm below did before the ceiling existed. Widening
+        // it to row 2 would hand a deputy payload delivery its own grant never
+        // authorized anyone to receive.
+        //
+        // The subject is a PATTERN, and §6.3's pattern-subject rule applies:
+        // `grants_admit_path` routes a pattern through
+        // `pattern_subject_survives_grant_excludes` with an empty caller
+        // exclude, so a pattern cannot re-spell past a concrete grant exclude
+        // it spans (0.8.2.22 — J3). That held under `check_permission` too;
+        // what changes is the ceiling and the dropped `peers` dimension, which
+        // §6.3 assigns to the dispatch boundary rather than to this check.
         if sub_req.include_payload {
-            let cap_ok = match ctx.caller_capability.as_ref() {
-                Some(cap) => {
-                    let resource_rt = entity_capability::ResourceTarget {
-                        targets: vec![pattern.clone()],
-                        exclude: vec![],
-                    };
-                    entity_capability::check_permission(
-                        "get",
-                        "system/tree",
-                        &self.local_peer_id,
-                        Some(&resource_rt),
-                        cap,
-                        &self.local_peer_id,
-                    )
-                }
-                None => false,
-            };
+            let cap_ok = ctx
+                .check_caller_path("get", &pattern, "system/tree", &self.local_peer_id)
+                .is_ok();
             if !cap_ok {
                 return Ok(error_result(
                     STATUS_FORBIDDEN,
@@ -1145,6 +1160,55 @@ mod tests {
         "2K4vhuW4MkJ9paPeiZZzzWUPTV88KAAMk9JyXQLH5fuWVe".to_string()
     }
 
+    /// Arm a fixture the way `connection.rs` arms an inbound wire EXECUTE:
+    /// §6.8 row 1's principal is the caller's **verified** capability, and the
+    /// ceiling is the handler's own-grant default. Set together, because a
+    /// fixture that sets `caller_capability` alone is arming the ATTRIBUTION
+    /// field and measuring the wrong row.
+    fn arm_as_wire_caller(ctx: &mut HandlerContext, cap: entity_capability::CapabilityToken) {
+        // PR-8: the principal's `resources` patterns canonicalize against ITS
+        // OWN granter, resolved from the envelope, and `check_caller_path`
+        // fails closed when it cannot resolve one. On the wire §5.2 has
+        // already resolved the same granter out of `envelope.included`; a
+        // fixture whose granter is an arbitrary hash is a context production
+        // cannot produce, so the granter here is a real `system/peer` entity
+        // and it goes in `included`.
+        //
+        // ⚠ **This requirement is NEW at this site and it is a tightening.**
+        // The check was `check_permission`, which takes one peer id and
+        // therefore evaluated the grant's patterns in the LOCAL frame — the
+        // V1' shape, where a foreign-granted bare `*` reaches our namespace.
+        //
+        // The granter is the LOCAL peer, because `make_caller_token` grants
+        // `resources: ["*"]` — a peer-relative pattern, which canonicalizes
+        // into its GRANTER's namespace. A foreign granter would put the grant
+        // at `/{them}/*` and refuse every local path, which is the frame
+        // working, not the fixture failing.
+        let granter_entity =
+            entity_crypto::peer_entity_from_components(&[0x11u8; 32]).expect("peer entity");
+        let granter_hash = granter_entity.content_hash;
+        ctx.included.insert(granter_hash, granter_entity);
+        let mut cap = cap;
+        cap.granter = entity_capability::Granter::Single(granter_hash);
+
+        let own = entity_capability::CapabilityToken {
+            grants: entity_capability::default_handler_self_grant(),
+            granter: entity_capability::Granter::Single(Hash::zero()),
+            grantee: Hash::zero(),
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+        };
+        ctx.peer_root = false;
+        ctx.is_external = true;
+        ctx.principal_capability = Some(cap.clone());
+        ctx.caller_capability = Some(cap);
+        ctx.serve_bound = Some(entity_capability::ServeBound::for_handler(None, &own));
+        ctx.handler_grant = Some(own);
+    }
+
     fn make_handler() -> (SubscriptionHandler, Arc<Engine>) {
         let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
         let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
@@ -1176,6 +1240,12 @@ mod tests {
         let ctx = HandlerContext {
             handler_grant: None,
             caller_capability: None,
+            // Row-1 defaults for a hand-built context: no principal and no
+            // ceiling, which DENIES at every §6.8 row-1 site. A fixture that
+            // needs row 1 to pass arms both, the way the dispatcher does.
+            principal_capability: None,
+            serve_bound: None,
+            peer_root: false,
             execute,
             params,
             pattern: "/test_peer/system/subscription".to_string(),
@@ -1235,6 +1305,12 @@ mod tests {
         let ctx = HandlerContext {
             handler_grant: None,
             caller_capability: None,
+            // Row-1 defaults for a hand-built context: no principal and no
+            // ceiling, which DENIES at every §6.8 row-1 site. A fixture that
+            // needs row 1 to pass arms both, the way the dispatcher does.
+            principal_capability: None,
+            serve_bound: None,
+            peer_root: false,
             execute,
             params,
             pattern: "/test_peer/system/subscription".to_string(),
@@ -1775,6 +1851,12 @@ mod tests {
         HandlerContext {
             handler_grant: None,
             caller_capability: None,
+            // Row-1 defaults for a hand-built context: no principal and no
+            // ceiling, which DENIES at every §6.8 row-1 site. A fixture that
+            // needs row 1 to pass arms both, the way the dispatcher does.
+            principal_capability: None,
+            serve_bound: None,
+            peer_root: false,
             execute: make_execute(),
             params: make_subscribe_params(deliver_uri, deliver_token),
             pattern: "/test_peer/system/subscription".to_string(),
@@ -2014,7 +2096,7 @@ mod tests {
             make_caller_token(author, author, &["subscribe"], &["system/subscription"]);
 
         let mut ctx = make_subscribe_ctx(author, token_hash, "user/inbox", included);
-        ctx.caller_capability = Some(caller_cap);
+        arm_as_wire_caller(&mut ctx, caller_cap);
         ctx.params = make_subscribe_params_with_payload("user/inbox", token_hash, true);
 
         let result = handler.handle(&ctx).await.unwrap();
@@ -2047,7 +2129,7 @@ mod tests {
         );
 
         let mut ctx = make_subscribe_ctx(author, token_hash, "user/inbox", included);
-        ctx.caller_capability = Some(caller_cap);
+        arm_as_wire_caller(&mut ctx, caller_cap);
         ctx.params = make_subscribe_params_with_payload("user/inbox", token_hash, true);
 
         let result = handler.handle(&ctx).await.unwrap();
@@ -2069,7 +2151,7 @@ mod tests {
             make_caller_token(author, author, &["subscribe"], &["system/subscription"]);
 
         let mut ctx = make_subscribe_ctx(author, token_hash, "user/inbox", included);
-        ctx.caller_capability = Some(caller_cap);
+        arm_as_wire_caller(&mut ctx, caller_cap);
         // include_payload omitted (== false): no read-auth required.
         ctx.params = make_subscribe_params_with_payload("user/inbox", token_hash, false);
 

@@ -29,4 +29,8 @@ stacker = "0.1"
 wasm-bindgen-futures = "0.4"
 
 [dev-dependencies]
+# Row-1's PR-8 frame resolves the principal's granter to a peer id, so the
+# install rows need a real `system/peer` entity rather than a Base58-shaped
+# string — the fixture class that reddened a whole suite at `0.8.2.29`.
+entity-crypto.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }

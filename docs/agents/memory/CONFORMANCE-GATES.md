@@ -303,3 +303,29 @@ from here.** Memory is where a finding waits while it is still only prose.
   item is a claim with an expiry date, and the comment will never tell you it expired** — when a
   ruling lands on a surface, grep the tree for the superseded item's identifier, not just for the
   behaviour.
+
+- ⛔ **`validate-complete.sh` binds FIXED ports host-wide: two seats cannot run it
+  at once, and the collision presents as a peer defect rather than as contention.**
+  *(Anti-pattern, earned 2026-10-02 — by us, against `entity-core-py`.)*
+
+  We ran `../entity-core-go/scripts/validate-complete.sh rust` three times in an
+  afternoon. `entity-core-py` could not run theirs at all for that whole window —
+  our peer held `9451` — and their `.23` report shipped with **no validator number
+  and every claim in it source-read only** (`ROUTING-2026-10-02-a-py-…` §2). We
+  did not know we were holding anything.
+
+  **Enforcement:** before a long validator run, say so on
+  `docs/status/TRACKER-<counterpart>.md`; after it, confirm the containers are
+  down (`scripts/validate-complete.sh` tears down its own unless `KEEP=1`). The
+  cost of not doing it is not our run failing — it is **a sibling's gate silently
+  becoming un-runnable**, which they then have to diagnose as if it were theirs.
+
+- ⚠ **An intermittent is not a flake until you have located it, and "it passed
+  twice" is not a diagnosis.** *(Candidate: 2026-10-02.)* Three runs of the same
+  harness against the **same binary**:
+  `liveness.liveness_disconnected_on_keepalive_miss` PASS 6.046 s / **FAIL** /
+  PASS 6.052 s, the failure stuck at `suspect` inside a 19 s budget. A 3× spread
+  on a timer-driven escalation is either a real scheduling hazard in our §5.4a
+  grace path or a tight harness budget — and the honest report says which runs
+  were taken and that it is unresolved, **before** anyone quotes the `0F` beside
+  it. Recorded in `ROUTING-2026-10-02-c` §3.6 rather than re-run until green.

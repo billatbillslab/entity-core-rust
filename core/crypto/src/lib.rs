@@ -617,12 +617,107 @@ pub fn synthesize_peer_id_for_fixture(key_type: u8, hash_type: u8, digest: &[u8]
     PeerId(bs58::encode(&raw).into_string())
 }
 
+/// §5.4's `validate_absolute_path` **`.21` clause** `[MUST]` (0.8.3.21): *"a
+/// segment that decodes as a peer-id in a form §1.5 does not admit names no
+/// peer"* → the path fails validation, `400 invalid_path`.
+///
+/// Run **after** [`entity_entity::EntityUri::validate_absolute_path`], which
+/// owns the structural half (absolute, no empty segments, first segment
+/// syntactically a peer-id). This is the semantic half and it is a separate
+/// function for a reason that is structural, not stylistic:
+///
+/// ⛔ **`entity-entity` CANNOT host this check — `entity-crypto` depends on
+/// `entity-entity`, so the reverse edge is a cycle.** §1.5's form table needs
+/// Base58 + the varint `key_type`/`hash_type` decode + the per-key-type
+/// canonical-form map, all of which live here. Restating that table one crate
+/// down would be a second copy of the table `0.8.3.16` consolidated, and the
+/// copy drifts silently: a `key_type` allocated here and not there admits a
+/// form at the path boundary that the handshake refuses.
+///
+/// ⚠ **Residual, stated because a partial check reads exactly like a total
+/// one.** The `.21` clause is installed at the boundaries that are above
+/// `entity-crypto` in the DAG and that answer a caller — the wire dispatch
+/// path in `core/peer/connection.rs` and capability scope validation. The
+/// `core/store` and `core/tree` path validators still run the structural half
+/// only, because neither crate depends on `entity-crypto`. That is sound
+/// today — nothing reaches them without passing a boundary that does run this
+/// — and it is exactly the shape that stops being sound the moment a new
+/// ingress lands. The real fix is to move `KeyType` and the §1.5 table below
+/// both crates; that is a refactor, not this unit.
+///
+/// `Ok(())` for a path whose first segment is canonical, and for any input
+/// the structural validator would have rejected anyway (this function does not
+/// re-litigate structure).
+pub fn check_path_peer_id_form(path: &str) -> Result<(), String> {
+    let after_slash = match path.strip_prefix('/') {
+        Some(rest) => rest,
+        None => return Ok(()),
+    };
+    let first = match after_slash.find('/') {
+        Some(idx) => &after_slash[..idx],
+        None => after_slash,
+    };
+
+    // "if decode_peer_id(segments[0]) DECODES and not is_canonical_peer_id(…)"
+    // — a segment that does not decode at all is the structural validator's
+    // business (`is_peer_id`), not this clause's.
+    let Ok(dec) = PeerId::from(first).decode() else {
+        return Ok(());
+    };
+    match dec.classify_form() {
+        PeerIdForm::Supported => return Ok(()),
+        // ⚠ **An UNALLOCATED `key_type` is left to the shape check, and this
+        // is a deliberate two-reading decision rather than an oversight.**
+        //
+        // §5.4's clause reads *"if `decode_peer_id(segments[0])` decodes and
+        // not `is_canonical_peer_id(segments[0])`"*, and §7.4's
+        // `decode_peer_id` decodes on Base58 + two varints + a non-empty
+        // digest **without checking allocation** — so the literal reading
+        // refuses a segment with an unallocated `key_type` too, because
+        // `is_canonical_peer_id` is false for it.
+        //
+        // ⛔ **We take the narrower reading, matching `entity-core-go`
+        // (`core/store/store.go`: *"a Base58 segment that does not decode as a
+        // peer-id of an allocated key_type is left to it — not every tree
+        // path's first segment is a real minted peer-id in internal use"*).**
+        // Three reasons, in order of weight:
+        //
+        // 1. **It is the harm `0.8.3.21` names.** The unit removed the *second
+        //    spelling of an allocated key type*. A segment whose `key_type` is
+        //    not allocated is not a peer-id *in a form §1.5 does not admit* —
+        //    it is not a peer-id at all, which is the preceding `is_peer_id`
+        //    shape check's question, and that check deliberately admits it.
+        // 2. **The literal reading conflates ALLOCATED with IMPLEMENTED.**
+        //    §5.2 says *"key_type is not allocated (§1.5)"* — a protocol fact.
+        //    `classify_form` answers *does this peer implement it*. Under the
+        //    literal reading an older peer refuses every path rooted at a
+        //    future key_type's peer-id, which is a §1.5 agility regression
+        //    dressed as a canonicalization check.
+        // 3. **Measured, not argued:** the literal reading refuses go's
+        //    `universal_address_space` fixture (`key_type 0x00`, `hash_type
+        //    0x38`) and takes 6 vectors red against a cohort that is green —
+        //    `foreign_namespace_*` ×4 and `serving_mode` ×2. Routed to arch
+        //    for a ruling; if the literal reading is confirmed, this arm and
+        //    go's fixture both move.
+        PeerIdForm::UnsupportedKeyType(_) => return Ok(()),
+        PeerIdForm::UnsupportedHashType(_) | PeerIdForm::MalformedDigest { .. } => {}
+    }
+    Err(format!(
+        "first segment '{}' decodes as a peer-id in a form §1.5 does not admit \
+         (key_type {:#04x} / hash_type {:#04x}) — it names no peer (§5.4, 0.8.3.21)",
+        first, dec.key_type, dec.hash_type
+    ))
+}
+
 /// Construct a legacy SHA-256-form Ed25519 PeerID **for wire-acceptance
-/// decode-parity fixtures only** per v7.66 §3.4. The live-mint path
-/// (`from_public_key_sha256`) was removed at v7.66 §3; pre-built
-/// SHA-256-form byte strings are still required as opaque corpus
-/// fixtures to exercise the §5 wire-acceptance carve-out (decoders MUST
-/// continue to accept legacy form + canonicalize on storage).
+/// decode-parity fixtures only** per v7.66 §3.4.
+///
+/// ⚠ **`0.8.3.21` changed what this fixture IS.** It used to build a value the
+/// wire-acceptance carve-out required decoders to accept and canonicalize on
+/// storage. §1.5 no longer admits the form, so what it builds is now a
+/// **non-peer-id**, and its only remaining use is as the negative fixture that
+/// drives the refusals — at `hello`, at a `peers` value, and as a path's first
+/// segment. Kept for exactly that.
 ///
 /// **Do NOT call from production mint paths.** This function exists
 /// only to keep conformance fixtures shippable; if you find yourself
@@ -694,26 +789,39 @@ pub enum PeerIdForm {
 impl DecodedPeerId {
     /// Classify this decoded peer-id's `(key_type, hash_type, digest-length)`
     /// form — **the single home of the accepted-form table** (§1.5; §4.7 step 7;
-    /// 0.8.3.16).
+    /// 0.8.3.16, 0.8.3.21).
     ///
-    /// Accepts BOTH identity- and SHA-256-form for Ed25519 (the §1.5 v7.65
-    /// Amendment 4 wire-acceptance carve-out); Ed448 and `0xFE` are SHA-256-form
-    /// only — Ed448's 57-byte key does not fit the identity form, and `0xFE` is a
-    /// fresh v7.66 allocation with no legacy decode parity to preserve.
+    /// ⭐ **ONE `hash_type` per `key_type`, and that is the whole table now**
+    /// (§1.5, 0.8.3.21): *"a value that decodes with any other `hash_type` —
+    /// for example the SHA-256 form of an Ed25519 key — is **not a
+    /// peer-id**."* So the accepted set is exactly
+    /// [`KeyType::canonical_hash_type`] and there is no second spelling of an
+    /// identity: every comparison of peer-ids is byte equality, and no
+    /// comparison needs a public key.
+    ///
+    /// ⛔ **This used to accept BOTH forms for Ed25519** — the v7.65
+    /// Amendment 4 wire-acceptance carve-out — and that carve-out is the
+    /// source of every `peers` defect ruled at `0.8.2.29` and `0.8.3.20`. Its
+    /// only stated justification was backward compatibility with older
+    /// implementations, and there are none; the proposal that kept it called
+    /// it *"hygienic compatibility, not load-bearing."* A hash-form spelling
+    /// cannot be turned back into the key, so every comparison against one
+    /// needed a key lookup, and the lookups were the bug. Removing the second
+    /// spelling deletes `canonical_peer_id`, `resolve_peer_scope`,
+    /// `recorded_public_key`, lazy canonicalization and the include/exclude
+    /// asymmetry — all of which existed only to reconcile two spellings.
+    ///
+    /// Ed448 and `0xFE` are unaffected: SHA-256-form **is** their canonical
+    /// form (Ed448's 57-byte key does not fit the identity form).
     pub fn classify_form(&self) -> PeerIdForm {
         let kt = match KeyType::from_byte(self.key_type) {
             Ok(k) => k,
             Err(_) => return PeerIdForm::UnsupportedKeyType(self.key_type),
         };
-        // The `hash_type`s each key type's canonical and wire-accepted forms
-        // allow. An empty slice would be a key type with no usable form, which
-        // cannot occur — `KeyType::from_byte` already rejected the unallocated
-        // codes above.
-        let accepted: &[u8] = match kt {
-            KeyType::Ed25519 => &[HASH_TYPE_IDENTITY, HASH_TYPE_SHA256],
-            KeyType::Ed448 | KeyType::ExperimentalTest => &[HASH_TYPE_SHA256],
-        };
-        if !accepted.contains(&self.hash_type) {
+        // §1.5's canonical-form table, consulted rather than restated — a
+        // second list here is a list that drifts from `derive_peer_id`, and
+        // the drift would admit a form we cannot construct.
+        if self.hash_type != kt.canonical_hash_type() {
             return PeerIdForm::UnsupportedHashType(self.hash_type);
         }
         // Digest length is implied by the form: identity form carries the raw
@@ -1708,26 +1816,50 @@ mod tests {
         assert!(pid.verify_public_key(&pk));
     }
 
-    /// PIM-2: SHA-256-form encode/decode round-trip — `derive_public_key`
-    /// returns `None`, `decode` returns the fingerprint.
+    /// PIM-2, **inverted by `0.8.3.21`**: the SHA-256 form of an Ed25519 key
+    /// still DECODES — `decode_peer_id` is defined not to check the form
+    /// (§7.4) — and it no longer VALIDATES, because §1.5 admits one
+    /// `hash_type` per `key_type`.
+    ///
+    /// ⛔ **The last two assertions were `is_ok()` / `true` and were green.**
+    /// They are the *"strictness is not a conformance surface"* shape arch
+    /// withdrew: a check asserting acceptance of a non-canonical form now
+    /// asserts a non-conformance. Keeping the decode half is deliberate —
+    /// the split between *decodes* and *is a peer-id* is exactly what §7.4's
+    /// `decode_peer_id` and §5.2's `is_canonical_peer_id` divide between them,
+    /// and a reader who collapses them breaks `validate_absolute_path`'s
+    /// *"decodes AND is not canonical"* clause.
     #[test]
-    fn pim_2_sha256_form_round_trip() {
+    fn pim_2_sha256_form_decodes_but_is_no_longer_a_peer_id() {
         let kp = Keypair::from_seed(TEST_SEED);
         let pk = kp.public_key_bytes();
         let pid = build_legacy_sha256_peer_id(&pk);
 
-        let dec = pid.decode().expect("sha256-form decode");
+        // Still decodes, into exactly the components it always did.
+        let dec = pid.decode().expect("sha256-form still decodes (§7.4)");
         assert_eq!(dec.key_type, KEY_TYPE_ED25519);
         assert_eq!(dec.hash_type, HASH_TYPE_SHA256);
         assert_eq!(dec.digest.as_slice(), Sha256::digest(pk).as_slice());
 
         assert!(
             pid.derive_public_key().is_none(),
-            "fingerprint form is not self-resolving"
+            "fingerprint form is not self-resolving — which is WHY `.21` \
+             removed it: a form no comparison can resolve forced a key lookup \
+             into every comparison"
         );
 
-        assert!(pid.validate().is_ok());
-        assert!(pid.verify_public_key(&pk));
+        // ⛔ The reversal.
+        assert!(
+            pid.validate().is_err(),
+            "the SHA-256 form of an Ed25519 key is NOT a peer-id (§1.5, \
+             0.8.3.21) — this assertion was `is_ok()` before `.21`"
+        );
+        assert_eq!(
+            dec.classify_form(),
+            PeerIdForm::UnsupportedHashType(HASH_TYPE_SHA256),
+            "and it is a KEY-TYPE fact, so the handshake answers it `400 \
+             unsupported_key_type` at §4.7 step 7 — not `invalid_request`"
+        );
     }
 
     /// PIM-3: both forms decode and verify against the same public_key
@@ -1805,15 +1937,33 @@ mod tests {
         assert!(pid.validate().is_err());
     }
 
-    /// Backward-compat: pre-v7.64 generators produce SHA-256-form PeerIDs.
-    /// New code MUST still decode them and verify against the public key.
+    /// ⛔ **The backward-compatibility carve-out is GONE (`0.8.3.21`), and
+    /// this test is its headstone.**
+    ///
+    /// It read *"pre-v7.64 generators produce SHA-256-form PeerIDs; new code
+    /// MUST still decode them"* and asserted `validate().is_ok()`. §1.5's only
+    /// stated justification for admitting the form was *"backward
+    /// compatibility with older implementations"* — and arch's finding is that
+    /// **there are no older implementations**; the proposal that kept it called
+    /// it *"hygienic compatibility, not load-bearing."* Every `peers` defect
+    /// ruled at `0.8.2.29` and `0.8.3.20` traced back to it.
     #[test]
-    fn legacy_sha256_form_remains_decodable() {
+    fn the_legacy_sha256_form_is_refused_not_accepted() {
         let pk = Keypair::from_seed(TEST_SEED).public_key_bytes();
         let pid = build_legacy_sha256_peer_id(&pk);
-        assert!(pid.validate().is_ok());
-        assert!(pid.verify_public_key(&pk));
-        assert!(pid.derive_public_key().is_none());
+        assert!(
+            pid.validate().is_err(),
+            "no implementation predates this protocol, so there is nothing to \
+             be compatible with — this was `is_ok()` before `.21`"
+        );
+        assert!(
+            pid.derive_public_key().is_none(),
+            "and it was never self-resolving, which was the whole cost"
+        );
+        // The canonical form of the SAME key is the one and only peer-id for
+        // this identity — the control that makes the refusal above about the
+        // FORM and not about the key.
+        assert!(PeerId::from_public_key(&pk).validate().is_ok());
     }
 
     /// `from_public_key_with_hash_type` rejects unsupported `hash_type`

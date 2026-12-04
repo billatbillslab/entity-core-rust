@@ -718,3 +718,126 @@ from here.** Memory is where a finding waits while it is still only prose.
   — until this entry was written; keystone drove the `0.8.3.20` half and arch's fold scoped the impact to
   *"go, rust and py"* in a packet addressed to neither of us. **A revision nobody routes is not a
   revision nobody owes.** Read the fold's own changelog, not only your worklist.
+
+## A second authority, a third dispatch kind, and the fixtures that modelled neither
+
+- ⭐ **When a rule gives one access TWO authorities, every pre-existing row is
+  green under the single-authority reading — because every one of them was written
+  when the two could not disagree.** *(Ratified 2026-10-02 landing the `0.8.3.1`
+  row-1 unit; this is the THIRD instance of *whenever an outcome is reachable from
+  more than one source of authority, a check set that never makes the sources
+  disagree measures their union*, after `F67` and the K4/K5 frame, and the first
+  where the second authority did not exist yet.)* §6.8 row 1 is
+  `check_caller_path` = the principal's capability **AND** the handler's serve
+  bound. The four-cell table has two cells where the authorities agree (both cover
+  → ALLOW, neither covers → DENY) and two where they disagree, and **the whole
+  `CP-12a`/`F71` corpus in `core/tree` lives in the agreeing cells**: every one of
+  those rows runs under the own-grant default (`/*/*`), where the ceiling admits
+  everything and the principal decides alone. A peer that omits the ceiling passes
+  all of them.
+  **What this means procedurally, and it is the transferable half:** the rows that
+  measure a new authority **have to be written new**. Re-running the existing suite
+  after adding one tells you only that you did not break the old authority. Here
+  the two discriminators are *principal covers, ceiling does not* (a peer that
+  omits the ceiling answers ALLOW — `0.8.3.1`'s first failure mode) and *ceiling
+  covers, principal does not* (a peer that checks only the handler's grant answers
+  ALLOW — §6.8's forbidden substitution), and **they must redden under OPPOSITE
+  mutations**. Measured: dropping the ceiling call reddens
+  `row_one_denies_…both_pass` row 2, `a_serve_bound_narrower_than_the_caller_…`
+  (core/tree), `install_requires_the_caller_and_the_serve_bound_…` (compute) and
+  `handler_grant_vector` row 4 — and leaves the entire `CP-12a` set green.
+  **Enforcement:** when a revision adds an authority to an existing check, build
+  the truth table of the two authorities *before* writing code, and name which
+  existing rows sit in which cell. If every existing row is in an agreeing cell,
+  say so in the commit — that is the measurement that the new rows are load-bearing.
+
+- ⛔ **A SHARED path-check helper cannot decide §6.8's row — the call site must —
+  and the three shapes that are NOT row 1 all read like path accesses.** *(Candidate:
+  2026-10-02, and the evidence is `entity-core-go`'s conformance gate rather than
+  our own bug — their first cut put the ceiling inside a shared
+  `CheckPathCapability` and FAILed `registry.v15_dispatch_config_refused`,
+  `ROUTING-2026-10-01-i` §2.)* §6.8 selects the authority by *what the access is
+  for*, and arch's ruling says in as many words that *"the dispatcher cannot derive
+  the row"*. The three in this tree, each annotated at the site:
+  - **`extensions/registry`'s `pin-bindings` gate** — the "operation" is a
+    capability-permission NAME the registry never performs, and the "path" is the
+    handler's own config entity. A ceiling would demand the registry's own narrow
+    grant cover `pin-bindings`.
+  - **`extensions/content`'s `ingest`** — an entitlement subject (*may this caller
+    ingest into this namespace*); the caller-serving write is the downstream
+    `tree:put`, which runs its own row 1.
+  - **`core/peer/src/http_live/scope.rs`** — **no principal exists** at the poll
+    boundary, which the file already said: *"there's no protocol cap, so the served
+    scope IS the auth."* One authority, nothing to intersect.
+  A fourth lives one function away inside a converted handler: `compute`'s
+  `handler_targets` arm is a §5.2 **dispatch** entitlement (four dimensions,
+  including `peers`) sitting between two row-1 loops.
+  **Enforcement:** at every path-check call site ask *whose authority does this
+  spend, and does the result reach them?* — and if the answer is "it asks whether
+  the caller is entitled to ask", it is not row 1 however path-shaped the argument
+  is. Grep for the ceiling's type (`ServeBound`) rather than for the check: each
+  use should sit at a site that can answer that question in one sentence.
+
+- ⛔ **`is_external` was ONE BIT over THREE dispatch kinds, and `!is_external` had
+  to mean opposite things in two files.** *(This is the second bite of the ratified
+  rule *an `Option<T>` whose `None` must mean opposite things is the wrong type —
+  name the third state*, in a new shape: a `bool`, not an `Option`, and the two
+  meanings were in different crates rather than at one call site.)* The three kinds
+  are inbound wire, in-process sub-dispatch, and peer-root. `TreeHandler::
+  authorize_path` read `!is_external` as *"peer-root — the peer is tree owner, skip
+  the check"*, which is §6.8 row 3 and correct for one of the two kinds it covers;
+  for the other it was `RZ-2`, a sub-dispatch reading any path with no authority
+  tested anywhere. The fix is `ctx.peer_root`, set from `DispatchCeiling::PeerRoot`
+  at the one seam that knows — **the same distinction `DispatchCeiling` itself was
+  introduced to name, one layer up**, which is the tell: if a lower layer has to
+  re-derive a distinction an upper layer already modelled, it will get it wrong on
+  the kind the upper layer does not pass down.
+  **Enforcement:** `grep -rn 'is_external' --include=*.rs` — every read must answer
+  *which of the three kinds am I actually asking about?* A read that means
+  "not peer-root" is a bug waiting for the second caller.
+
+- ⛔ **Adding an authorization input to a shared context makes every hand-built
+  fixture silently declare a dispatch kind it never chose — and the honest fix is
+  to NAME the kind, not to fill in the field.** *(Candidate: 2026-10-02; ~60 rows
+  across six crates went red in one run.)* `ctx.serve_bound` /
+  `ctx.principal_capability` / `ctx.peer_root` default to *no principal, no
+  ceiling*, which is correctly fail-closed and is what a dispatcher never
+  produces. Every fixture that built a `HandlerContext` literal with
+  `caller_capability: None` had been relying on `authorize_path`'s
+  `!is_external → Ok(())`, i.e. it was **implicitly a peer-root dispatch** and
+  nothing said so. Setting `peer_root: true` in those builders restores exactly
+  the old semantics and writes down what the fixture always was; the alternative —
+  arming a principal to make the red go away — would have changed what ~60 rows
+  measure.
+  **And the fixtures that DID arm a capability needed all of it at once.** A row
+  that sets `caller_capability` alone is now arming the **attribution** field and
+  measuring the wrong row, so each crate grew one `arm_as_wire_caller(ctx, cap)`
+  that sets principal + attribution + serve bound + handler grant + `is_external`
+  + `peer_root` together, the way `connection.rs` does. **Enforcement: a fixture
+  helper, not a field.** Grep `HandlerContext {` — a literal is a fixture, and a
+  fixture that sets one of a group of co-set fields is the defect. Two frame
+  tightenings fell out of the same pass and are worth expecting next time: a
+  fixture granter must be a real `system/peer` entity in `included` (PR-8 resolves
+  it and fails closed), and it must usually be the **local** peer, because a
+  peer-relative `resources: ["*"]` canonicalizes into its *granter's* namespace.
+
+- ⛔ **A locally-armed authority arrives with NO ENVELOPE, so the frame resolver
+  has nothing to resolve — and the dispatcher owes it the granter entity.**
+  *(Third instance of *for any rule that relocates a verification, name the
+  artifact it consumes and find the site that PRODUCES it locally*, after the two
+  `ingest_envelope_signatures` surfaces.)* `0.8.3.1` reads a **standing** principal
+  — a continuation's `dispatch_capability`, an installation grant, an SDK owner
+  self-cap — through `check_caller_path`, which resolves PR-8's granter frame out
+  of `ctx.included` and **fails closed**. On the wire the granter rides in the
+  envelope; a standing capability has no envelope at all, so without a producer
+  every advance would have refused with *granter unresolvable* — a legitimate
+  credential refused for want of a proof the peer is holding, which is the exact
+  symptom the `MissingSignature` entry records. Fixed at the sub-dispatch seam:
+  resolve the granter hash out of the **content store** and insert it into the
+  child's `included`. Deliberately not "substitute the local peer id" — a granter
+  this peer has never seen still fails closed.
+  **Enforcement:** when a check starts reading a credential that can arrive
+  **in-process**, ask what the wire path supplies alongside it and name the local
+  producer of the same material. `grep -rn 'resolve_granter_peer_id' --include=*.rs`
+  — every caller is a consumer of that material, and each one owes an answer to
+  *where does this come from when there is no envelope?*

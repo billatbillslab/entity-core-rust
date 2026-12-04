@@ -51,15 +51,36 @@
 //!
 //! # The two axes that make this observable, and why one is not enough
 //!
-//! The fixture is **non-canonical** and the round trip is **cross-peer**. Drop
-//! either and the row passes against the broken code:
+//! The fixture is **lossy under re-encode** and the round trip is
+//! **cross-peer**. Drop either and the row passes against the broken code:
 //!
-//! 1. **Non-canonical bytes.** Every re-encode under scrutiny is the *identity*
-//!    on anything our own codec authored, so a fixture built with `to_ecf`
-//!    makes the broken and the fixed implementation byte-identical. The
-//!    fixture's `data` is `{"v": 1}` with the `1` written non-minimally
-//!    (`0x18 0x01`) — valid CBOR, self-consistent under `content_hash`, and
-//!    unauthorable by ECF.
+//! 1. **Bytes `to_ecf` cannot author.** Every re-encode under scrutiny is the
+//!    *identity* on anything our own codec round-trips, so a fixture built by
+//!    `ciborium::from_reader` + `to_ecf` makes the broken and the fixed
+//!    implementation byte-identical. The fixture's `data` is `{"v":
+//!    undefined}` — CBOR simple value 23, `0xF7`.
+//!
+//!    ⛔ **This fixture was `{"v": 1}` with the `1` written non-minimally
+//!    (`0x18 0x01`), and `0.8.3.23` made that input unreachable.** §1.11 now
+//!    refuses a non-canonical frame at the admission boundary, so the old
+//!    fixture could never cross a socket to be measured — the row would have
+//!    gone red for the right reason and stopped testing byte fidelity at all.
+//!    This is arch's §3.2 correction, which found the identical defect in
+//!    `entity-core-go`'s `merge_noncanonical_byte_fidelity`: *"The check's
+//!    purpose, catching a peer that rebuilds entity data from decoded values,
+//!    is sound; its fixture is not. Keep the fidelity teeth with a **canonical**
+//!    fixture that a lossy decoder breaks."*
+//!
+//!    ⚠ **`undefined` was chosen by MEASUREMENT, not by taste.** Of arch's
+//!    suggested replacements — unknown field, `null` vs absent, a float16, an
+//!    integer vs an equal float, a large integer — **every one survives this
+//!    codec's round trip byte-for-byte** and would have left the row with no
+//!    teeth at all: `to_ecf` emits shortest floats and length-first keys and
+//!    handles `u64` past `i64::MAX`, so it reproduces all of them exactly.
+//!    `undefined` is the one that does not: `ciborium` decodes `0xF7` and
+//!    `to_ecf` writes back `0xF6` (`null`). It is canonical ECF — no member of
+//!    §9.2's class — so it is admitted, and it is lossy through exactly the
+//!    decode-and-rebuild step the five mutations below install.
 //! 2. **Two peers.** The merge target must never have seen the entity. Merge
 //!    binds `path → hash` from the *source trie*; if the target already holds
 //!    that hash, the binding resolves whether or not the envelope ingest did
@@ -89,9 +110,17 @@ use entity_types::SignatureData;
 
 use std::sync::Arc;
 
-/// `{"v": 1}` with the `1` written non-minimally. See axis 1 in the header —
-/// this fixture **is** the test. `to_ecf` would emit `0xa1 0x61 0x76 0x01`.
-const NONCANONICAL: [u8; 5] = [0xa1, 0x61, 0x76, 0x18, 0x01];
+/// `{"v": undefined}` — CBOR simple value 23. See axis 1 in the header: this
+/// fixture **is** the test. It is canonical ECF (so it is admitted at the
+/// boundary) and `ciborium::from_reader` + `to_ecf` flattens it to `{"v":
+/// null}` — `0xa1 0x61 0x76 0xf6` — so any layer that rebuilds `data` from
+/// decoded values changes the bytes and the row goes red.
+const LOSSY_UNDER_REENCODE: [u8; 4] = [0xa1, 0x61, 0x76, 0xf7];
+
+/// The pre-`0.8.3.23` fixture, kept as the **negative** control: `{"v": 1}`
+/// with the `1` written non-minimally. It is no longer a byte-fidelity
+/// fixture — it is a non-canonical frame, and §1.11 refuses it at admission.
+const NON_CANONICAL: [u8; 5] = [0xa1, 0x61, 0x76, 0x18, 0x01];
 const SEED_TYPE: &str = "test/noncanon";
 
 fn sign(kp: &Keypair, signer: entity_hash::Hash, target: entity_hash::Hash) -> Entity {
@@ -239,11 +268,11 @@ async fn a_non_canonical_entity_survives_extract_then_merge_to_a_second_peer() {
     // Index` reads the entity out of the content store to learn its type, so a
     // bind that precedes the put indexes nothing and every row goes trivially
     // empty.
-    let seeded = Entity::new(SEED_TYPE, NONCANONICAL.to_vec()).expect("seed entity");
+    let seeded = Entity::new(SEED_TYPE, LOSSY_UNDER_REENCODE.to_vec()).expect("seed entity");
     let true_hash = seeded.content_hash;
     assert_eq!(
         seeded.data,
-        NONCANONICAL.to_vec(),
+        LOSSY_UNDER_REENCODE.to_vec(),
         "Entity::new stores `data` verbatim, or this fixture is already flattened"
     );
     source
@@ -399,7 +428,96 @@ async fn a_non_canonical_entity_survives_extract_then_merge_to_a_second_peer() {
     );
     assert_eq!(
         got.data,
-        NONCANONICAL.to_vec(),
+        LOSSY_UNDER_REENCODE.to_vec(),
         "§5.4 — the bytes crossed two sockets, an extract and a merge, unchanged"
+    );
+}
+
+/// ⭐ **The inverted half of arch's §3.2 correction: the old fixture is now a
+/// REFUSAL, and this is the row that says so on the wire.**
+///
+/// `{"v": 1}` with the `1` written non-minimally used to ride through this
+/// pipeline and be asserted `200`. §1.11 has required refusing it since
+/// `0.8.2.27` — *"a conformant peer accepts only canonical conformant bytes at
+/// the boundary"* — and `0.8.3.23` pins the code. Arch, to go: *"Invert it to
+/// expect `400 non_canonical_ecf`."*
+///
+/// ⛔ **The code is the whole point, and `invalid_request` is the wrong
+/// answer.** These bytes decode perfectly well; what is wrong is their
+/// encoding, so the remedy the code selects must be *re-encode canonically*.
+/// §9's `CORE-PREADMISSION-REFUSAL-1` arm (a1) stopped covering this input at
+/// `0.8.3.23`. A peer answering `200` is non-conformant on any reading.
+#[tokio::test]
+async fn a_non_canonical_params_frame_is_refused_non_canonical_ecf() {
+    use transport::{Connector as _, MemoryConnector, MemoryTransportRegistry};
+
+    let registry = MemoryTransportRegistry::new();
+    let server = boot([0x81u8; 32], &registry);
+    let client = IdentityKeypair::Ed25519(Keypair::from_seed([0x82u8; 32]));
+
+    let conn = MemoryConnector::new(registry.clone())
+        .connect(&format!("memory://{}", server.pid))
+        .await
+        .expect("connect");
+    let ep = remote::perform_connect(conn, &client, entity_hash::HASH_ALGORITHM_SHA256)
+        .await
+        .expect("handshake");
+    let auth = remote::RemoteEndpoint::auth_included(&ep).clone();
+
+    // Control first: the same shape, canonically encoded, is NOT refused at
+    // admission. Without this the row below passes for a peer that refuses
+    // every frame.
+    let canonical_params =
+        Entity::new(SEED_TYPE, vec![0xa1, 0x61, 0x76, 0x01]).expect("canonical params");
+    let (status, result) = execute(
+        &ep,
+        &client,
+        &server,
+        "canon-control",
+        &format!("/{}/system/tree", server.pid),
+        "get",
+        &canonical_params,
+        Some(&ResourceTarget {
+            targets: vec![format!("/{}/nothing/here", server.pid)],
+            exclude: vec![],
+        }),
+        &auth,
+    )
+    .await;
+    assert_ne!(
+        error_code(&result),
+        "non_canonical_ecf",
+        "CONTROL: `{{\"v\": 1}}` minimally encoded is canonical ECF and MUST be \
+         admitted — got {status}"
+    );
+
+    // ⛔ And the non-canonical twin: refused, with the code that names the
+    // caller's remedy.
+    let bad_params = Entity::new(SEED_TYPE, NON_CANONICAL.to_vec()).expect("non-canonical params");
+    let (status, result) = execute(
+        &ep,
+        &client,
+        &server,
+        "noncanon-probe",
+        &format!("/{}/system/tree", server.pid),
+        "get",
+        &bad_params,
+        Some(&ResourceTarget {
+            targets: vec![format!("/{}/nothing/here", server.pid)],
+            exclude: vec![],
+        }),
+        &auth,
+    )
+    .await;
+
+    server.task.abort();
+
+    assert_eq!(status, 400, "a non-canonical frame is refused at admission");
+    assert_eq!(
+        error_code(&result),
+        "non_canonical_ecf",
+        "a non-minimal integer is a member of §9.2's class — NOT \
+         `invalid_request`, which would tell an honest caller its frame is \
+         broken when its encoder is (§4.7, 0.8.3.23)"
     );
 }

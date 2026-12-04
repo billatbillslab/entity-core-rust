@@ -392,12 +392,24 @@ async fn a_handler_with_no_valid_grant_is_not_dispatched() {
 
     assert_eq!(
         empty,
-        Answer::Served,
+        refused(403, "capability_denied"),
         "row 4 — §6.8: *'Empty grants are valid. A grant with an empty `grants` \
-         array … is a valid, signed grant for a pure-functional handler.'* \
-         Refusing here reads 'no authority' as 'no grant' and makes rows 2 and 3 \
-         pass for a reason that has nothing to do with validation. The handler's \
-         own per-op checks refuse the WORK; the DISPATCH is not refused"
+         array … is a valid, signed grant for a pure-functional handler. The \
+         handler is registered, the grant is present and verified, but the \
+         handler has no impure authority. Any impure operation … fails its \
+         per-op capability check because nothing in the grant covers the \
+         target.'* ⚠ **This row asserted `Served` until the 0.8.3.1 row-1 unit \
+         landed, and the CODE is the whole content of it.** The dispatch is \
+         still not refused — `permission_denied` here would read 'no authority' \
+         as 'no grant' and make rows 2 and 3 pass for a reason unrelated to \
+         validation. What refuses is the handler's own §6.3 check: with no \
+         declared `max_scope`, the serve bound IS the empty own grant \
+         (0.8.3.2), so the handler's caller-serving reach is nothing and every \
+         path it is directed at is refused with the WORK's code. Before the \
+         ceiling existed that refusal was unobservable, and `Served` was this \
+         peer reading a path under an authority it did not have. **Row 2/3 vs \
+         row 4 is now the §6.6-item-2 code split, demonstrated rather than \
+         inferred: whose authority failed decides which 403.**"
     );
 
     assert_eq!(

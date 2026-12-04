@@ -1,6 +1,6 @@
 # entity-core-rust — status
 
-_Updated: 2026-09-17 · public: v0.8.0 (master)_
+_Updated: 2026-10-02 · public: v0.8.0 (master)_
 
 > **A note on the citations below.** Entries name the routing packet, handoff or
 > validation report that produced them — files under `docs/outbox/`,
@@ -44,6 +44,35 @@ and tree semantics are interop-validated against the Go and Python peers, not
 just self-tested.
 
 ## Where we left off
+
+_2026-10-02: **Built to `ENTITY-CORE-PROTOCOL` 0.8.3.23, and the most useful finding came
+from outside the cohort.** Five units landed: one `hash_type` per `key_type` (`0.8.3.21`),
+which **deleted** about 240 lines — a whole comparison-time canonicalizer and the
+include/exclude asymmetry it needed — because removing the second spelling of an identity
+removes everything that existed to reconcile two; `hello.timestamp` as a required member
+(`0.8.3.22`); whole-frame canonical-ECF admission at the receive boundary (`0.8.3.23` +
+`ENTITY-CBOR-ENCODING` 1.10), which closed a conformance gap that had been open since
+`0.8.2.27` — we refused CBOR tags and admitted every other member of the class;
+`EXTENSION-NETWORK` 1.15's accepting-end gate and its corrected 150 s detection bound; and
+28 scope cells, both arms, covering the handler-grant path check._
+
+_⭐ **The `timestamp` break is the one worth reading.** The field was optional in our type
+and every construction in the tree left it unset, so no `hello` we sent carried it — and
+**every peer built from this repo was refused by every Go peer at the handshake** until it
+was fixed. No test here could see it: our own responder was equally permissive, so
+Rust-to-Rust passed in both directions. It took a browser, running the real stack, dialling
+a real Go peer, and reporting the refusal. **Agreement between implementations that share a
+blind spot is not convergence** — and a second implementation dialling you for real is a
+different instrument from a suite you both pass. The field is now non-optional, so the
+compiler enforces what the specification requires._
+
+_Measured from outside rather than self-reported: the Go peer's full cross-implementation
+check set, run against a live Rust peer — **1,675 checks, 0 failures, 0 skips**, all eight
+passes clean, including the vector that asserts the removed peer-id spelling is refused.
+One check failed once in three runs and is reported as unresolved rather than re-run until
+green. Five issues went back upstream, three of them readings of the specification with
+real degrees of freedom rather than defects._
+
 
 _2026-09-17: **Release hygiene — the repo's own documentation got the treatment the code
 gets.** `AGENTS.md` had grown to 217 KiB doing a job it was never meant to do: holding every

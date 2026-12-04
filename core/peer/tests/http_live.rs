@@ -85,7 +85,7 @@ fn build_hello_envelope(keypair: &Keypair) -> Envelope {
         protocols: vec!["entity-core/1.0".to_string()],
         hash_formats: vec![],
         key_types: vec![],
-        timestamp: None,
+        timestamp: entity_protocol::hello_timestamp_now(),
     };
     let hello_entity = hello.to_entity().expect("hello to_entity");
     // Wrap in an EXECUTE envelope. The hello EXECUTE has uri =

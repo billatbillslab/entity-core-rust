@@ -669,242 +669,91 @@ pub fn matches_id_scope(value: &str, include: &[String], exclude: &[String]) -> 
         .any(|pattern| matches_id_pattern(value, pattern))
 }
 
-/// Resolves a peer-id to the public key this node recorded for that identity
-/// at handshake — arm **(a)** of [`canonical_peer_id`] (§3.6 rule 4 / §5.2
-/// `recorded_public_key`).
+/// §5.2's `is_canonical_peer_id` `[MUST]` (0.8.3.21) — *"true when `p` is a
+/// peer-id in the one form §1.5 admits for its `key_type`."*
 ///
-/// A borrowed `dyn` rather than a generic because [`resolve_peer_scope`] calls
-/// it once per scope value and [`canonical_peer_id`] is called twice per grant
-/// entry; `FnOnce` cannot express that, and a generic would force every caller
-/// that passes `None` to name a type it does not have.
-pub type RecordedPeerKey<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
+/// ⭐ **This replaces ~240 lines of two-spelling machinery, and the deletion
+/// IS the fix.** `canonical_peer_id`, `resolve_peer_scope`,
+/// `RecordedPeerKey`/`recorded_public_key`, `peer_scope_values` and the
+/// include/exclude asymmetry all existed for one reason: §1.5 used to admit a
+/// second spelling of an Ed25519 identity — its SHA-256 form — which cannot be
+/// turned back into the key, so every comparison against one needed a key
+/// lookup, and the lookups were the source of every `peers` defect ruled at
+/// `0.8.2.29` and `0.8.3.20`. `0.8.3.21` removed the second spelling, so
+/// **every comparison of peer-ids is byte equality and no comparison needs a
+/// public key.**
+///
+/// ⚠ **The `exclude` fail-open closes STRUCTURALLY here, not by a tri-state.**
+/// Once an unreadable scope means *this grant satisfies nothing*, there is no
+/// *"unresolvable exclude admits the peer"* path left to guard — the state
+/// that produced the hole no longer exists. We had reached for a tri-state
+/// resolver before `.21` landed; `entity-core-go` hit the same thing and
+/// reports the same conclusion (`ROUTING-2026-10-02-d` §2).
+///
+/// Form validity is [`entity_crypto::DecodedPeerId::classify_form`] — the
+/// single home of §1.5's table (0.8.3.16) — and not a second table here.
+pub fn is_canonical_peer_id(p: &str) -> bool {
+    use entity_crypto::{PeerId, PeerIdForm};
 
-/// §1.5 **FORM** canonicalization of ONE peer-id value — §5.2's
-/// `canonical_peer_id`, the single definition `[MUST]` (0.8.3.20), used for
-/// **both** operands of the `peers` match (§3.6 rule 4).
-///
-/// Returns the canonical form of the identity `p` names, or `None` when it
-/// cannot be determined. **`None` is never "allow"** — every caller's
-/// disposition for it is fail-closed, and the three directions are in
-/// [`resolve_peer_scope`] and at the `peers` arm of [`check_permission`].
-///
-/// ⛔ **This is NOT the §5.4 path canonicalization, and the two are orthogonal
-/// `[MUST]` (0.8.2.29).** §3.6 says it in as many words: *"An implementation
-/// that skips the first because the grammar forbade the second has the
-/// `exclude` fail-open in rule 4; one that applies the second because the first
-/// was required has the F40 over-grant. **Neither is a reading of the
-/// other.**"* This tree had exactly the first half: the id-scope grammar
-/// forbids path transforms on `peers` (correct, and that is the F40 fix), and
-/// both `peers` sites then called bare [`matches_id_scope`] on a raw
-/// `target_peer` under the comment *"literal match, no canonicalization"* —
-/// so an `exclude` of a peer in identity form **did not exclude that same
-/// peer's SHA-256 form**. Authority granted by a canonicalization gap.
-///
-/// **Why `peers` and no other id-scope dimension.** It is the only one whose
-/// values are peer-ids; `operations` values are operation names and §1.5 does
-/// not reach them. Do not generalize this to `operations`.
-///
-/// **A public key is "on hand" in exactly two cases** (§3.6 rule 4), and only
-/// the second is reachable from here:
-///
-/// - **(a) this peer recorded it for that identity** at handshake. Needs the
-///   peer store, which is above this crate in the DAG — see the residual note
-///   below. Passed as `recorded_key` so the signature does not have to change
-///   when a stateful caller appears.
-/// - **(b) an identity-form value of the scope under evaluation embeds it.**
-///   That value's SHA-256 form is a function of the value, so this needs no
-///   stored state and is **not** the cross-form correlation §1.5 prohibits.
-///   Implemented here, in full, and it is the arm that closes the hole: §3.6
-///   notes that *"an implementation canonicalizing only from recorded keys
-///   still admitted the SHA-256 form of an excluded identity-form peer it had
-///   not recorded."*
-///
-/// ⚠ **Residual, stated because an unreachable arm and an overlooked one look
-/// identical from outside: arm (a) has no caller today** — both `peers` sites
-/// pass `None`. The cost is **availability only, never authority**: a value
-/// arm (a) would have resolved instead resolves to `None`, and `None` denies.
-/// The enforcement point for closing it is a new additive entry point in
-/// `core/peer` that supplies a `system/peer` lookup — NOT a parameter on
-/// [`check_permission`], whose signature is public surface.
-///
-/// **Form validity is [`entity_crypto::DecodedPeerId::classify_form`] and not
-/// a second table.** A value whose `(key_type, hash_type, digest-length)` form
-/// this peer does not implement cannot be canonicalized, so it is `None`. The
-/// accepted-form table lives in one place on purpose (0.8.3.16); a copy here
-/// is a copy that drifts.
-pub fn canonical_peer_id(
-    p: &str,
-    scope_values: &[String],
-    recorded_key: Option<RecordedPeerKey<'_>>,
-) -> Option<String> {
-    use entity_crypto::{DecodedPeerId, KeyType, PeerId, PeerIdForm, HASH_TYPE_IDENTITY};
-
-    let pid = PeerId::from(p);
-    let dec: DecodedPeerId = pid.decode().ok()?;
-    // "if p does not decode, or key_type is not allocated (§1.5): return null"
-    // — and a digest whose length contradicts the form it declares does not
-    // decode AS a peer-id of that form either.
-    if dec.classify_form() != PeerIdForm::Supported {
-        return None;
+    match PeerId::from(p).decode() {
+        // "if p does not decode, or key_type is not allocated: return false",
+        // and a digest whose length contradicts its declared form does not
+        // decode AS a peer-id of that form either.
+        Ok(dec) => dec.classify_form() == PeerIdForm::Supported,
+        Err(_) => false,
     }
-    let kt = KeyType::from_byte(dec.key_type).ok()?;
-
-    // Already canonical for its key type — the overwhelmingly common path, and
-    // the whole of it for Ed448 / 0xFE, whose canonical form IS SHA-256-form.
-    if dec.hash_type == kt.canonical_hash_type() {
-        return Some(p.to_string());
-    }
-
-    // Identity form embeds the raw key, so the canonical form derives from the
-    // value itself with nothing on hand.
-    if dec.hash_type == HASH_TYPE_IDENTITY {
-        return PeerId::from_public_key_with_key_type(&dec.digest, kt)
-            .ok()
-            .map(|id| id.as_str().to_string());
-    }
-
-    // A SHA-256-form handle for a key type whose canonical form is identity —
-    // i.e. a legacy-form Ed25519 value. Only the public key recovers it.
-    //
-    // `verify_public_key_bytes` is the one home of "is this peer-id derived
-    // from this key, under whichever hash_type it declares", so it answers
-    // both `sha256_form(qd, key_type) == p` for arm (b) and the guard on arm
-    // (a) without re-deriving the digest rule.
-    if let Some(lookup) = recorded_key {
-        if let Some(pk) = lookup(p) {
-            // A record that does not verify is a wrong record, and minting a
-            // canonical form from it would invent an identity. Fall through to
-            // arm (b) rather than trusting it.
-            if pid.verify_public_key_bytes(&pk) {
-                return PeerId::from_public_key_with_key_type(&pk, kt)
-                    .ok()
-                    .map(|id| id.as_str().to_string());
-            }
-        }
-    }
-    for q in scope_values {
-        if q == "*" {
-            continue;
-        }
-        let Ok(qd) = PeerId::from(q.as_str()).decode() else {
-            continue;
-        };
-        if qd.key_type != dec.key_type || qd.hash_type != HASH_TYPE_IDENTITY {
-            continue;
-        }
-        if pid.verify_public_key_bytes(&qd.digest) {
-            return PeerId::from_public_key_with_key_type(&qd.digest, kt)
-                .ok()
-                .map(|id| id.as_str().to_string());
-        }
-    }
-    None
 }
 
-/// §5.2's `resolve_peer_scope` — the `peers` dimension's grant operand in
-/// §1.5 canonical form `[MUST]` (0.8.2.29), or `None` to **skip this grant**.
+/// §5.2's `peers_scope_readable` `[MUST]` (0.8.3.21) — every value of the
+/// scope is `"*"` or a peer-id (§3.6 rule 2).
 ///
-/// A received capability is **signed**, so its stored bytes cannot be rewritten
-/// — §3.6's mint-side rules 1 and 3 do not reach it. Canonicalization therefore
-/// happens here, for the comparison only.
+/// ⛔ **One disposition, BOTH positions, and that symmetry is the rule rather
+/// than a simplification of it.** §3.6: *"a grant whose `peers` scope holds a
+/// value that is neither `*` nor a peer-id satisfies no dispatch `[MUST]`,
+/// whether the value sits in `include` or in `exclude`."* A received
+/// capability is signed and its bytes cannot be rewritten, so a verifier does
+/// not repair one — it fails closed in both directions: an unreadable
+/// `exclude` must not carve out nothing, and an unreadable `include` must not
+/// grant.
 ///
-/// ⛔ **The disposition of an unresolvable value depends on its POSITION, and
-/// the two directions are not symmetric `[MUST]`.** This is the same asymmetry,
-/// for the same reason, as the unmatchable-`exclude` arm of [`matches_scope`]
-/// (0.8.2.21) arriving on the id-scope surface — and getting it symmetric is
-/// the whole defect:
-///
-/// - **an unresolvable `include` is DROPPED.** The grant comes out narrower
-///   than its author wrote, which withholds authority. If that empties the
-///   include list the grant covers no peer at all, so it is skipped.
-/// - **an unresolvable `exclude` REFUSES THE GRANT.** We cannot tell whether
-///   the value under test *is* the peer the entry names, and treating *cannot
-///   tell* as *does not match* carves out nothing: the grant is silently
-///   **wider** than its author wrote and the excluded peer is admitted.
-///   Another grant may still authorize — this skips one entry, it does not
-///   deny the dispatch.
-///
-/// `*` passes through both lists untouched: it is the id-scope wildcard, not a
-/// peer-id, and there is no form to canonicalize.
-///
-/// **Both lists feed `scope_values`** — arm (b) of [`canonical_peer_id`] reads
-/// *"an identity-form value of the scope under evaluation"*, which is the whole
-/// entry, so an `exclude` in SHA-256 form resolves against an `include` in
-/// identity form and vice versa. Passing only one list is a silent narrowing of
-/// arm (b).
-pub fn resolve_peer_scope(
-    peers: &IdScope,
-    recorded_key: Option<RecordedPeerKey<'_>>,
-) -> Option<IdScope> {
-    let values = peer_scope_values(peers);
-
-    let mut include_out = Vec::with_capacity(peers.include.len());
-    for p in &peers.include {
-        if p == "*" {
-            include_out.push(p.clone());
-            continue;
-        }
-        // Unresolvable include → drop it (authority withheld).
-        if let Some(c) = canonical_peer_id(p, &values, recorded_key) {
-            include_out.push(c);
-        }
-    }
-    if include_out.is_empty() {
-        return None;
-    }
-
-    let mut exclude_out = Vec::with_capacity(peers.exclude.len());
-    for p in &peers.exclude {
-        if p == "*" {
-            exclude_out.push(p.clone());
-            continue;
-        }
-        match canonical_peer_id(p, &values, recorded_key) {
-            Some(c) => exclude_out.push(c),
-            // Unresolvable exclude → refuse the grant. The fail-open this
-            // whole function exists to close.
-            None => return None,
-        }
-    }
-    Some(IdScope::with_exclude(include_out, exclude_out))
+/// ⚠ **This replaced an asymmetric predecessor** (`resolve_peer_scope`:
+/// unresolvable `include` dropped, unresolvable `exclude` refuses the grant),
+/// which was the correct reading of the *old* §5.2 and is now simply the wrong
+/// shape — `.21` collapsed the two directions into one because there is no
+/// longer such a thing as a value that is a peer-id but unresolvable.
+fn peers_scope_readable(peers: &IdScope) -> bool {
+    peers
+        .include
+        .iter()
+        .chain(peers.exclude.iter())
+        .all(|p| p == "*" || is_canonical_peer_id(p))
 }
 
-/// The `scope_values` argument arm (b) of [`canonical_peer_id`] reads: every
-/// literal value of the entry under evaluation, both lists, in one slice.
-fn peer_scope_values(peers: &IdScope) -> Vec<String> {
-    let mut values = Vec::with_capacity(peers.include.len() + peers.exclude.len());
-    values.extend(peers.include.iter().cloned());
-    values.extend(peers.exclude.iter().cloned());
-    values
-}
-
-/// The whole `peers` dimension of §5.2 for one grant entry: resolve the grant
-/// operand (0.8.2.29), canonicalize the **target** operand (0.8.3.20), then run
-/// the literal id-scope match. `false` means *skip this grant entry*.
+/// The whole `peers` dimension of §5.2 for one grant entry (0.8.3.21).
+/// `false` means *skip this grant entry*.
 ///
-/// ⚠ **0.8.3.20 is the target half, and it is the half a same-side test cannot
-/// see.** On §1.4's internal-dispatch class — which §3.6 rule 4 calls *"the
-/// only class where this dimension does work"* — the comparand comes from a URI
-/// **a handler built**, which nothing received and so nothing canonicalized.
-/// Matched raw, an `exclude` of Y misses Y's SHA-256 form and admits it. On the
-/// inbound path §6.5 step 3 has already forced caller and target equal, which
-/// is why the gap hides: every inbound test passes either way.
+/// Three gates, all fail-closed, in §5.2's order:
 ///
-/// **A target that cannot be canonicalized does not satisfy the grant
-/// `[MUST]`** — rule 4's third fail-closed arm.
-fn peers_dimension_admits(
-    target_peer: &str,
-    raw_peers: &IdScope,
-    recorded_key: Option<RecordedPeerKey<'_>>,
-) -> bool {
-    let Some(resolved) = resolve_peer_scope(raw_peers, recorded_key) else {
+/// 1. the scope is readable ([`peers_scope_readable`]) — else the grant
+///    satisfies no dispatch;
+/// 2. the **target** is a canonical peer-id — else it satisfies no grant;
+/// 3. the literal id-scope match, byte equality under the id-scope grammar.
+///
+/// ⚠ **Gate 2 is the half a same-side test cannot see, and it survives `.21`
+/// unchanged** (0.8.3.20). On §1.4's internal-dispatch class — which §3.6 rule
+/// 4 calls *"the only class where this dimension does work"* — the comparand
+/// comes from a URI **a handler built**, which nothing received and nothing
+/// validated. On the inbound path §6.5 step 3 has already forced caller and
+/// target equal, which is why a gap here hides: every inbound test passes
+/// either way.
+fn peers_dimension_admits(target_peer: &str, raw_peers: &IdScope) -> bool {
+    if !peers_scope_readable(raw_peers) {
         return false;
-    };
-    let Some(target) = canonical_peer_id(target_peer, &peer_scope_values(raw_peers), recorded_key)
-    else {
+    }
+    if !is_canonical_peer_id(target_peer) {
         return false;
-    };
-    matches_id_scope(&target, &resolved.include, &resolved.exclude)
+    }
+    matches_id_scope(target_peer, &raw_peers.include, &raw_peers.exclude)
 }
 
 /// Check if a value matches a scope (include/exclude) (§5.4).
@@ -1009,6 +858,41 @@ pub fn unmatchable_scope_pattern(grants: &[GrantEntry]) -> Option<String> {
                 if canonicalize(pattern, ANY_FRAME) == NEVER_MATCH {
                     return Some(pattern.clone());
                 }
+            }
+        }
+    }
+    None
+}
+
+/// The **mint-side** half of `0.8.3.21`: the first `peers` value in `grants`
+/// that is neither `*` nor a peer-id in the one form §1.5 admits, or `None`.
+///
+/// §1.5's refusal table: *"in a `peers` value at mint (§3.6) the refusal is
+/// `400 unsupported_key_type`"* — the caller's code, not `invalid_path`,
+/// because the defect is the **form of an identity**, and the remedy is
+/// *present the identity in the form this protocol admits*.
+///
+/// ⛔ **Separate from [`unmatchable_scope_pattern`], and deliberately not
+/// folded into it.** That function walks `handlers` and `resources`, which are
+/// **path** scopes under §5.4's grammar; `peers` is an **id** scope whose
+/// values are peer-ids, and §5.4's path transforms do not reach it (§3.6:
+/// *"neither is a reading of the other"*). Folding the two would re-introduce
+/// the F40 over-grant — applying path canonicalization to `peers` — which is
+/// the mistake this tree already made once, in the other direction.
+///
+/// ⚠ **Mint-side only, and the evaluation side is NOT redundant with it.** A
+/// received capability is signed, so its bytes cannot be repaired: this stops
+/// one being *minted here*, and [`peers_scope_readable`] stops one that
+/// arrived from another seat satisfying anything. Neither substitutes for the
+/// other — exactly the two-layer argument `unmatchable_scope_pattern` carries.
+pub fn non_canonical_peers_value(grants: &[GrantEntry]) -> Option<String> {
+    for grant in grants {
+        let Some(peers) = grant.peers.as_ref() else {
+            continue;
+        };
+        for value in peers.include.iter().chain(peers.exclude.iter()) {
+            if value != "*" && !is_canonical_peer_id(value) {
+                return Some(value.clone());
             }
         }
     }
@@ -1159,7 +1043,7 @@ fn check_permission_inner(
             // ever did not, the disposition is denial: safe, but total.
             let default_peers = IdScope::new(vec![local_peer_id.into()]);
             let raw_peers = grant.peers.as_ref().unwrap_or(&default_peers);
-            if !peers_dimension_admits(target_peer, raw_peers, None) {
+            if !peers_dimension_admits(target_peer, raw_peers) {
                 continue;
             }
         }
@@ -1221,7 +1105,7 @@ pub fn check_permission_with_grant(
         // function so the two cannot drift (0.8.2.29 + 0.8.3.20).
         let default_peers = IdScope::new(vec![local_peer_id.into()]);
         let raw_peers = grant.peers.as_ref().unwrap_or(&default_peers);
-        if !peers_dimension_admits(target_peer, raw_peers, None) {
+        if !peers_dimension_admits(target_peer, raw_peers) {
             continue;
         }
         if let Some(rt) = resource_target {
@@ -1349,7 +1233,16 @@ pub fn check_resource_scope(
         // grant as an ordinary string and a broad grant (`*`, `/*/*`) covered
         // it. NEVER_MATCH is refused by this arm too, by construction: its
         // first segment is not a peer_id.
-        if !is_pattern(&ct) && entity_entity::EntityUri::validate_absolute_path(&ct).is_err() {
+        //
+        // 0.8.3.21 adds the form clause: a first segment that decodes as a
+        // peer-id in a form §1.5 does not admit names no peer, so it fails
+        // `validate_absolute_path` too. Without it a target under a SHA-256-form
+        // Ed25519 segment is matched as an ordinary string here — the same
+        // over-grant this arm was added to close, one spelling along.
+        if !is_pattern(&ct)
+            && (entity_entity::EntityUri::validate_absolute_path(&ct).is_err()
+                || entity_crypto::check_path_peer_id_form(&ct).is_err())
+        {
             return false;
         }
 
@@ -1556,12 +1449,44 @@ pub fn check_path_permission(
     local_peer_id: &str,
     granter_peer_id: &str,
 ) -> bool {
+    grants_admit_path(
+        operation,
+        path,
+        &authority.grants,
+        handler_pattern,
+        local_peer_id,
+        granter_peer_id,
+    )
+}
+
+/// The three-dimension loop §6.3 runs over a set of grant entries — the body of
+/// [`check_path_permission`], factored out because **row 1 evaluates it twice**
+/// (0.8.3.1): once over the principal's grants and once over the ceiling's.
+///
+/// ⛔ **One loop, two callers, deliberately.** The alternative — a second copy
+/// of the loop for the ceiling — is how a dimension gets fixed on one authority
+/// and not the other, and §6.3's own `check_caller_path` is defined as two calls
+/// of *the same* function for exactly that reason. Every rule that lands here
+/// (0.8.2.21's sentinel arm, J3's pattern subject, PR-8's two frames) lands on
+/// both halves of row 1 or on neither.
+///
+/// A [`ServeBound`] is not a [`CapabilityToken`], so it cannot be passed to
+/// [`check_path_permission`] by mistake; this is the shared primitive both go
+/// through.
+fn grants_admit_path(
+    operation: &str,
+    path: &str,
+    grants: &[GrantEntry],
+    handler_pattern: &str,
+    local_peer_id: &str,
+    granter_peer_id: &str,
+) -> bool {
     // A malformed path canonicalizes to NEVER_MATCH, which matches no grant
     // (§5.4), so it falls through to DENY below rather than being compared
     // against anything.
     let canonical_path = canonicalize(path, local_peer_id);
 
-    authority.grants.iter().any(|grant| {
+    grants.iter().any(|grant| {
         matches_scope(
             handler_pattern,
             &grant.handlers.include,
@@ -1665,6 +1590,186 @@ fn path_scope_admits_subject(
             local_peer_id,
             granter_peer_id,
         )
+}
+
+// ---------------------------------------------------------------------------
+// §6.8 row 1 — the serve bound and `check_caller_path` (0.8.3.1 / 0.8.3.2)
+// ---------------------------------------------------------------------------
+
+/// §6.8 row 1's **ceiling**: how far a caller may direct this handler
+/// `[MUST]` (§6.3 `serve_bound`; 0.8.3.2).
+///
+/// ⛔ **A bound is not an authority, and this is a distinct type for that
+/// reason.** §6.3: *"A bound is not an authority: it is only ever intersected
+/// with a principal's capability, so it is not signed and confers nothing."*
+/// Modelling it as a [`CapabilityToken`] would make it passable to
+/// [`check_permission`] / [`check_path_permission`] — i.e. usable **as** an
+/// authority — which is the substitution §6.8 row 1 forbids in as many words
+/// (*"a handler MUST NOT substitute its own grant for the caller's capability
+/// on a path whose result reaches the caller"*). A newtype makes that
+/// unrepresentable rather than merely discouraged; it has no granter, no
+/// grantee, no signature and no expiry, because none of those mean anything
+/// for a ceiling.
+///
+/// It is also why there is no `From<CapabilityToken>`: a serve bound is
+/// **constructed** by [`ServeBound::for_handler`], which is the function that
+/// knows the `max_scope`-else-own-grant rule.
+///
+/// **Frame (PR-8).** A serve bound always canonicalizes against the **local**
+/// peer: both of its sources are local. `max_scope` is a field of the local
+/// `system/handler` manifest, and a handler's own grant is self-issued — §6.8
+/// dispatch-time grant validation check 2 requires `granter == local identity`
+/// and refuses anything else. So there is no granter frame to thread, and a
+/// serve bound carrying a foreign frame is not a state this type can hold.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServeBound {
+    grants: Vec<GrantEntry>,
+}
+
+impl ServeBound {
+    /// §6.3 `serve_bound(handler, handler_grant)`: *"The manifest's `max_scope`
+    /// when declared; otherwise the handler's own grant."*
+    ///
+    /// ⚠ **The two must be separate objects before this is called, and that is
+    /// a precondition on the REGISTRATION path, not on this function.** py's
+    /// `0.8.3.2` finding was a seat holding one object in two slots, which
+    /// mints a declared `max_scope` as the own grant and widens row 2. In this
+    /// tree they are separate by construction: the own grant comes from
+    /// `requested_scope`-else-`internal_scope`-else-`[]`
+    /// (`extensions/handler-ops`'s `register`, §6.2's own pseudocode) and
+    /// `max_scope` is copied from the manifest into the `system/handler` entity
+    /// and read by nothing else. The gate is
+    /// `a_declared_max_scope_is_not_minted_as_the_handlers_own_grant`.
+    pub fn for_handler(
+        max_scope: Option<Vec<GrantEntry>>,
+        handler_grant: &CapabilityToken,
+    ) -> Self {
+        match max_scope {
+            Some(grants) => Self { grants },
+            None => Self {
+                grants: handler_grant.grants.clone(),
+            },
+        }
+    }
+
+    /// [`Self::for_handler`] reading `max_scope` straight off the
+    /// `system/handler` manifest the dispatcher resolved (§3.7).
+    ///
+    /// ⛔ **A declared-but-undecodable `max_scope` yields a bound that admits
+    /// NOTHING, never a fall back to the own grant.** The own grant is the
+    /// default *for a handler that declares no reach*; a handler that declared
+    /// one and wrote it unreadably has not said "use the default", and
+    /// resolving the ambiguity in the wider direction is how a ceiling becomes
+    /// decoration. Same asymmetry as an unresolvable `peers` exclude
+    /// (`0.8.2.29` §3.6 rule 4): *cannot tell* is not *does not apply*. The
+    /// cost is availability — every caller-serving access through that handler
+    /// refuses until the manifest is fixed — and never authority.
+    pub fn from_manifest(
+        manifest: Option<&entity_entity::Entity>,
+        handler_grant: &CapabilityToken,
+    ) -> Self {
+        let Some(manifest) = manifest else {
+            return Self::for_handler(None, handler_grant);
+        };
+        if manifest.entity_type != entity_types::TYPE_HANDLER {
+            return Self::for_handler(None, handler_grant);
+        }
+        let declared = ciborium::from_reader::<ciborium::Value, _>(manifest.data.as_slice())
+            .ok()
+            .and_then(|v| {
+                v.as_map().and_then(|m| {
+                    m.iter()
+                        .find(|(k, _)| k.as_text() == Some("max_scope"))
+                        .map(|(_, v)| v.clone())
+                })
+            });
+        let Some(declared) = declared else {
+            return Self::for_handler(None, handler_grant);
+        };
+        match declared
+            .as_array()
+            .map(|items| items.iter().map(decode_grant_entry).collect())
+        {
+            // Declared and readable.
+            Some(Ok(grants)) => Self { grants },
+            // Declared and NOT readable — admits nothing. See above.
+            Some(Err(_)) | None => Self { grants: Vec::new() },
+        }
+    }
+
+    /// The bound's scope entries. Read by [`check_caller_path`]; there is no
+    /// reason for anything else to look.
+    pub fn grants(&self) -> &[GrantEntry] {
+        &self.grants
+    }
+}
+
+/// §6.8 **row 1** — a handler-level path check on an access that exercises a
+/// **principal's** authority `[MUST]` (§6.3 `check_caller_path`; 0.8.3.1,
+/// ceiling 0.8.3.2).
+///
+/// ```text
+/// check_caller_path(operation, path, principal_capability, ceiling, handler_pattern, local_peer_id):
+///   if check_path_permission(operation, path, principal_capability, ...) != ALLOW: return DENY
+///   return check_path_permission(operation, path, ceiling, ...)
+/// ```
+///
+/// ⛔ **A single [`check_path_permission`] call is NOT row 1**, in either
+/// direction (§6.3): *"on the principal's capability alone it omits the
+/// ceiling, and on the handler's grant alone it is the substitution §6.8
+/// forbids."* Row **2** — an access on the handler's own behalf — is the single
+/// call, on `ctx.handler_grant`, and stays [`check_path_permission`].
+///
+/// ⛔ **`principal_capability` is the principal's, never a propagated one.** It
+/// is the live caller's **verified** capability, or a **standing** capability a
+/// principal armed for this handler (an installation grant, a continuation's
+/// `dispatch_capability`). The propagated `caller_capability` is attribution —
+/// measured in this tree as an inbox deliver token arriving at `system/tree:put`
+/// four hops after the delivery that minted it. The two are the same value on
+/// the wire and different values everywhere else, which is why the context
+/// carries them in **separate fields** and this parameter is filled from the
+/// principal one.
+///
+/// **Frames (PR-8), and they differ between the two calls.** The principal's
+/// `resources` patterns canonicalize against **its own granter**
+/// (`principal_granter_peer_id`, resolved from the envelope at the call site);
+/// the ceiling's canonicalize against the **local** peer, always — see
+/// [`ServeBound`]. Passing one frame for both is the V1' escalation on the
+/// principal half and a no-op on the ceiling half, so the asymmetry is in the
+/// signature rather than in a comment.
+///
+/// **Which failure, for the caller:** this returns a plain verdict. §6.8 gives
+/// both halves the same refusal — the ceiling is not a different error code,
+/// because *"a bound confers nothing"* and telling a caller which of the two
+/// refused leaks the handler's declared reach.
+pub fn check_caller_path(
+    operation: &str,
+    path: &str,
+    principal_capability: &CapabilityToken,
+    ceiling: &ServeBound,
+    handler_pattern: &str,
+    local_peer_id: &str,
+    principal_granter_peer_id: &str,
+) -> bool {
+    if !grants_admit_path(
+        operation,
+        path,
+        &principal_capability.grants,
+        handler_pattern,
+        local_peer_id,
+        principal_granter_peer_id,
+    ) {
+        return false;
+    }
+    grants_admit_path(
+        operation,
+        path,
+        ceiling.grants(),
+        handler_pattern,
+        local_peer_id,
+        // The ceiling's frame is local by construction (see `ServeBound`).
+        local_peer_id,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -3153,130 +3258,193 @@ mod tests {
         );
     }
 
-    /// The **include** direction of the same rule. Fail-safe on its own, so it
-    /// is asserted rather than assumed: canonicalization is bidirectional, not
-    /// an exclude-only patch.
+    /// ⛔ **WITHDRAWN AND INVERTED by `0.8.3.21`.** This test asserted that an
+    /// `include` of `A_ID` admits `A_SHA` — *"the same identity"* — which was
+    /// the correct `0.8.3.20` reading and is now the statement of a
+    /// non-conformance: **`A_SHA` is not an identity at all.** §1.5 admits one
+    /// `hash_type` per `key_type`, so the SHA-256 form of an Ed25519 key is
+    /// not a peer-id, and the question *"does this grant cover that peer's
+    /// other spelling"* has no referent.
     ///
-    /// This is also arm **(b)** of `canonical_peer_id` doing the work with no
-    /// stored state — the public key is recovered from the identity-form value
-    /// *in the scope under evaluation*, which is why the rule holds for a peer
-    /// this node has never contacted.
+    /// Everything the old version reasoned about — arm (b) recovering a key
+    /// from an identity-form sibling, the non-symmetric include direction, the
+    /// `RZ-E` availability residual routed off it — is **dissolved, not
+    /// fixed**. Arch: *"§1.5 no longer admits a second spelling, so none of
+    /// them has an input."*
     ///
-    /// ⚠ **And it is NOT symmetric, which is a consequence of arm (a) having no
-    /// caller here rather than of the rule.** `resolve_peer_scope` resolves the
-    /// grant's values against **the scope's own values** — §5.2: `values =
-    /// peers_scope.include + (peers_scope.exclude or [])`. **The target is not
-    /// among them.** So an `include` written in SHA-256 form with no
-    /// identity-form sibling in the same entry is unresolvable and is *dropped*,
-    /// even when the target under test would have revealed the key. An
-    /// implementation that has arm (a) — the key recorded at handshake — admits
-    /// that dispatch, and this one denies it: **a real, observable cross-impl
-    /// divergence on the availability axis**, recorded here rather than left for
-    /// a conformance run to find. Routed as the `RZ-E` residual.
+    /// Kept rather than deleted because the inputs are still the ones an
+    /// implementation gets wrong, and a test that merely disappears leaves no
+    /// record that the answer moved.
     #[test]
-    fn a_peers_include_in_identity_form_admits_the_same_identitys_sha256_form() {
+    fn a_sha256_form_value_is_not_the_same_identity_in_either_position() {
+        // The reversal, both directions. Neither is "the same identity".
         assert!(
-            allows(A_SHA, IdScope::new(vec![A_ID.into()])),
-            "include A_ID must admit A_SHA — the same identity"
+            !allows(A_SHA, IdScope::new(vec![A_ID.into()])),
+            "an include of A_ID must NOT admit A_SHA: A_SHA is not a peer-id, \
+             so it satisfies no grant (§1.5, §3.6 rule 2, 0.8.3.21). This \
+             assertion was `allows(..)` before `.21`"
+        );
+        assert!(
+            !allows(A_ID, IdScope::new(vec![A_SHA.into()])),
+            "and an include written in SHA-256 form makes the SCOPE unreadable, \
+             so the grant satisfies nothing — not even the identity it meant"
+        );
+        // ⚠ The row that used to prove arm (b) worked now proves the scope is
+        // unreadable regardless of what else is in the entry: readability is a
+        // property of EVERY value, not of whether one of them is recoverable.
+        assert!(
+            !allows(A_ID, IdScope::new(vec![A_SHA.into(), A_ID.into()])),
+            "an identity-form sibling does NOT rescue a non-canonical entry — \
+             `peers_scope_readable` is universally quantified over the scope"
+        );
+        assert!(
+            allows(A_ID, IdScope::new(vec![A_ID.into()])),
+            "control: a canonical include admits its own identity"
         );
         assert!(
             !allows(B_ID, IdScope::new(vec![A_ID.into()])),
-            "control: it admits the same identity, not any identity"
-        );
-
-        // The non-symmetric direction, pinned as characterization: what this
-        // tree does TODAY, and why. Flip it when arm (a) gains a caller.
-        assert!(
-            !allows(A_ID, IdScope::new(vec![A_SHA.into()])),
-            "a SHA-256-form INCLUDE is unresolvable from its own scope and is \
-             dropped — the target is not a scope value, so arm (b) has nothing \
-             to recover the key from. Fail-closed, and the availability cost of \
-             arm (a) being uncalled"
-        );
-        // Give the same entry an identity-form sibling and arm (b) resolves it,
-        // which proves the row above is about where the key comes from and not
-        // about the SHA-256 form being rejected outright.
-        assert!(
-            allows(A_ID, IdScope::new(vec![A_SHA.into(), A_ID.into()])),
-            "with A_ID present in the entry, the A_SHA include resolves to the \
-             same identity and the dispatch is admitted"
+            "control: and not another"
         );
     }
 
-    /// ⛔ **The dispositions of an unresolvable value are ASYMMETRIC by
-    /// position `[MUST]`** (§5.2 `resolve_peer_scope`) — and symmetry here is
-    /// the bug, not a simplification. Same asymmetry, same reason, as the
-    /// unmatchable-`exclude` arm of `matches_scope` (0.8.2.21), arriving on the
-    /// id-scope surface.
+    /// **`entity-core-keystone`'s §2 input, measured here so the cohort split
+    /// has a rust row: is a peer's OWN key "recorded"?**
     ///
-    /// `C_SHA` is a SHA-256-form handle whose identity form appears nowhere in
-    /// the scope, so arm (b) cannot recover its key and arm (a) has no caller:
-    /// unresolvable.
+    /// `ROUTING-2026-10-01-c-entity-core-keystone-0-8-3-20-is-built-on-all-five-and-it-leaves-one-question-is-a-peers-own-key-recorded`
+    /// §2: a SHA-256-form target naming the **local** peer, under a grant with
+    /// no identity-form entry for it (`{include:["*"]}` — the wildcard is not a
+    /// peer-id and carries no form to recover a key from). §3.6 rule 1 scopes
+    /// arm (a) to a key *"recorded at handshake"*, and **a peer never
+    /// handshakes with itself**, so the text does not decide it. Four of
+    /// keystone's five M1 peers store their own `system/peer` at start-up and
+    /// resolve it; go does not and denies.
+    ///
+    /// ⚠ **rust DENIES, and for a third reason worth distinguishing from both
+    /// of theirs:** arm (a) has no caller here at all (`recorded_key` is
+    /// `None` at every production site, because the peer store sits above
+    /// `core/capability` in the DAG and `check_permission`'s signature is
+    /// public surface). So we do not deny because our own key is unrecorded —
+    /// we deny because **nothing is**. Whichever way arch rules §2, a seat with
+    /// no arm (a) answers the same as a seat whose own key is not on hand, and
+    /// those are different implementations giving one answer.
+    ///
+    /// Pinned as **characterization**: it records what this tree does today and
+    /// what it is contingent on. It flips if arm (a) gains a caller AND arch
+    /// rules (a) — the local peer's key is on hand by definition.
     #[test]
-    fn an_unresolvable_peers_value_drops_an_include_and_refuses_on_an_exclude() {
-        // INCLUDE → dropped. The grant comes out narrower than written, which
-        // withholds authority; the resolvable sibling still works.
+    fn a_sha256_target_naming_the_local_peer_is_unresolvable_here() {
         assert!(
-            allows(B_ID, IdScope::new(vec![C_SHA.into(), B_ID.into()])),
-            "an unresolvable INCLUDE is dropped, not fatal — B_ID still matches"
+            !allows(A_SHA, IdScope::new(vec!["*".into()])),
+            "keystone §2's input: A_SHA names the LOCAL peer, the scope is the \
+             bare id-scope wildcard, and nothing in it carries A's key. Arm (b) \
+             has no identity-form value to recover from and arm (a) has no \
+             caller, so the target is unresolvable and rule 4's third arm \
+             denies. haskell/lean/ocaml/swift answer ALLOW on this input; go \
+             and rust answer DENY"
+        );
+        assert!(
+            allows(A_ID, IdScope::new(vec!["*".into()])),
+            "CONTROL: the SAME peer in identity form under the SAME wildcard \
+             scope is admitted — so the row above is about the FORM being \
+             unresolvable, not about the wildcard failing to match. Without \
+             this the row is satisfied by a `peers` dimension that denies \
+             everything"
+        );
+    }
+
+    /// ⛔ **WITHDRAWN AND INVERTED by `0.8.3.21`: the two positions are now
+    /// SYMMETRIC, and that is the rule rather than a simplification of it.**
+    ///
+    /// This test asserted the opposite at `[MUST]` strength — unresolvable
+    /// `include` **dropped**, unresolvable `exclude` **refuses the grant** —
+    /// and it was right for `0.8.3.20`. `.21` collapses both into one
+    /// disposition because the state the asymmetry managed no longer exists:
+    /// there is no value that is a peer-id *and* unresolvable. §3.6 rule 2:
+    /// *"a grant whose `peers` scope holds a value that is neither `*` nor a
+    /// peer-id satisfies no dispatch `[MUST]`, whether the value sits in
+    /// `include` or in `exclude`."*
+    ///
+    /// ⚠ **The `exclude` fail-open this guarded is closed structurally, not by
+    /// a tri-state.** Same conclusion `entity-core-go` reached building `.21`
+    /// (`ROUTING-2026-10-02-d` §2): once an unreadable scope satisfies
+    /// nothing, there is no *"unresolvable exclude admits the peer"* path left
+    /// to defend.
+    #[test]
+    fn a_non_canonical_value_sinks_the_whole_entry_from_either_position() {
+        // INCLUDE — no longer "dropped". A sibling does not rescue the entry.
+        assert!(
+            !allows(B_ID, IdScope::new(vec![C_SHA.into(), B_ID.into()])),
+            "a non-canonical INCLUDE makes the scope unreadable, so the grant \
+             satisfies nothing — B_ID no longer rides alongside it. This \
+             assertion was `allows(..)` before `.21`"
         );
         assert!(
             !allows(C_SHA, IdScope::new(vec![C_SHA.into(), B_ID.into()])),
-            "and the dropped entry grants nothing: C_SHA is not admitted by its \
-             own unresolvable include"
-        );
-        // An include list that empties covers no peer at all.
-        assert!(
-            !allows(B_ID, IdScope::new(vec![C_SHA.into()])),
-            "an include list that resolves to empty covers nobody"
+            "and the non-canonical value still grants nothing to itself"
         );
 
-        // EXCLUDE → refuses the whole grant entry. Treating "cannot tell" as
-        // "does not match" would carve out nothing and admit the peer the
-        // operator excluded.
+        // EXCLUDE — same disposition, reached by the same predicate rather
+        // than by its own special case.
         assert!(
             !allows(
                 B_ID,
                 IdScope::with_exclude(vec!["*".into()], vec![C_SHA.into()])
             ),
-            "an unresolvable EXCLUDE must refuse the grant entry — this denies \
-             B_ID, who is NOT the excluded peer, and that is the point: we \
-             cannot tell whether B_ID is the identity C_SHA names"
+            "a non-canonical EXCLUDE must not carve out nothing — the grant is \
+             unreadable and satisfies no dispatch"
+        );
+
+        // Control: the same shapes, canonical throughout, still work.
+        assert!(
+            allows(B_ID, IdScope::new(vec![A_ID.into(), B_ID.into()])),
+            "control: a readable scope admits a member"
+        );
+        assert!(
+            !allows(
+                A_ID,
+                IdScope::with_exclude(vec!["*".into()], vec![A_ID.into()])
+            ),
+            "control: and a readable exclude bites, by byte equality"
         );
     }
 
-    /// **`scope_values` is BOTH lists, not the include list `[MUST]`** — §5.2:
-    /// `values = peers_scope.include + (peers_scope.exclude or [])`.
+    /// ⛔ **WITHDRAWN by `0.8.3.21` — `scope_values` has no input left.**
     ///
-    /// This is the one place the rule is observable, and getting it wrong fails
-    /// loudly rather than subtly: an `exclude` written in SHA-256 form whose
-    /// identity form appears only in the **include** list resolves here and
-    /// narrows the entry by one peer. Feed the exclude loop its own list alone
-    /// and that entry becomes unresolvable, `resolve_peer_scope` returns
-    /// `None`, and the grant is refused **for every peer** — a working
-    /// deployment goes dark.
+    /// This drove §5.2's `values = peers_scope.include + exclude` rule, which
+    /// existed so arm (b) of `canonical_peer_id` could recover a key for a
+    /// SHA-256-form `exclude` from an identity-form `include`. With one form
+    /// per `key_type` there is nothing to recover and no `scope_values`
+    /// argument anywhere in the tree.
     ///
-    /// **Teeth:** pass `&peers.exclude` instead of `&values` in
-    /// `resolve_peer_scope`'s exclude loop and the first row flips to denied.
+    /// Re-pointed at the fact that replaced it: **`peers` matching is byte
+    /// equality** (§1.5: *"every comparison of peer-ids is byte equality, and
+    /// no comparison needs a public key"*). The mixed-form entry this test was
+    /// built from is now simply an unreadable scope.
     #[test]
-    fn scope_values_spans_both_lists_so_a_sha256_exclude_resolves_from_an_include() {
-        // A_SHA is A_ID in the other form; its key is recoverable only from
-        // A_ID, which lives in the INCLUDE list.
+    fn peers_matching_is_byte_equality_over_one_form() {
+        // The old fixture: an identity-form include and a SHA-256-form
+        // exclude. Once "two spellings of A" is not a thing, this is just a
+        // scope with a non-peer-id in it.
         let mixed = IdScope::with_exclude(vec![A_ID.into(), B_ID.into()], vec![A_SHA.into()]);
         assert!(
-            allows(B_ID, mixed.clone()),
-            "the SHA-256-form exclude resolves from the include list, so the \
-             entry narrows to {{A, B}} minus A and B is still admitted. If the \
-             exclude were unresolvable the whole grant would be refused and B \
-             would go dark"
+            !allows(B_ID, mixed.clone()),
+            "the entry is unreadable, so B goes dark — and under `.21` that is \
+             CORRECT, because the author wrote an exclude naming no peer. This \
+             assertion was `allows(..)` before `.21`"
+        );
+        assert!(!allows(A_ID, mixed.clone()), "and A is not admitted either");
+        assert!(!allows(A_SHA, mixed), "nor the non-peer-id itself");
+
+        // What the author meant, spelled in the one admitted form, works by
+        // byte equality alone — no key lookup, no recovery, no second table.
+        let canonical = IdScope::with_exclude(vec![A_ID.into(), B_ID.into()], vec![A_ID.into()]);
+        assert!(
+            allows(B_ID, canonical.clone()),
+            "B is admitted: include matches by byte equality"
         );
         assert!(
-            !allows(A_ID, mixed.clone()),
-            "and the resolved exclude does bite: A is excluded in identity form"
-        );
-        assert!(
-            !allows(A_SHA, mixed),
-            "in either form — A_SHA and A_ID are one identity on both operands"
+            !allows(A_ID, canonical),
+            "A is excluded: exclude matches by byte equality"
         );
     }
 
@@ -3375,51 +3543,118 @@ mod tests {
         );
     }
 
-    /// **`canonical_peer_id` is the single definition (0.8.3.20), so its arms
-    /// are driven directly** — a value that is already canonical, the two
-    /// recovery arms, and the three ways it returns `None`.
+    /// ⭐ **`is_canonical_peer_id` is the whole of §1.5's form question now
+    /// (0.8.3.21)** — the predicate that replaced `canonical_peer_id` and its
+    /// two recovery arms.
+    ///
+    /// ⛔ **This test used to assert the opposite and was green.** It drove
+    /// `canonical_peer_id(A_SHA, [A_ID]) == Some(A_ID)` — *"arm (b) recovers
+    /// the key from an identity-form value of the scope"* — which was a
+    /// correct reading of `0.8.3.20` and is a **non-conformance** under
+    /// `0.8.3.21`: the SHA-256 form of an Ed25519 key is not a peer-id, so
+    /// there is nothing to recover and nothing to recover it from. Arch's
+    /// ruling is explicit that *"checks that assert acceptance of a
+    /// non-canonical form now assert a non-conformance and are withdrawn."*
+    /// Inverted rather than deleted, because the input is still the one that
+    /// matters and the answer is what moved.
     #[test]
-    fn canonical_peer_id_arms() {
-        // Already canonical for its key type — identity form for Ed25519.
-        assert_eq!(canonical_peer_id(A_ID, &[], None).as_deref(), Some(A_ID));
-        // Arm (b): recovered from an identity-form value in the scope.
-        assert_eq!(
-            canonical_peer_id(A_SHA, &[A_ID.to_string()], None).as_deref(),
-            Some(A_ID),
-            "arm (b) recovers the key from an identity-form value of the scope"
+    fn only_the_one_form_per_key_type_is_a_peer_id() {
+        // Ed25519's canonical form is identity-multihash.
+        assert!(
+            is_canonical_peer_id(A_ID),
+            "an identity-form Ed25519 peer-id is THE form §1.5 admits"
         );
-        // Arm (b) is keyed on the KEY, not on the presence of any identity-form
-        // entry.
+
+        // ⛔ The reversal. Every one of these was `Some(...)` before `.21`.
+        for (label, value) in [
+            ("the SHA-256 form of a key we hold", A_SHA),
+            ("the SHA-256 form of another identity", C_SHA),
+        ] {
+            assert!(
+                !is_canonical_peer_id(value),
+                "{label}: the SHA-256 form of an Ed25519 key is NOT a peer-id \
+                 (§1.5, 0.8.3.21) — no scope value and no recorded key makes it one"
+            );
+        }
+
+        // And the two structural refusals, which `.21` did not change.
+        assert!(!is_canonical_peer_id("not-a-peer-id"), "does not decode");
+        assert!(
+            !is_canonical_peer_id("2DFfrCdapVgjiNBPRUdNpwKLfLsmUaKHod4jmhakzBDs3W"),
+            "Base58-shaped, decodes to an unallocated key_type"
+        );
+
+        // ⚠ The carve-out that survives: SHA-256-form IS canonical for a key
+        // type whose §1.5 row says so. `.21` removed the SECOND spelling, not
+        // the SHA-256 form — a reader who deletes the form outright breaks
+        // Ed448, whose 57-byte key does not fit the identity form.
+        let ed448 = entity_crypto::Ed448Keypair::from_seed(&[7u8; 57]).expect("ed448 seed");
+        assert!(
+            is_canonical_peer_id(ed448.peer_id().as_str()),
+            "Ed448's canonical form IS SHA-256-form (§1.5 table) and stays admissible"
+        );
+    }
+
+    /// `peers_scope_readable` fails closed in **both** positions — the
+    /// symmetry `.21` introduced, replacing `resolve_peer_scope`'s
+    /// drop-include / refuse-exclude asymmetry.
+    ///
+    /// ⚠ **The `exclude` row is the one with history.** It was the fail-open
+    /// arch flagged as a *security* item for go: an `exclude` the verifier
+    /// could not read carved out nothing, so the grant came out silently wider
+    /// than its author wrote. Under `.21` it does not need its own disposition
+    /// — the scope is simply unreadable, and an unreadable scope satisfies
+    /// nothing from either side.
+    #[test]
+    fn an_unreadable_peers_scope_satisfies_nothing_in_either_position() {
+        assert!(
+            !peers_scope_readable(&IdScope::new(vec![A_SHA.into()])),
+            "an unreadable INCLUDE must not grant"
+        );
+        assert!(
+            !peers_scope_readable(&IdScope::with_exclude(vec!["*".into()], vec![A_SHA.into()])),
+            "an unreadable EXCLUDE must not carve out nothing — the fail-open"
+        );
+        assert!(
+            peers_scope_readable(&IdScope::with_exclude(vec!["*".into()], vec![A_ID.into()])),
+            "control: `*` plus a canonical peer-id is readable"
+        );
+    }
+
+    /// The mint-side refusal (§3.6; `400 unsupported_key_type`), driven at the
+    /// predicate so the handler test does not have to enumerate shapes.
+    #[test]
+    fn minting_a_peers_value_in_a_form_1_5_does_not_admit_is_caught() {
+        let grant = |peers: IdScope| GrantEntry {
+            handlers: PathScope::new(vec!["/*/*".into()]),
+            resources: PathScope::new(vec!["/*/*".into()]),
+            operations: IdScope::all(),
+            peers: Some(peers),
+            constraints: None,
+            allowances: None,
+        };
         assert_eq!(
-            canonical_peer_id(A_SHA, &[B_ID.to_string()], None),
+            non_canonical_peers_value(&[grant(IdScope::new(vec![A_SHA.into()]))]).as_deref(),
+            Some(A_SHA),
+            "a SHA-256-form Ed25519 value in `include` is refused at mint"
+        );
+        assert_eq!(
+            non_canonical_peers_value(&[grant(IdScope::with_exclude(
+                vec!["*".into()],
+                vec![A_SHA.into()]
+            ))])
+            .as_deref(),
+            Some(A_SHA),
+            "and in `exclude` — one disposition, both positions"
+        );
+        assert_eq!(
+            non_canonical_peers_value(&[grant(IdScope::with_exclude(
+                vec!["*".into()],
+                vec![A_ID.into()]
+            ))]),
             None,
-            "a different identity's identity-form value must not resolve A_SHA"
+            "control: canonical values mint"
         );
-        // Arm (a): a recorded public key, which is the arm with no production
-        // caller today — driven here so it is tested rather than merely written.
-        let pk_a = [0x11u8; 32];
-        let lookup = |_: &str| Some(pk_a.to_vec());
-        assert_eq!(
-            canonical_peer_id(A_SHA, &[], Some(&lookup)).as_deref(),
-            Some(A_ID),
-            "arm (a) resolves from a recorded key with nothing in the scope"
-        );
-        // A recorded key that does not verify is a wrong record, and must not
-        // mint a canonical form.
-        let wrong = |_: &str| Some(vec![0x99u8; 32]);
-        assert_eq!(
-            canonical_peer_id(A_SHA, &[], Some(&wrong)),
-            None,
-            "a recorded key that does not verify must be refused, not trusted"
-        );
-        // The three None shapes.
-        assert_eq!(canonical_peer_id("not-a-peer-id", &[], None), None);
-        assert_eq!(
-            canonical_peer_id("2DFfrCdapVgjiNBPRUdNpwKLfLsmUaKHod4jmhakzBDs3W", &[], None),
-            None,
-            "the old fixture: Base58-shaped, decodes to an unallocated key_type"
-        );
-        assert_eq!(canonical_peer_id(C_SHA, &[], None), None, "key not on hand");
     }
 
     /// **0.8.2.16 in the DELEGATION path — the two defects core-go found in
@@ -3631,7 +3866,20 @@ mod tests {
     #[test]
     fn foreign_granted_peer_relative_resources_reach_nothing_locally() {
         // The cap is minted by REMOTE and presented against LOCAL_PEER.
-        const REMOTE_GRANTER: &str = "2KRemoteGranterBase58xxxxxxxxxxxxxxxxxxxxxxxxx";
+        // ⛔ **Was a fabricated placeholder** —
+        // `"2KRemoteGranterBase58xxxxxxxxxxxxxxxxxxxxxxxxx"`, 46 Base58 chars,
+        // which satisfied the old syntactic `is_peer_id` and nothing else.
+        // Under `0.8.3.21` a made-up Base58 string is not a peer-id at the
+        // dispatch, path or readability gates, so `/{REMOTE_GRANTER}/…` stopped
+        // validating and this test's granter-namespace arm went red.
+        //
+        // ⚠ **The failure is the check starting to work, not the migration
+        // breaking something** — and it is the predicted class:
+        // `entity-core-go` hit the same thing and had to migrate placeholders
+        // to real minted ids across six packages (`ROUTING-2026-10-02-d` §2).
+        // A real canonical peer-id distinct from `LOCAL_PEER` is the fixture
+        // the assertions actually meant.
+        const REMOTE_GRANTER: &str = B_ID;
         let target = ResourceTarget {
             targets: vec![format!("/{}/system/registry", LOCAL_PEER)],
             exclude: vec![],
@@ -4419,6 +4667,198 @@ mod tests {
                 &format!("/{}/public", LOCAL_PEER)
             ),
             "CONTROL: and a working exclusion is not a check that denies everything"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // §6.8 row 1 — `serve_bound` + `check_caller_path` (0.8.3.1 / 0.8.3.2)
+    // -----------------------------------------------------------------
+
+    /// A grant covering `get` on everything, for whichever authority needs it.
+    fn wide_get() -> Vec<GrantEntry> {
+        vec![GrantEntry {
+            handlers: PathScope::new(vec!["system/tree".into()]),
+            resources: PathScope::new(vec!["/*/*".into()]),
+            operations: IdScope::new(vec!["get".into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        }]
+    }
+
+    /// A grant covering `get` only under `app/`.
+    fn narrow_get() -> Vec<GrantEntry> {
+        vec![GrantEntry {
+            handlers: PathScope::new(vec!["system/tree".into()]),
+            resources: PathScope::new(vec![format!("/{}/app/*", LOCAL_PEER)]),
+            operations: IdScope::new(vec!["get".into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        }]
+    }
+
+    /// ⛔ **Row 1 is a CONJUNCTION, and the four-row truth table is the whole
+    /// of `0.8.3.1` — *"Both MUST pass"*.**
+    ///
+    /// The two single-authority readings each pass two of these four rows, and
+    /// each of them is a different shipped defect:
+    ///
+    /// | principal | ceiling | row 1 | the principal-only reading | the ceiling-only reading |
+    /// |---|---|---|---|---|
+    /// | covers | covers | ALLOW | ALLOW ✓ | ALLOW ✓ |
+    /// | covers | does not | DENY | **ALLOW ✗** — the ceiling omitted | DENY ✓ |
+    /// | does not | covers | DENY | DENY ✓ | **ALLOW ✗** — §6.8's substitution |
+    /// | does not | does not | DENY | DENY ✓ | DENY ✓ |
+    ///
+    /// So **a test set that only drives rows 1 and 4 measures nothing**: under
+    /// both wrong readings it is green, because those are the rows where the
+    /// two authorities AGREE. This is the same shape as `F67` — *whenever an
+    /// outcome is reachable from more than one source of authority, the check
+    /// set needs a row where the sources disagree.* Rows 2 and 3 are that pair,
+    /// and they must redden in **opposite** directions under the two mutations.
+    #[test]
+    fn row_one_denies_unless_the_principal_and_the_ceiling_both_pass() {
+        let under_app = format!("/{}/app/notes", LOCAL_PEER);
+        let elsewhere = format!("/{}/other/notes", LOCAL_PEER);
+        let wide = make_token(wide_get());
+        let narrow = make_token(narrow_get());
+        // Declared `max_scope` is the ceiling's other source, and the one that
+        // can differ from the own grant — so the table drives it through
+        // `for_handler`'s declared arm rather than fabricating a `ServeBound`.
+        let bound = |g: Vec<GrantEntry>| ServeBound::for_handler(Some(g), &wide);
+        let row = |principal: &CapabilityToken, ceiling: &ServeBound, path: &str| {
+            check_caller_path(
+                "get",
+                path,
+                principal,
+                ceiling,
+                "system/tree",
+                LOCAL_PEER,
+                LOCAL_PEER,
+            )
+        };
+
+        assert!(
+            row(&wide, &bound(wide_get()), &elsewhere),
+            "row 1 of the table: both cover → ALLOW. This row is green under \
+             BOTH wrong readings, which is why it cannot be the only one"
+        );
+        assert!(
+            !row(&wide, &bound(narrow_get()), &elsewhere),
+            "row 2, THE DISCRIMINATOR FOR THE CEILING: a principal covering the \
+             path, a serve bound that does not. A peer that omits the ceiling \
+             (one check_path_permission on the caller capability) answers ALLOW \
+             here, and that is 0.8.3.1's first failure mode"
+        );
+        assert!(
+            !row(&narrow, &bound(wide_get()), &elsewhere),
+            "row 3, THE DISCRIMINATOR FOR THE PRINCIPAL: a ceiling covering the \
+             path, a principal that does not. A peer that checks only the \
+             handler's grant answers ALLOW here — §6.8's forbidden substitution, \
+             *a handler MUST NOT substitute its own grant for the caller's \
+             capability on a path whose result reaches the caller*"
+        );
+        assert!(
+            !row(&narrow, &bound(narrow_get()), &elsewhere),
+            "row 4: neither covers → DENY, green under every reading"
+        );
+        assert!(
+            row(&narrow, &bound(narrow_get()), &under_app),
+            "CONTROL, and it is not optional: the narrow pair still ALLOWS the \
+             path it does cover. Without it every assertion above is satisfied \
+             by a function that returns false"
+        );
+    }
+
+    /// §6.3 `serve_bound`: *"The manifest's `max_scope` when declared;
+    /// otherwise the handler's own grant."*
+    ///
+    /// ⚠ **The second row is the one that matters and it is about a
+    /// PRECONDITION, not about this function.** py's `0.8.3.2` finding was a
+    /// seat holding the own grant and `max_scope` in one object, which mints a
+    /// declared `max_scope` AS the own grant and widens row 2 — the ceiling
+    /// then confers authority, which is exactly what a bound must never do.
+    /// Here they are separate by construction: the own grant comes from
+    /// `requested_scope`-else-`internal_scope`-else-`[]` and nothing in the
+    /// tree reads `max_scope` as a grant.
+    #[test]
+    fn a_declared_max_scope_is_not_minted_as_the_handlers_own_grant() {
+        let own = make_token(wide_get());
+
+        let defaulted = ServeBound::for_handler(None, &own);
+        assert_eq!(
+            defaulted.grants(),
+            own.grants.as_slice(),
+            "undeclared → the handler's own grant IS the bound (0.8.3.2); it is \
+             never absent, which is what makes *Both MUST pass* always bind"
+        );
+
+        let declared = ServeBound::for_handler(Some(narrow_get()), &own);
+        assert_eq!(
+            declared.grants(),
+            narrow_get().as_slice(),
+            "declared → the manifest's max_scope IS the bound"
+        );
+        assert_eq!(
+            own.grants,
+            wide_get(),
+            "and the own grant is UNTOUCHED by the declaration — the two are \
+             separate objects. A seat that returns one object for both slots \
+             passes the row above and fails this one"
+        );
+    }
+
+    /// ⛔ **A declared-but-undecodable `max_scope` admits NOTHING, and never
+    /// falls back to the own grant.**
+    ///
+    /// The own grant is the default *for a handler that declared no reach*. A
+    /// handler that declared one and wrote it unreadably has not asked for the
+    /// default, and resolving that ambiguity in the wider direction is how a
+    /// ceiling becomes decoration. Same asymmetry as an unresolvable `peers`
+    /// exclude (`0.8.2.29` §3.6 rule 4): *cannot tell* is not *does not apply*.
+    #[test]
+    fn an_undecodable_max_scope_is_a_ceiling_that_admits_nothing() {
+        let own = make_token(wide_get());
+        let manifest = entity_entity::Entity::new(
+            entity_types::TYPE_HANDLER,
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
+                entity_ecf::text("max_scope"),
+                // Declared, and not an array of grant entries.
+                entity_ecf::text("nonsense"),
+            )])),
+        )
+        .unwrap();
+
+        let bound = ServeBound::from_manifest(Some(&manifest), &own);
+        assert!(
+            bound.grants().is_empty(),
+            "a declared max_scope that does not decode denies every \
+             caller-serving access through this handler — availability, never \
+             authority"
+        );
+
+        let no_field = entity_entity::Entity::new(
+            entity_types::TYPE_HANDLER,
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
+                entity_ecf::text("interface"),
+                entity_ecf::text("system/handler/x"),
+            )])),
+        )
+        .unwrap();
+        assert_eq!(
+            ServeBound::from_manifest(Some(&no_field), &own).grants(),
+            own.grants.as_slice(),
+            "CONTROL: a manifest with no max_scope at all takes the own-grant \
+             default. Without this row the one above is satisfied by a function \
+             that always returns an empty bound, which would refuse every \
+             caller-serving access in the system"
+        );
+        assert_eq!(
+            ServeBound::from_manifest(None, &own).grants(),
+            own.grants.as_slice(),
+            "CONTROL: and so does a handler the dispatcher resolved with no \
+             manifest entity at all (a registry-only bootstrap resolution)"
         );
     }
 

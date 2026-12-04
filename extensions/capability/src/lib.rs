@@ -172,6 +172,25 @@ impl CapabilityHandler {
         // reach different authorization decisions on the same capability bytes.
         // The evaluation-side deny in `matches_scope` / `check_resource_scope`
         // is the other layer and neither substitutes for the other.
+        // §1.5 / §3.6 (0.8.3.21) — a `peers` value that is not a peer-id in
+        // the one form §1.5 admits is refused HERE, at mint, with the key-type
+        // code: *"in a `peers` value at mint (§3.6) the refusal is `400
+        // unsupported_key_type`."* Not `invalid_path` — the value is an
+        // identity in a form this protocol does not admit, not a path.
+        if let Some(bad) = entity_capability::non_canonical_peers_value(&req.grants) {
+            return Ok(HandlerResult::error(
+                STATUS_BAD_REQUEST,
+                error_entity(
+                    "unsupported_key_type",
+                    &format!(
+                        "`peers` value {:?} is not a peer-id in the one form §1.5 admits \
+                         for its key_type — each identity has exactly one peer-id string \
+                         (§1.5, §3.6, 0.8.3.21)",
+                        bad
+                    ),
+                ),
+            ));
+        }
         if let Some(bad) = entity_capability::unmatchable_scope_pattern(&req.grants) {
             return Ok(HandlerResult::error(
                 STATUS_BAD_REQUEST,
@@ -472,6 +491,25 @@ impl CapabilityHandler {
         // widening compounds: `is_attenuated` reads the child's `exclude` as a
         // narrowing, so an unmatchable exclude passes the subset check as
         // though it narrowed and then carves out nothing at use.
+        // §1.5 / §3.6 (0.8.3.21) — a `peers` value that is not a peer-id in
+        // the one form §1.5 admits is refused HERE, at mint, with the key-type
+        // code: *"in a `peers` value at mint (§3.6) the refusal is `400
+        // unsupported_key_type`."* Not `invalid_path` — the value is an
+        // identity in a form this protocol does not admit, not a path.
+        if let Some(bad) = entity_capability::non_canonical_peers_value(&req.grants) {
+            return Ok(HandlerResult::error(
+                STATUS_BAD_REQUEST,
+                error_entity(
+                    "unsupported_key_type",
+                    &format!(
+                        "`peers` value {:?} is not a peer-id in the one form §1.5 admits \
+                         for its key_type — each identity has exactly one peer-id string \
+                         (§1.5, §3.6, 0.8.3.21)",
+                        bad
+                    ),
+                ),
+            ));
+        }
         if let Some(bad) = entity_capability::unmatchable_scope_pattern(&req.grants) {
             return Ok(HandlerResult::error(
                 STATUS_BAD_REQUEST,

@@ -464,3 +464,36 @@ from here.** Memory is where a finding waits while it is still only prose.
   correction. Gate the ordering with a test that can tell the two apart —
   `test_builtin_apply_rejects_capability_or_resource` uses unresolvable hashes, so early
   rejection yields `invalid_expression` and late would yield `not_found`.
+
+## Correcting a control does not correct the readings taken under the old one
+
+- ⛔ **A watermark, a gate, a scanner — fix the rule and the readings already
+  recorded under the broken rule are STILL BROKEN, and they read as clean.**
+  *(Candidate: bit us once, 2026-10-02, one day after we wrote the rule and
+  routed it to the cohort.)* On 2026-10-01 the date-only watermark hid seven
+  packets; we promoted *record the LETTER, not just the date* into `AGENTS.md`
+  **and** into the shared overlay, and moved the two trackers the miss was found
+  on. **The other three trackers kept their date-only lines**, and
+  `TRACKER-entity-core-py.md`'s said in as many words: *"their outbox holds
+  exactly one packet … a real empty scan rather than a checkout that was not
+  refreshed."* It was not an empty scan. py's `-a` and `-b` were both dated to
+  the watermark's day, and `-a` was addressed **`To:` us** with two direct asks.
+  Nothing was missed on the substance — both asks were already satisfied in this
+  tree — **and that is luck, not the control working.**
+  **Two transferable parts.**
+  (a) **The failure mode of a corrected control is a CONFIDENT NEGATIVE
+  CLAIM left standing in prose.** The stale sentence was not a missing check; it
+  was a paragraph asserting a clean scan, written to be reassuring, and it
+  survived the fix because the fix was to the *rule* and not to the *readings*.
+  A stale `⚠` warning is harmless; a stale "we looked and there was nothing" is
+  the thing that stops the next session looking.
+  (b) **Promotion has a sweep step and this repo already knows it** — it is the
+  same shape as *a rule promoted at one site and not swept at its restatements*
+  (`L23`), with the restatements being **recorded measurements** rather than
+  code. The ratchet's *"if it didn't land, it didn't land"* is about the rule;
+  this is about everything the rule invalidates.
+  **Enforcement:** when a scanning rule changes, `grep` every artifact written
+  under it and **re-take the reading**, in the same session — here
+  `grep -l 'Last read' docs/status/TRACKER-*.md` is a five-file closed list, and
+  a tracker whose line lacks a letter is a tracker that has not been re-scanned.
+  The id of the rule is not the fix; the re-scan is.

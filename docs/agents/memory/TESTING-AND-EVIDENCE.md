@@ -549,3 +549,67 @@ from here.** Memory is where a finding waits while it is still only prose.
   `entity://{pid}/…` is remote, and `grep -n 'entity://' bindings/sdk/src/sdk.rs` finds the sites
   that actually leave the process. Same family as the `is_connect_path` bite — a path helper that
   reads plausibly and routes somewhere else — pointed at a test instead of a guard.
+
+## A refusal that moves, under a file of refusals
+
+- ⛔ **A file whose rows all assert the SAME refusal cannot tell you that the
+  refusal moved — add a positive control before you add a gate.** *(Candidate:
+  2026-10-02, landing the `0.8.3.1` ceiling at `compute:install`. Caught by
+  asking why the suite was green, not by a failure.)* Every `install` row in
+  `extensions/compute` asserts `403 capability_denied`: an uncovered caller, an
+  absent caller, an undecodable one. The row-1 ceiling added a NEW `403` ahead
+  of all of them — an absent `ctx.serve_bound` denies — and the whole file
+  stayed green while `install` had become **unreachable**. Nothing in the crate
+  could distinguish *refused for the reason this row names* from *refused before
+  the row's subject was ever evaluated*.
+  **This is the other direction of a rule already here.** The recorded shape is
+  *a negative security test can PASS for the wrong reason — refused upstream of
+  the gate — so "refused" is worth nothing until the restore mutation shows the
+  probe reaches the gate.* That one is about a probe that never arrives. This one
+  is about a gate that **moves in front of** a probe that used to arrive, which
+  no mutation of the original defect can surface, because the original defect is
+  not what is refusing any more.
+  **Enforcement, and it is cheap:** before adding a refusal to a code path, grep
+  the path's test module for an assertion of **success** on it
+  (`assert_eq!(…status, 200)` / `Answer::Served`). If there is none, write it
+  first — it is the row that makes every refusal in the file attributable, and it
+  is the row your new gate will redden if you placed it wrong. Same pass found
+  the ordering bug: the ceiling resolution had to sit **below** §3.3's resource
+  arity check, because an install with no `resource` is `400 path_required` and
+  resolving first turned it into a `403`. Lowest-numbered-failing-step (§9.1), and
+  the only row that saw it was an existing positive-ish one asserting the `400`.
+
+- ⭐ **A strict admission rule RETIRES every fixture built from the bytes it now
+  refuses — and the replacement has to be MEASURED, not picked off a list.**
+  *(Candidate: 2026-10-02, building `0.8.3.23` + ECF 1.10.)*
+
+  `0.8.3.23` made this peer refuse non-canonical ECF at the receive boundary. Two
+  §5.4 byte-fidelity checks here were built on `{"v": 1}` with a non-minimal `1`
+  — `merge_byte_fidelity_vector` (cross-peer) and `core/tree`'s in-process twin —
+  and both instantly went red for the *right* reason, which meant they had
+  stopped measuring byte fidelity at all. `entity-core-go`'s
+  `merge_noncanonical_byte_fidelity` had the identical defect; arch routed it as
+  `ROUTING-2026-10-02-a` §3.2.
+
+  **The trap is the replacement.** These checks only have teeth if the fixture
+  survives admission AND is destroyed by a decode-and-rebuild. Arch offered a
+  candidate list — *an unknown field, `null` versus absent, a float16, an integer
+  versus an equal float, a large integer*. **Every single one survives this
+  codec's round trip byte-for-byte**, because `to_ecf` emits shortest floats,
+  sorts length-first, and handles `u64` past `i64::MAX`. Taking any of them on
+  faith would have left two green, toothless checks and a report saying byte
+  fidelity was covered.
+
+  Measured (`ciborium` 0.2.2 + `entity_ecf::to_ecf`): the one canonical value
+  that does **not** survive is **`undefined` (`0xF7`)** — it decodes and is
+  written back as `null` (`0xF6`). That is the fixture both checks now use.
+
+  **Enforcement — the probe, not the answer.** Before trusting a fidelity
+  fixture, run it: `to_ecf(from_reader(bytes)) != bytes` is the whole predicate,
+  and it takes one throwaway test. ⚠ **The answer is codec-specific and does not
+  transfer** — a seat whose decoder preserves `undefined` needs its own
+  measurement, which is why the routed finding is the *method*. The generalization
+  is the one this file already carries in another costume: **a fixture the codec
+  can author measures the codec, not the boundary** — and a spec change can turn
+  a good fixture into an unauthorable one overnight, silently, from outside the
+  repo.

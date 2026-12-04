@@ -45,7 +45,48 @@ pub struct HelloData {
     /// key types this peer can verify. Absent on the wire defaults to
     /// `["ed25519"]` (§4.5).
     pub key_types: Vec<String>,
-    pub timestamp: Option<u64>,
+    /// `hello.timestamp` — **required**, an unsigned integer, and its value is
+    /// never a reason to refuse (§3.8; §4.6; §4.7 step 4; 0.8.3.22).
+    ///
+    /// ⛔ **Not `Option<u64>`, and the type IS the fix.** This field was
+    /// optional here and every one of the six `HelloData` constructions in the
+    /// tree set it to `None`, so `to_entity` emitted no `timestamp` key at all
+    /// — which `entity-core-go` @ `0d70141` refuses `400 invalid_request`.
+    /// `entity-browser-rust` measured it live
+    /// (`ROUTING-2026-10-02-a-entity-core-rust-…`): a real browser dialling a
+    /// real go peer, handshake complete at 14:01 and **refused at `hello`** at
+    /// 14:45 with nothing but go's version moving. For that window every
+    /// core-rust peer — browser, Tauri desktop node, Godot binding — could not
+    /// dial a go peer at all.
+    ///
+    /// ⚠ **An `Option` here made the omission invisible to this whole cohort**,
+    /// because our own responder did not enforce the member either: rust↔rust
+    /// passed in both directions. That is *cohort-consistent, not independent
+    /// convergence* — a missing required member cannot be seen by a cohort
+    /// uniformly permissive about it, and it took a second implementation
+    /// dialling us for real. Making the field non-optional moves the obligation
+    /// from "remember it at six call sites" to the compiler, which is the only
+    /// reason the **next** required member will not land the same way.
+    pub timestamp: u64,
+}
+
+/// A `hello.timestamp` value for a hello we are about to send: milliseconds
+/// since the Unix epoch (§3.8; 0.8.3.22).
+///
+/// §4.6 makes the value **informational** — a responder MUST NOT refuse a
+/// `hello` for it, including for clock skew — so the unit is not a cross-impl
+/// agreement and ms-vs-s is not an interop question. `entity-core-py` also
+/// sends `now_ms`; matching it keeps the cohort's three values comparable in a
+/// log, which is the only thing the choice buys.
+///
+/// `web_time`, not `std::time`: `SystemTime::now()` **panics** on
+/// wasm32-unknown-unknown, and the browser is the transport that found this
+/// bug in the first place.
+pub fn hello_timestamp_now() -> u64 {
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 impl HelloData {
@@ -108,6 +149,17 @@ impl HelloData {
         // "Not of its declared type" lands here too, and by construction: the
         // decode loop above leaves a wrongly-typed `nonce` (text instead of
         // bytes) as `None`, which is the same input to this rule.
+        //
+        // ⚠ **The member list above is illustrative, and reading it as closed
+        // is what cost this tree `0.8.3.22`.** §4.7 step 4 says so in terms:
+        // *"§3.8's declarations define membership and the members named here
+        // are illustrative; the connect handler owes this step at every
+        // type-conformance level (§2.11)."* The enumeration here was written
+        // against the pre-`0.8.3.22` text, `timestamp` was added to §3.8, and
+        // nothing re-read the list — so the handler enforced a membership
+        // snapshot instead of §3.8. The `timestamp` guard below is that unit;
+        // **the rule it teaches is that §3.8 is the authority and this comment
+        // is a reading aid.**
         Ok(HelloData {
             peer_id: peer_id.ok_or(ProtocolError::InvalidRequest(
                 "hello.peer_id is required (§4.7 step 4)",
@@ -120,7 +172,29 @@ impl HelloData {
             // peers): hash_formats → ["ecfv1-sha256"], key_types → ["ed25519"].
             hash_formats: hash_formats.unwrap_or_else(|| vec!["ecfv1-sha256".to_string()]),
             key_types: key_types.unwrap_or_else(|| vec!["ed25519".to_string()]),
-            timestamp,
+            // §3.8 declares `timestamp` without `optional: true`, so absent —
+            // or present and not an unsigned integer, which the decode loop
+            // above also leaves as `None` — is step 4 (0.8.3.22).
+            //
+            // ⛔ **Absent and wrongly-typed collapse to one code on purpose**,
+            // because step 4 gives them one: *"a field the connect type
+            // declares without `optional: true` absent, **or any declared
+            // field not of its declared type**: `400 invalid_request`."* A
+            // negative integer reaches here as `None` via the failed
+            // `u64::try_from`, which is the right disposition for the right
+            // reason — an unsigned integer is what is declared.
+            //
+            // ⚠ **What this guard MUST NOT grow into is a check on the
+            // VALUE.** §4.6: *"a responder MUST NOT refuse a `hello` for the
+            // timestamp's value, including for clock skew, and it is not an
+            // anti-replay input."* A year-stale timestamp is accepted. The
+            // anti-replay mechanism is the nonce (§4.6), and a skew check here
+            // would break every peer with a wrong clock while adding no
+            // security — gated by `a_stale_hello_timestamp_is_accepted`.
+            timestamp: timestamp.ok_or(ProtocolError::InvalidRequest(
+                "hello.timestamp is required and MUST be an unsigned integer \
+                 (§3.8, §4.7 step 4, 0.8.3.22)",
+            ))?,
         })
     }
 
@@ -156,12 +230,19 @@ impl HelloData {
             entries.push((entity_ecf::text("key_types"), entity_ecf::Value::Array(arr)));
         }
 
-        if let Some(ts) = self.timestamp {
-            entries.push((
-                entity_ecf::text("timestamp"),
-                entity_ecf::integer(ts as i64),
-            ));
-        }
+        // §3.8 declares `timestamp` required, so it is emitted unconditionally
+        // — there is no `if let` to forget (0.8.3.22).
+        //
+        // `uinteger`, not `integer(ts as i64)`: step 4 refuses a `timestamp`
+        // that is *"not an unsigned integer"*, and the `as i64` cast would
+        // write CBOR major type 1 for any value past `i64::MAX`. That is
+        // unreachable with a millisecond epoch and is still the wrong
+        // instruction to leave in a required-field emitter — the declared type
+        // is what the encoder should name.
+        entries.push((
+            entity_ecf::text("timestamp"),
+            entity_ecf::uinteger(self.timestamp),
+        ));
 
         let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(entries));
         Entity::new(TYPE_HELLO, data).map_err(|e| ProtocolError::Invalid(e.to_string()))
@@ -588,6 +669,16 @@ impl Connection {
         // round: the value does not decode as a peer-id of the form it declares,
         // so it is step 4 structure. `classify_form` is the one place that table
         // lives (`entity_crypto`).
+        //
+        // ⭐ **0.8.3.21 widened what reaches the `UnsupportedHashType` arm, and
+        // not one line here changed.** §1.5 now admits one `hash_type` per
+        // `key_type`, so the SHA-256 form of an Ed25519 key is no longer a
+        // peer-id and lands on that arm — *"a `peer_id` in a form §1.5 does not
+        // admit is a key-type fact and is refused here, with the same code"*
+        // (§4.7 step 7). That the unit cost this site nothing is the payoff of
+        // keeping the form table in `classify_form`: the handshake refusal, the
+        // `peers` predicate and `validate_absolute_path` all consult one table,
+        // so a change to §1.5 lands in one place and cannot be half-applied.
         match decoded_pid.classify_form() {
             entity_crypto::PeerIdForm::Supported => {}
             entity_crypto::PeerIdForm::UnsupportedKeyType(b) => {
@@ -634,7 +725,24 @@ impl Connection {
                 protocols: self.local_protocols.clone(),
                 hash_formats: self.local_hash_formats.clone(),
                 key_types: self.local_key_types.clone(),
-                timestamp: None,
+                // ⚠ **The RESPONSE leg carries it too, and that is a reading
+                // with a degree of freedom in it.** §4.7 step 4 is written as
+                // the responder's refusal of the *initiator's* hello, so it
+                // does not literally reach this entity — but §3.8 declares
+                // `timestamp` on the `hello` type without `optional: true`,
+                // and both legs are `hello` entities, so the required-member
+                // rule reaches both. Emitting it is conformant under either
+                // reading; `from_entity` *refusing* a response that omits it
+                // is only conformant under this one.
+                //
+                // Measured before taking it, not assumed: `entity-core-go`
+                // (`core/types/protocol.go` `Timestamp uint64` with no
+                // `omitempty`) and `entity-core-py` (`handlers/connect.py`)
+                // both emit the member on both legs, so the strict reading
+                // costs this cohort nothing today. Routed to arch for
+                // confirmation all the same — a reading nobody confirmed is
+                // the thing that silently diverges.
+                timestamp: hello_timestamp_now(),
             },
             exec.request_id,
         ))
@@ -1174,7 +1282,7 @@ mod connect_error_contract_tests {
             protocols: vec!["entity-core/1.0".to_string()],
             hash_formats: vec![],
             key_types: vec![remote.key_type().label().to_string()],
-            timestamp: None,
+            timestamp: hello_timestamp_now(),
         };
         let hello_exec =
             build_connect_execute("test-hello", "hello", &hello.to_entity().unwrap()).unwrap();
@@ -1411,7 +1519,7 @@ mod connect_error_contract_tests {
             protocols: vec!["entity-core/1.0".to_string()],
             hash_formats: vec![],
             key_types: vec![remote.key_type().label().to_string()],
-            timestamp: None,
+            timestamp: hello_timestamp_now(),
         };
         let hello_exec =
             build_connect_execute("test-hello", "hello", &hello.to_entity().unwrap()).unwrap();
@@ -1473,7 +1581,7 @@ mod connect_error_contract_tests {
                 protocols: offered.iter().map(|s| s.to_string()).collect(),
                 hash_formats: vec![],
                 key_types: vec![remote.key_type().label().to_string()],
-                timestamp: None,
+                timestamp: hello_timestamp_now(),
             };
             let exec =
                 build_connect_execute("row1-hello", "hello", &hello.to_entity().unwrap()).unwrap();
@@ -1596,7 +1704,7 @@ mod connect_refusal_order_tests {
             protocols: vec!["entity-core/1.0".to_string()],
             hash_formats: vec!["ecfv1-sha256".to_string()],
             key_types: vec!["ed25519".to_string(), remote.key_type().label().to_string()],
-            timestamp: None,
+            timestamp: hello_timestamp_now(),
         }
     }
 
@@ -1949,5 +2057,172 @@ mod connect_refusal_order_tests {
             .process_authenticate(&good)
             .expect("control: the first attempt on a live challenge establishes");
         assert_eq!(fresh.state, ConnectionState::Established);
+    }
+
+    // --- §4.7 step 4: `hello.timestamp` (§3.8, §4.6; 0.8.3.22) ---
+
+    /// Build a hello entity from raw map entries, so a probe can author the
+    /// shapes `HelloData::to_entity` deliberately cannot — an absent
+    /// `timestamp`, or one that is not an unsigned integer.
+    ///
+    /// ⚠ **A test that can only build conformant input cannot measure a
+    /// required-member check.** That is precisely how this member went
+    /// missing: every rust test drove `HelloData`, whose `Option` made the
+    /// omission representable and invisible at once.
+    fn hello_entity_with_timestamp(
+        remote: &IdentityKeypair,
+        timestamp: Option<entity_ecf::Value>,
+    ) -> Entity {
+        let mut entries = vec![
+            (
+                entity_ecf::text("nonce"),
+                entity_ecf::Value::Bytes(vec![9u8; 32]),
+            ),
+            (
+                entity_ecf::text("peer_id"),
+                entity_ecf::text(remote.peer_id().as_str()),
+            ),
+            (
+                entity_ecf::text("protocols"),
+                entity_ecf::Value::Array(vec![entity_ecf::text("entity-core/1.0")]),
+            ),
+            (
+                entity_ecf::text("hash_formats"),
+                entity_ecf::Value::Array(vec![entity_ecf::text("ecfv1-sha256")]),
+            ),
+            (
+                entity_ecf::text("key_types"),
+                entity_ecf::Value::Array(vec![
+                    entity_ecf::text("ed25519"),
+                    entity_ecf::text(remote.key_type().label()),
+                ]),
+            ),
+        ];
+        if let Some(ts) = timestamp {
+            entries.push((entity_ecf::text("timestamp"), ts));
+        }
+        let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(entries));
+        Entity::new(TYPE_HELLO, data).unwrap()
+    }
+
+    fn drive_hello(conn: &mut Connection, entity: &Entity) -> Result<(), (u32, String)> {
+        let exec = build_connect_execute("ts-probe", "hello", entity).unwrap();
+        conn.process_hello(&Envelope::new(exec))
+            .map(|_| ())
+            .map_err(|e| {
+                (
+                    e.wire_status_code(),
+                    e.wire_error_code().unwrap_or("<no registry code>").into(),
+                )
+            })
+    }
+
+    /// ⭐ **The responder half of `0.8.3.22`** — and the half that keeps this
+    /// cohort honest, not just this peer conformant.
+    ///
+    /// `entity-browser-rust` found the sender half live: a real browser
+    /// dialling a real `entity-core-go` peer, refused `400 invalid_request` at
+    /// `hello` because rust emitted no `timestamp`
+    /// (`ROUTING-2026-10-02-a-entity-core-rust-every-rust-peer-is-refused-by-go-at-hello-and-rust-is-the-only-seat-of-three-that-omits-the-member`).
+    ///
+    /// ⛔ **Fixing only the sender would have left the blind spot in place.**
+    /// rust↔rust passed in both directions *because* our responder did not
+    /// enforce the member either — a missing required member is invisible to a
+    /// cohort uniformly permissive about it. The three rows are go's own cases,
+    /// taken as offered.
+    #[test]
+    fn hello_timestamp_is_a_required_unsigned_integer() {
+        let remote = kp(2);
+
+        // Row 1 — absent. The live shape: rust's own hello until this commit.
+        assert_eq!(
+            drive_hello(
+                &mut responder(),
+                &hello_entity_with_timestamp(&remote, None)
+            )
+            .unwrap_err(),
+            (400, "invalid_request".to_string()),
+            "§3.8 declares `timestamp` without `optional: true`, so absent is \
+             §4.7 step 4 — the exact input go @ 0d70141 refuses and every \
+             core-rust peer was sending"
+        );
+
+        // Row 2 — present and not an unsigned integer.
+        assert_eq!(
+            drive_hello(
+                &mut responder(),
+                &hello_entity_with_timestamp(&remote, Some(entity_ecf::text("1700000000000")))
+            )
+            .unwrap_err(),
+            (400, "invalid_request".to_string()),
+            "step 4 covers `any declared field not of its declared type`, not \
+             only absence"
+        );
+
+        // Row 2b — a NEGATIVE integer is also not an unsigned one. Separate
+        // from row 2 because it decodes as an integer and only fails at the
+        // signedness, which a `as_integer()`-only check would admit.
+        assert_eq!(
+            drive_hello(
+                &mut responder(),
+                &hello_entity_with_timestamp(&remote, Some(entity_ecf::integer(-1)))
+            )
+            .unwrap_err(),
+            (400, "invalid_request".to_string()),
+            "`unsigned` is part of the declared type"
+        );
+
+        // ⛔ Row 3 — **a year-stale timestamp is ACCEPTED**, and this is the
+        // row a skew check silently fails. §4.6: *"a responder MUST NOT refuse
+        // a `hello` for its value, including for clock skew, and it is not an
+        // anti-replay input."* The anti-replay mechanism is the nonce. A
+        // responder that grows a freshness window here breaks every peer with
+        // a wrong clock and buys nothing.
+        let stale = hello_timestamp_now().saturating_sub(365 * 24 * 60 * 60 * 1000);
+        drive_hello(
+            &mut responder(),
+            &hello_entity_with_timestamp(&remote, Some(entity_ecf::uinteger(stale))),
+        )
+        .expect("a stale timestamp is informational and MUST be accepted (§4.6)");
+
+        // Row 4 — zero, the other value a presence check can confuse with
+        // absence. go's own note: a bare `uint64` struct field collapses the
+        // two, which is why go reads presence from the params map.
+        drive_hello(
+            &mut responder(),
+            &hello_entity_with_timestamp(&remote, Some(entity_ecf::uinteger(0))),
+        )
+        .expect("0 is a present unsigned integer, not an absent member");
+    }
+
+    /// The sender half: what we put on the wire actually carries the member.
+    ///
+    /// Driven over the ENCODED entity rather than over the struct, because the
+    /// defect was in `to_entity`'s `if let Some(ts)` — the struct held the
+    /// right intent on paper at every site and the key never reached the map.
+    #[test]
+    fn an_emitted_hello_carries_the_timestamp_member() {
+        let remote = kp(2);
+        let entity = good_hello(&remote).to_entity().unwrap();
+        let value: ciborium::Value = ciborium::from_reader(entity.data.as_slice()).unwrap();
+        let ts = value
+            .as_map()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k.as_text() == Some("timestamp"))
+            .map(|(_, v)| v.clone())
+            .expect("every hello we emit carries `timestamp` (§3.8, 0.8.3.22)");
+        let n = ts
+            .as_integer()
+            .and_then(|i| u64::try_from(i).ok())
+            .expect("and it is an unsigned integer, so a go/py responder admits it");
+        assert!(
+            n > 1_600_000_000_000,
+            "a plausible ms-epoch value, not a placeholder: got {n}"
+        );
+
+        // Round-trips through our own strict parser — the symmetry go's
+        // responder measures when a rust peer dials it.
+        assert_eq!(HelloData::from_entity(&entity).unwrap().timestamp, n);
     }
 }

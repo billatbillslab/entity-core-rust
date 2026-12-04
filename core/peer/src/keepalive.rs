@@ -110,6 +110,37 @@ impl Default for KeepaliveConfig {
     }
 }
 
+impl KeepaliveConfig {
+    /// §5.4.1's detection bound `[MUST]`: the time from the last answered
+    /// exchange within which §5.4's loop writes `suspect` —
+    /// `(max_missed + 1) × interval_ms + max_missed × timeout_ms`
+    /// (`EXTENSION-NETWORK` 1.15 ③). `disconnected` follows one grace period
+    /// (`timeout_ms`) later.
+    ///
+    /// ⚠ **150 s at the defaults, where 1.11–1.14 said ≈ 100 s.** The old
+    /// figure came from `interval_ms × max_missed + timeout_ms`, which
+    /// under-counts twice: adaptive suppression lets the first ping wait up to
+    /// **two** intervals after the last exchange, and each miss costs a sleep
+    /// **plus** a `timeout_ms` wait rather than one `timeout_ms` at the end.
+    /// 1.15 corrected the stated bound to what the loop already computed, so
+    /// this is arithmetic the implementation always obeyed and never named.
+    ///
+    /// Exposed because *"an implementation MUST demote within this bound;
+    /// consumers MAY rely on it"* — a bound a consumer may rely on and cannot
+    /// read is a bound stated twice, in prose, in two repos.
+    pub fn detection_bound_ms(&self) -> u64 {
+        (self.max_missed as u64 + 1)
+            .saturating_mul(self.interval_ms)
+            .saturating_add((self.max_missed as u64).saturating_mul(self.timeout_ms))
+    }
+
+    /// The `disconnected` escalation bound: [`Self::detection_bound_ms`] plus
+    /// one grace period — 160 s at the defaults (§5.4.1).
+    pub fn disconnect_bound_ms(&self) -> u64 {
+        self.detection_bound_ms().saturating_add(self.timeout_ms)
+    }
+}
+
 /// Which binding this loop watches — the two registries `RemoteState` keeps
 /// (§6.5.1b's dial/accept asymmetry), not two behaviours.
 ///
@@ -141,9 +172,23 @@ pub(crate) enum Role {
 /// and sends nothing: *"typically one per interval in total once the two loops
 /// have desynchronized."*
 ///
-/// **The detection bound is unchanged** (`interval_ms × max_missed +
-/// timeout_ms`, §5.4.1) — jitter only ever *shortens* a sleep, so a missed-pong
-/// escalation cannot be pushed out past the envelope §A3 promises a consumer.
+/// **The detection bound is unchanged by jitter** — jitter only ever
+/// *shortens* a sleep, so a missed-pong escalation cannot be pushed out past
+/// the envelope §A3 promises a consumer.
+///
+/// ⚠ **The bound itself is `(max_missed + 1) × interval_ms + max_missed ×
+/// timeout_ms` — 150 s at the defaults, not 100 s (`EXTENSION-NETWORK` §5.4.1,
+/// 1.15 ③).** This comment read `interval_ms × max_missed + timeout_ms`, which
+/// is what 1.11–1.14 stated and is **not what §5.4's loop computes**: adaptive
+/// suppression lets the first ping wait up to two intervals after the last
+/// exchange, and each miss costs up to one sleep **plus** one `timeout_ms`
+/// wait, not one `timeout_ms` once at the end. 1.15 restates the bound as the
+/// pseudocode actually computes it rather than changing any behaviour — so
+/// nothing here moves, and the number a consumer may rely on does. Getting
+/// this wrong in a doc comment is how a conformance claim is made against the
+/// wrong envelope, which is why it is corrected rather than left as prose
+/// nobody executes. [`KeepaliveConfig::detection_bound_ms`] computes it, and
+/// `the_detection_bound_is_150s_at_defaults` pins it.
 /// **The floor is clamped to 1ms for any non-zero interval**, because the
 /// arithmetic floor is not: `0.75 × 1ms` truncates to 0 in integer milliseconds,
 /// and a zero-length sleep is a hot loop — a worse failure than a cadence that is
@@ -340,6 +385,36 @@ async fn keepalive_loop(ctx: KeepaliveCtx) {
         // entity is written solely on a suspect→connected recovery.
         //
         // The predicate carries §5.4's exclusion — see `should_suppress_ping`.
+        // ⭐ **1.15 ①: the accepting end does not ping a client-style
+        // initiator `[MUST]`** (`EXTENSION-NETWORK` §5.0). A ping is a request,
+        // and core §4.1 forbids a responder to send an unsolicited request to
+        // an initiator that has not shown it accepts inbound dispatch — such a
+        // peer does not read inbound EXECUTEs, and the request **corrupts its
+        // next read**. So this is not politeness: pinging a browser or a CLI
+        // that only dials actively breaks it.
+        //
+        // ⛔ **`continue` — NOT a miss.** The loop keeps its cadence and keeps
+        // re-checking the gate (the initiator may ping at any time), but it
+        // counts nothing: *"until then the accepting end detects the loss of
+        // that connection by transport failure alone."* Incrementing `missed`
+        // here would demote every client-style initiator to `suspect` within
+        // the detection bound and close a connection that was never broken —
+        // the exact harm 1.14 removed from the core-only-dialer case, re-made
+        // one rule over.
+        //
+        // The gate lives on the endpoint rather than on `Role` because the
+        // answer is a property of the COUNTERPART, not of which side dialed:
+        // `may_originate_keepalive` is `true` for every dialed endpoint by
+        // default and is flipped on an accepted one by the initiator's own
+        // first ping.
+        if !endpoint.may_originate_keepalive() {
+            tracing::trace!(
+                remote_peer = %ctx.peer_id,
+                "keepalive gated: initiator has not shown it serves inbound requests (1.15 ①)"
+            );
+            continue;
+        }
+
         let last_activity = endpoint.last_activity_ms();
         if should_suppress_ping(last_activity, own_ping_mark, now_ms(), cfg.interval_ms) {
             missed = 0;

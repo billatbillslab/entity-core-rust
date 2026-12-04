@@ -342,7 +342,7 @@ fn agility_unknown_1_wire_handshake_returns_400_unsupported_key_type() {
         protocols: vec!["entity-core/1.0".into()],
         hash_formats: vec![],
         key_types: vec![],
-        timestamp: None,
+        timestamp: entity_protocol::hello_timestamp_now(),
     };
     let hello_entity = hello.to_entity().expect("build hello entity");
     let execute = build_connect_execute("test-req-agility-unknown", "hello", &hello_entity)

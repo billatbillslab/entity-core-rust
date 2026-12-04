@@ -1,38 +1,48 @@
-//! **`RZ-1` and `RZ-2` — DRIVEN, and both confirmed.**
+//! **`RZ-1` and `RZ-2` — the two Level-2 holes at the in-process sub-dispatch
+//! seam, now CLOSED and pinned.**
 //!
-//! `entity-system-architecture` inferred these two from a source read of this
-//! tree at `69a15f7` and asked for them to be confirmed or refuted by driving
-//! (`ROUTING-2026-10-01-b` §4 item 7, sharpened in `-d` §3 item 4). This file is
-//! the drive. **Both are real**, and `RZ-2` is wider than the inference: it is
-//! not that the sub-dispatch is authorized by the serving handler's own grant,
-//! it is that on a `resource`-free sub-dispatch **no Level-2 check runs at
-//! all**, at either level.
+//! `entity-system-architecture` inferred both from a source read of this tree
+//! at `69a15f7` and asked for them to be confirmed or refuted by driving
+//! (`ROUTING-2026-10-01-b` §4 item 7, sharpened in `-d` §3 item 4). The drive
+//! confirmed both, and `RZ-2` was **wider** than the inference: not *"the
+//! sub-dispatch is authorized by the serving handler's own grant"* but **no
+//! Level-2 check ran at all**, at either level.
 //!
-//! # What these tests assert, and why it is the current behaviour
+//! ⚠ **These were characterization rows and are now conformance rows.** They
+//! asserted what this peer did *before* the `0.8.3.1` row-1 unit, with an
+//! instruction at each assertion to flip it when the unit landed. The unit
+//! landed; both rows went red on the same run, which is what the instruction
+//! was for. Each assertion below now states the spec answer, and the mutation
+//! that restores the old behaviour is named at the row it reddens.
 //!
-//! ⚠ **These are characterization rows, not conformance rows.** They assert what
-//! this peer does TODAY, which is the thing arch asked to have measured, and the
-//! behaviour they pin is **non-conformant** under `EXTENSION-CONTINUATION` 1.26
-//! §3.6b and `ENTITY-CORE-PROTOCOL` §6.8 row 1. They exist so that:
+//! # The two fixes, which are at different layers and must both hold
 //!
-//! 1. the finding is a measurement rather than a source read, and
-//! 2. the `0.8.3.1` / `0.8.3.2` row-1 unit — `check_caller_path` +
-//!    `serve_bound` + `ctx.serve_bound`, which is scoped as its own unit because
-//!    it reaches every Level-2 call site in the tree, content, history, query and
-//!    subscription handlers — turns them **red** when it lands, which is the
-//!    point. A finding with no tripwire is a finding that gets re-discovered.
-//!
-//! Each row therefore says, in its own assertion message, what the conformant
-//! answer is and what to do with the row when it arrives.
+//! - **`RZ-1` is at the ACCESS SITE.** `opts.capability` is §6.8 row 1's
+//!   *standing principal* — *"a standing capability a principal armed for this
+//!   handler (an installation grant; a continuation's `dispatch_capability`)"*
+//!   — and this closure read it only on the **remote** branch. It is now
+//!   threaded into `ctx.principal_capability`, and `TreeHandler::authorize_path`
+//!   runs `check_caller_path` against it. `entity-core-go` flagged exactly this
+//!   split (`ROUTING-2026-10-01-i` §3: *"confirm your RZ-1 fix lands at the
+//!   access site, not only in the sub-dispatch seam — the two are not the same
+//!   surface"*), and it is why row 1 below drives a **get that reads a path**
+//!   rather than only asserting the seam's verdict.
+//! - **`RZ-2` is at the SEAM.** §5.2's dispatch check was wrapped in `if let
+//!   Some(rt) = resource_target`, so a resource-free sub-dispatch skipped
+//!   `handlers`, `operations` and `peers` as well. §5.2 makes only the
+//!   **resource dimension** conditional. The check is now unconditional and
+//!   `check_permission` skips the one dimension that has no subject.
 //!
 //! # Why in-process rather than over the wire
 //!
-//! Both findings are about the **in-process sub-dispatch seam** — the authority a
-//! deputy exercises when it dispatches on a caller's behalf — and that seam is
-//! reached through `make_execute_fn`, not through a frame. §6.8 is explicit that
-//! the defect class here is wire-invisible: *"the defect is wire-invisible,
-//! because both readings produce a well-formed response and differ only in which
-//! authority was consulted."* A wire drive would show a 200 either way.
+//! Both are about the **in-process sub-dispatch seam** — the authority a deputy
+//! exercises when it dispatches — and that seam is reached through
+//! `make_execute_fn`, not through a frame. §6.8 is explicit that this defect
+//! class is wire-invisible: *"the defect is wire-invisible, because both
+//! readings produce a well-formed response and differ only in which authority
+//! was consulted."* A wire drive shows `200` either way. The row-1 **ceiling**
+//! half does cross a socket, and it is in
+//! `core/peer/tests/handler_grant_vector.rs` row 4.
 
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -66,14 +76,16 @@ const SEEDED: &str = "app/secret/ledger";
 /// Build a peer with one seeded entity, and drive one in-process sub-dispatch
 /// through `make_execute_fn`.
 ///
-/// `principal` becomes `opts.capability` — the value
-/// `EXTENSION-CONTINUATION` §3.6b calls the *standing principal capability* for
-/// an advance. `ceiling` is the executing handler's own grant, i.e. the
-/// `DispatchCeiling::Handler` the dispatcher installs. `resource` is the
-/// request's resource target, or `None` for the `resource`-free shape.
+/// `principal` becomes `opts.capability` — the value `EXTENSION-CONTINUATION`
+/// §3.6b calls the *standing principal capability* for an advance, and `None`
+/// is the shape where nothing armed one. `ceiling` is the **dispatching**
+/// handler's own grant, i.e. the `DispatchCeiling::Handler` the dispatcher
+/// installs — not the tree handler's serve bound, which comes from the tree
+/// handler's own bootstrap grant and is wide. `resource` is the request's
+/// resource target, or `None` for the `resource`-free shape.
 async fn sub_dispatch(
     seed: u8,
-    principal: Vec<GrantEntry>,
+    principal: Option<Vec<GrantEntry>>,
     ceiling: Vec<GrantEntry>,
     resource: Option<ResourceTarget>,
 ) -> u32 {
@@ -114,8 +126,9 @@ async fn sub_dispatch(
         Some(identity),
         std::collections::HashMap::new(),
         None,
-        // No propagated caller capability: this is the autonomous-advance shape,
-        // so nothing but `opts.capability` could supply a principal.
+        // No propagated caller capability: this is the autonomous-advance
+        // shape, so nothing but `opts.capability` could supply a principal.
+        // That separation is the point — the propagated field is attribution.
         None,
         entity_peer::connection::DispatchCeiling::Handler(Some(Box::new(token(ceiling)))),
     );
@@ -126,7 +139,7 @@ async fn sub_dispatch(
     )
     .unwrap();
     let opts = entity_handler::ExecuteOptions {
-        capability: Some(token(principal).to_entity().unwrap()),
+        capability: principal.map(|g| token(g).to_entity().unwrap()),
         resource,
         ..Default::default()
     };
@@ -142,104 +155,112 @@ async fn sub_dispatch(
     .unwrap_or(599)
 }
 
-/// **`RZ-1` CONFIRMED** — `opts.capability` is read **only on the remote
-/// branch**, so a local sub-dispatch's Level-1 check runs against the executing
-/// handler's own grant and the standing principal capability is never consulted.
-///
-/// The probe is the discriminating direction, and the other one is not: a
-/// *narrow ceiling* refusing would be conformant under §6.8 row 1, because the
-/// serve bound is a ceiling and *"Both MUST pass."* So this row inverts it — the
-/// principal capability covers **nothing** and the ceiling covers
-/// **everything**. Under §3.6b the access is refused (the principal fails);
-/// under this tree it is allowed, which can only mean the principal was not read.
+fn named(path: &str) -> Option<ResourceTarget> {
+    Some(ResourceTarget {
+        targets: vec![path.to_string()],
+        exclude: vec![],
+    })
+}
+
+/// **`RZ-1`, closed: a local sub-dispatch now reads the standing principal.**
 ///
 /// `EXTENSION-CONTINUATION` 1.26 §3.6b: *"Level 2 is `check_caller_path` with
-/// `dispatch_capability` as the standing principal capability."* And §6.8's table
+/// `dispatch_capability` as the standing principal capability."* §6.8's table
 /// files an advance's path accesses in **row 1** by name: *"the continuation
 /// handler's own dispatch of an advance (whose **path accesses** exercise
 /// `dispatch_capability` and are row 1)."*
+///
+/// ⛔ **The probe inverts the obvious direction, and the reason is a trap for
+/// whoever writes the cohort vector.** A *narrow ceiling* refusing is
+/// conformant — the serve bound is a ceiling and *"Both MUST pass"* — so a
+/// probe where the principal covers the path and the ceiling does not measures
+/// the ceiling, not the principal. The discriminating input is the reverse: the
+/// principal covers **nothing**, the ceiling covers **everything**. Before the
+/// unit this was ALLOWED, which could only mean the principal was never read.
+///
+/// Mutation to re-run if this row is ever in doubt: drop the
+/// `opts.capability` → `principal_capability` threading in `make_execute_fn`.
+/// The access then has no principal, falls to row 2, and the tree handler's
+/// own wide grant allows it — `200`, and this row reddens while the control
+/// below stays green.
 #[tokio::test]
-async fn rz1_a_local_sub_dispatch_never_reads_the_standing_principal_capability() {
+async fn a_standing_principal_that_covers_nothing_refuses_the_path_it_was_armed_for() {
     let status = sub_dispatch(
         0x91,
-        covers_nothing(),
+        Some(covers_nothing()),
         covers_everything(),
-        Some(ResourceTarget {
-            targets: vec![SEEDED.to_string()],
-            exclude: vec![],
-        }),
+        named(SEEDED),
     )
     .await;
 
-    assert_ne!(
+    assert_eq!(
         status, 403,
-        "RZ-1 is CONFIRMED if this row passes. `opts.capability` grants nothing \
-         and the access is still authorized, so the only authority consulted was \
-         the executing handler's ceiling. Under EXTENSION-CONTINUATION §3.6b and \
-         §6.8 row 1 the conformant answer is 403 — the principal capability and \
-         the serve bound must BOTH pass. ⚠ WHEN THE 0.8.3.1 ROW-1 UNIT LANDS THIS \
-         ROW GOES RED: rewrite it to `assert_eq!(status, 403)` and move it out of \
-         this file, which exists only to hold the measurement until then"
-    );
-}
-
-/// **`RZ-2` CONFIRMED, and WIDER than the inference** — on a `resource`-free
-/// in-process sub-dispatch, **no Level-2 check runs at either level**.
-///
-/// Arch's inference was that such a dispatch *"may be authorized by the serving
-/// handler's own grant alone."* The measurement is stronger: it is authorized by
-/// **nothing**.
-///
-/// - The dispatcher's §5.2 resource-dimension check is inside `if let Some(ref
-///   rt) = resource_target`, so a dispatch naming no resource skips it entirely.
-/// - `TreeHandler::authorize_path` returns `Ok(())` when `!ctx.is_external`, and
-///   an in-process sub-dispatch is not external.
-///
-/// So the path is read with no authority tested anywhere, and the ceiling is not
-/// even consulted — the second bullet is why this row drives with a ceiling that
-/// **covers nothing**: if the own grant were the authority, as the inference
-/// supposed, an empty ceiling would refuse.
-///
-/// This is not a new discovery in this tree so much as a measurement of something
-/// `authorize_path`'s own comment already stated in prose — *"where that dispatch
-/// carries no `resource` they are bounded by nothing"* — and routed as a design
-/// question. `0.8.3.1`/`0.8.3.2` answer it: `ctx.handler_grant` is the row-2
-/// authority and `serve_bound` the row-1 ceiling, both already in the context.
-#[tokio::test]
-async fn rz2_a_resource_free_sub_dispatch_runs_no_level_2_check_at_all() {
-    let status = sub_dispatch(0x92, covers_nothing(), covers_nothing(), None).await;
-
-    assert_ne!(
-        status, 403,
-        "RZ-2 is CONFIRMED if this row passes. NEITHER capability covers \
-         anything — not the principal, not the executing handler's own grant — \
-         and the dispatch is still authorized, because the dispatcher's resource \
-         check is gated on a resource being present and `authorize_path` returns \
-         early for a non-external dispatch. The conformant answer is 403 under \
-         §6.8 row 2 (the own grant, and only that) whichever row this access is \
-         filed in, because an empty grant covers nothing. ⚠ SAME INSTRUCTION AS \
-         RZ-1: this row goes red when the row-1 unit lands, and that is the signal"
+        "§6.8 row 1: the principal's capability and the serve bound must BOTH \
+         pass, and this principal covers nothing. The ceiling covering \
+         everything is what makes this a measurement of the PRINCIPAL half — \
+         under a narrow ceiling a refusal here would prove nothing"
     );
 
-    // The control, and it is what makes the row above a measurement of the SEAM
-    // rather than of a broken fixture: the identical dispatch WITH a resource
-    // target is refused, because the dispatcher's §5.2 resource check does run
-    // then and the empty ceiling fails it. One field is the difference between
-    // "checked against the handler's grant" and "checked against nothing".
-    let with_resource = sub_dispatch(
-        0x93,
-        covers_nothing(),
-        covers_nothing(),
-        Some(ResourceTarget {
-            targets: vec![SEEDED.to_string()],
-            exclude: vec![],
-        }),
+    let control = sub_dispatch(
+        0x94,
+        Some(covers_everything()),
+        covers_everything(),
+        named(SEEDED),
     )
     .await;
     assert_eq!(
+        control, 200,
+        "CONTROL, and it is not optional: the same drive with a principal that \
+         DOES cover the path is served. Without it the row above is satisfied \
+         by a seam that refuses every sub-dispatch, which is one edit away"
+    );
+}
+
+/// **`RZ-2`, closed at the seam: a `resource`-free sub-dispatch is checked.**
+///
+/// The original measurement was that **no Level-2 check ran at either level** —
+/// the dispatcher's §5.2 check was inside `if let Some(rt) = resource_target`,
+/// and `authorize_path` returned early for a non-external dispatch. Both are
+/// gone: §5.2's conditional is on the **resource dimension** alone, so the
+/// check is unconditional and `check_permission` skips the dimension that has
+/// no subject; and `authorize_path`'s only early return is now `ctx.peer_root`.
+///
+/// This row drives the shape with **no principal at all** (`opts.capability`
+/// absent), because that is the one the access site cannot catch: with no
+/// principal the access is §6.8 **row 2**, the tree handler's own grant is wide
+/// by construction, and the seam is the only thing standing between a deputy
+/// and any path in the store.
+///
+/// Mutation: restore `if let Some(ref rt) = resource_target` around the §5.2
+/// check. This row goes `200` — the deputy's grant covering nothing is never
+/// consulted — and the resource control below stays `403`, which is exactly the
+/// pair that made the hole invisible.
+#[tokio::test]
+async fn a_resource_free_sub_dispatch_is_checked_against_the_deputys_grant() {
+    let status = sub_dispatch(0x92, None, covers_nothing(), None).await;
+    assert_eq!(
+        status, 403,
+        "§5.2: `handlers`, `operations` and `peers` are unconditional — only \
+         the RESOURCE dimension is *when `resource` is present*. A deputy whose \
+         grant covers no handler cannot dispatch to one by omitting a field"
+    );
+
+    let with_resource = sub_dispatch(0x93, None, covers_nothing(), named(SEEDED)).await;
+    assert_eq!(
         with_resource, 403,
-        "control: naming a resource DOES engage the dispatcher's §5.2 resource \
-         dimension against the ceiling, so the drive reaches a real gate and the \
-         row above measures its absence rather than a dispatch that never arrived"
+        "the original control, kept: naming a resource engaged the §5.2 check \
+         even under the old code. One field used to be the difference between \
+         *checked against the deputy's grant* and *checked against nothing*; it \
+         is now no difference at all, which is the fix"
+    );
+
+    let control = sub_dispatch(0x95, None, covers_everything(), None).await;
+    assert_eq!(
+        control, 200,
+        "CONTROL: a deputy whose grant DOES cover the dispatch is served with \
+         no resource named and no principal armed — row 2, *the executing \
+         handler's own grant, and only that*. This row is what separates \
+         'the seam checks' from 'the seam refuses everything resource-free', \
+         and the second would break every bookkeeping sub-dispatch in the tree"
     );
 }

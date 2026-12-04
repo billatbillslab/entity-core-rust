@@ -1,8 +1,8 @@
 //! Handler trait, registry, context, and dispatch.
 //!
 //! Per spec §6.5–6.8: handlers are async functions that process operations.
-//! `HandlerContext` currently carries 16 fields: the spec-defined inputs (§6.8)
-//! plus a small set of dispatch/capability/bounds support fields. Each field is
+//! `HandlerContext` carries 22 fields: the spec-defined inputs (§6.8) plus a
+//! small set of dispatch/capability/bounds support fields. Each field is
 //! documented at the struct definition with its rationale; the count is a
 //! reviewed ceiling rather than a hard limit. See CLAUDE.md anti-pattern #1.
 //! Dispatch resolves handlers by longest prefix match.
@@ -13,7 +13,7 @@ use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use entity_capability::CapabilityToken;
+use entity_capability::{CapabilityToken, ServeBound};
 use entity_ecf::{text, to_ecf, Value};
 use entity_entity::Entity;
 use entity_hash::Hash;
@@ -355,16 +355,60 @@ impl<'a> Dispatcher for PeerAimedDispatcher<'a> {
 /// Execution context provided to handlers at dispatch time.
 ///
 /// Contains the spec-defined inputs (§6.8) plus dispatch/capability/bounds
-/// support fields. The 16-field count is a reviewed ceiling per CLAUDE.md
+/// support fields. The field count is a reviewed ceiling per CLAUDE.md
 /// anti-pattern #1 — every field below should trace to either (a) a spec
 /// requirement, (b) a dispatch necessity, (c) capability/bounds plumbing, or
 /// (d) an explicitly justified extension-support hook. Reject convenience
 /// additions; if an extension needs more, find a side channel.
+///
+/// ⚠ **The ceiling is a NUMBER and it has drifted; say the real one.** This
+/// doc read *"16 fields"* while the struct carried 19, and a stated ceiling
+/// that is already exceeded authorizes the next addition by default. It is 22
+/// now: `principal_capability` and `serve_bound` are §6.8 row 1's two
+/// authorities (0.8.3.1 / 0.8.3.3 names `ctx.serve_bound` explicitly), and
+/// `peer_root` is §6.8's third dispatch row, which `is_external` cannot
+/// express. Each traces to (a). **Update this number when you add a field, or
+/// delete the sentence** — a ceiling nobody maintains is not a ceiling.
 pub struct HandlerContext {
     /// The handler's own capability grant.
     pub handler_grant: Option<CapabilityToken>,
     /// The caller's verified capability token.
+    ///
+    /// ⚠ **This field is ATTRIBUTION on every dispatch but the inbound wire
+    /// one, and §6.8 row 1 does not read it** — use [`Self::principal_capability`].
+    /// `make_execute_fn` propagates this value *unchanged* down a whole
+    /// sub-dispatch chain so history transitions record the original external
+    /// caller; measured in this tree as an inbox deliver token
+    /// (`handlers:[system/inbox]`, `operations:[receive]`) arriving at
+    /// `system/tree:put` four hops after the delivery that minted it. §6.8:
+    /// *"the principal's capability … never a propagated one."*
     pub caller_capability: Option<CapabilityToken>,
+    /// §6.8 **row 1's principal** — the authority an access *exercises* when it
+    /// serves a principal's request (0.8.3.1).
+    ///
+    /// Either the live caller's **verified** capability (inbound wire dispatch)
+    /// or a **standing** capability a principal armed for this handler — a
+    /// continuation's `dispatch_capability`, an installation grant — threaded
+    /// in through [`ExecuteOptions::capability`] on an in-process dispatch.
+    ///
+    /// ⛔ **Set per dispatch, never inherited.** That is the whole difference
+    /// between this field and [`Self::caller_capability`], and it is what makes
+    /// *"never a propagated one"* a property of the producer rather than a rule
+    /// each consumer has to remember. `None` means this access serves no
+    /// principal, which is §6.8 **row 2** — authorized by the executing
+    /// handler's own grant, and only that.
+    pub principal_capability: Option<CapabilityToken>,
+    /// §6.8 **row 1's ceiling** — `ctx.serve_bound` (0.8.3.3): the manifest's
+    /// `max_scope` when the handler declares one, else the handler's own grant
+    /// (§6.3 `serve_bound`, 0.8.3.2).
+    ///
+    /// **Never absent in production**, because the own grant is mandatory at
+    /// every dispatch (§6.8 dispatch-time grant validation; 0.8.3.13 is
+    /// enforced in `connection.rs` at both seams) — so the default is always
+    /// present and *"Both MUST pass"* always binds. `None` here means the
+    /// context was assembled without a dispatcher, and row 1 **denies** on it:
+    /// a missing ceiling is not an absent question.
+    pub serve_bound: Option<ServeBound>,
     /// The EXECUTE entity (full request).
     pub execute: Entity,
     /// The params entity extracted from the EXECUTE (§3.4).
@@ -417,6 +461,25 @@ pub struct HandlerContext {
     /// remote caller — the trap that sank the original
     /// PROPOSAL-REVISION-DIFF-SINCE-LOCAL-HEAD POC.
     pub is_external: bool,
+    /// True when the peer itself originated this dispatch — §6.8's third row,
+    /// *"a peer-root dispatch: the peer acting as tree owner → **no check.**"*
+    ///
+    /// ⛔ **This is the THIRD state, named rather than inferred.** `is_external`
+    /// is one bit over three dispatch kinds — inbound wire, in-process
+    /// sub-dispatch, peer-root — and every §6.8 row keys on a different split
+    /// of them, so `!is_external` had to mean *"sub-dispatch"* in one place and
+    /// *"tree owner, skip the check"* in another. Those are opposite answers
+    /// from one predicate, which this repo has already paid for once
+    /// (`DispatchCeiling::{PeerRoot, Handler}` exists for the same reason, at
+    /// the same boundary). Set from that ceiling in `make_execute_fn`; `false`
+    /// at the inbound wire seam.
+    ///
+    /// Checking a peer-root dispatch at Level 2 would make the handler-level
+    /// check **stricter than the dispatch-level one for the same dispatch** —
+    /// `check_permission`'s resource dimension already short-circuits on
+    /// `DispatchCeiling::PeerRoot` — which is what §6.8 forbids by giving the
+    /// row no check at all.
+    pub peer_root: bool,
     /// True when this advance was reached as a **reactive delivery trigger**
     /// (PROPOSAL-CONTINUATION-STANDING-MODEL §3, standing-model O1) — a
     /// delivery mechanism (inbox route / subscription poke) advancing a
@@ -430,7 +493,164 @@ pub struct HandlerContext {
     pub reactive_trigger: bool,
 }
 
+/// Why a §6.8 Level-2 path check refused.
+///
+/// All five are **403 `capability_denied`** on the wire — §6.8 gives the
+/// principal half and the ceiling half the same refusal, because *"a bound
+/// confers nothing"* and distinguishing them would tell a caller the handler's
+/// declared reach. The variants exist for the log line and for the test that
+/// has to show which half of row 1 it reddened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Row1Refusal {
+    /// The access serves a principal and there is none (0.8.3.17: an absent
+    /// authority has no grants).
+    NoPrincipal,
+    /// `ctx.serve_bound` absent — the context was not assembled by a
+    /// dispatcher. *"Never absent"* is a MUST, so its absence denies.
+    NoCeiling,
+    /// Row 2 with no `ctx.handler_grant` — 0.8.3.13 refuses dispatch before
+    /// this is reachable in production.
+    NoHandlerGrant,
+    /// The principal's granter does not resolve to a peer id, so PR-8's frame
+    /// cannot be computed.
+    UnresolvableGranter,
+    /// The authorities were evaluated and one of them said no.
+    Denied,
+}
+
+impl Row1Refusal {
+    /// The sentence that goes in the error entity's `message`. Deliberately
+    /// does **not** say which half of row 1 refused.
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::NoPrincipal => {
+                "this access exercises a principal's authority and no principal \
+                 capability is present — an absent authority has no grants \
+                 (§6.3; 0.8.3.17)"
+            }
+            Self::NoCeiling => {
+                "no serve bound on the handler execution context — §6.8 row 1's \
+                 ceiling is never absent (0.8.3.2), so its absence denies"
+            }
+            Self::NoHandlerGrant => {
+                "the executing handler holds no grant — an own-behalf access is \
+                 authorized by that grant and only that (§6.8 row 2)"
+            }
+            Self::UnresolvableGranter => {
+                "capability granter is unresolvable — cannot evaluate path scope"
+            }
+            Self::Denied => "insufficient capability for path",
+        }
+    }
+}
+
 impl HandlerContext {
+    /// §6.8 **row 1** for ONE access — *"both MUST pass"* `[MUST]` (§6.3
+    /// `check_caller_path`; 0.8.3.1, ceiling 0.8.3.2).
+    ///
+    /// ⛔ **The ROW is the caller's decision, not this function's.** §6.8
+    /// selects the authority by *what the access is for* — whether it serves a
+    /// live caller's request — and *"the dispatcher cannot derive the row"*
+    /// (arch, `ROUTING-2026-10-01-f` §3). So this method does not classify: a
+    /// site calls it **because the site has decided its access is
+    /// caller-serving**, and a site whose access is on the handler's own behalf
+    /// calls [`Self::check_own_behalf_path`] instead.
+    ///
+    /// ⚠ **Do not hoist this into a shared path-check helper.** `entity-core-go`
+    /// did exactly that and its conformance gate caught it: a blanket ceiling
+    /// inside a shared `CheckPathCapability` broke `registry:pin-bindings`,
+    /// which is a caller-**entitlement** gate — the "operation" is a permission
+    /// *name* the registry never performs — not a row-1 path access. Two more of
+    /// the same shape exist in this tree and are left alone deliberately:
+    /// `extensions/content`'s `ingest` namespace gate (the real write is the
+    /// downstream `tree:put`) and `core/peer/src/http_live/scope.rs` (the
+    /// published `serve_scope` cap **is** the authority — there is no
+    /// caller/handler pair to intersect). **A shared helper cannot decide the
+    /// row; the call site must.**
+    ///
+    /// `handler_pattern` is the handler that **owns** the operation, never the
+    /// one running the check (§6.3's frame rule, 0.8.2.23) — a tree read
+    /// authorized from the history surface passes `system/tree`.
+    pub fn check_caller_path(
+        &self,
+        operation: &str,
+        path: &str,
+        handler_pattern: &str,
+        local_peer_id: &str,
+    ) -> Result<(), Row1Refusal> {
+        // §6.3: *"if authority is null or not decodable as a capability: return
+        // DENY"* (0.8.3.17). An access classified as caller-serving that has no
+        // principal is not an access with nothing to check — it is one whose
+        // principal is absent, and an absent authority has no grants.
+        let Some(principal) = self.principal_capability.as_ref() else {
+            return Err(Row1Refusal::NoPrincipal);
+        };
+        // The ceiling is *"never absent"* (§6.8, 0.8.3.2) because the own grant
+        // is mandatory at dispatch. A context without one was not assembled by a
+        // dispatcher, and guessing a permissive default here is how a ceiling
+        // becomes decoration.
+        let Some(ceiling) = self.serve_bound.as_ref() else {
+            return Err(Row1Refusal::NoCeiling);
+        };
+        // PR-8: the principal's `resources` patterns canonicalize against its
+        // OWN granter, resolved from the envelope. Fail closed — a granter we
+        // cannot resolve is a frame we cannot compute, and guessing `local` is
+        // the V1' escalation.
+        let Some(granter_peer_id) =
+            entity_capability::resolve_granter_peer_id(&principal.granter, local_peer_id, |h| {
+                self.included.get(h)
+            })
+        else {
+            return Err(Row1Refusal::UnresolvableGranter);
+        };
+        if entity_capability::check_caller_path(
+            operation,
+            path,
+            principal,
+            ceiling,
+            handler_pattern,
+            local_peer_id,
+            &granter_peer_id,
+        ) {
+            Ok(())
+        } else {
+            Err(Row1Refusal::Denied)
+        }
+    }
+
+    /// §6.8 **row 2** for ONE access — a path the handler touches **on its own
+    /// behalf**, exercising no principal's authority: *"the executing handler's
+    /// own grant, and only that"* `[MUST]`.
+    ///
+    /// One [`entity_capability::check_path_permission`] call, by definition —
+    /// row 2 is the single-authority row, which is why that function stays
+    /// single-authority (§6.3).
+    pub fn check_own_behalf_path(
+        &self,
+        operation: &str,
+        path: &str,
+        handler_pattern: &str,
+        local_peer_id: &str,
+    ) -> Result<(), Row1Refusal> {
+        let Some(grant) = self.handler_grant.as_ref() else {
+            return Err(Row1Refusal::NoHandlerGrant);
+        };
+        // A handler grant is self-issued and verified `granter == local`
+        // (§6.8 dispatch-time validation check 2), so its frame is local.
+        if entity_capability::check_path_permission(
+            operation,
+            path,
+            grant,
+            handler_pattern,
+            local_peer_id,
+            local_peer_id,
+        ) {
+            Ok(())
+        } else {
+            Err(Row1Refusal::Denied)
+        }
+    }
+
     /// Start a builder with the two truly-required fields. Every dispatch
     /// site needs at minimum an EXECUTE entity and a params entity (§3.4
     /// — params is extracted from EXECUTE.data). Everything else is either
@@ -444,6 +664,8 @@ impl HandlerContext {
         HandlerContextBuilder {
             handler_grant: None,
             caller_capability: None,
+            principal_capability: None,
+            serve_bound: None,
             execute,
             params,
             pattern: String::new(),
@@ -460,6 +682,7 @@ impl HandlerContext {
             handler_grant_hash: None,
             bounds: None,
             is_external: false,
+            peer_root: false,
             reactive_trigger: false,
         }
     }
@@ -471,6 +694,8 @@ impl HandlerContext {
 pub struct HandlerContextBuilder {
     handler_grant: Option<CapabilityToken>,
     caller_capability: Option<CapabilityToken>,
+    principal_capability: Option<CapabilityToken>,
+    serve_bound: Option<ServeBound>,
     execute: Entity,
     params: Entity,
     pattern: String,
@@ -487,6 +712,7 @@ pub struct HandlerContextBuilder {
     handler_grant_hash: Option<Hash>,
     bounds: Option<Bounds>,
     is_external: bool,
+    peer_root: bool,
     reactive_trigger: bool,
 }
 
@@ -502,6 +728,19 @@ impl HandlerContextBuilder {
     }
     pub fn caller_capability(mut self, v: CapabilityToken) -> Self {
         self.caller_capability = Some(v);
+        self
+    }
+    /// §6.8 row 1's principal (0.8.3.1) — the verified caller capability on an
+    /// inbound wire dispatch, or a standing capability a principal armed.
+    /// **Never filled from a propagated `caller_capability`.**
+    pub fn principal_capability(mut self, v: CapabilityToken) -> Self {
+        self.principal_capability = Some(v);
+        self
+    }
+    /// §6.8 row 1's ceiling — `ctx.serve_bound` (0.8.3.3). Built by the
+    /// dispatcher with [`entity_capability::ServeBound::for_handler`].
+    pub fn serve_bound(mut self, v: ServeBound) -> Self {
+        self.serve_bound = Some(v);
         self
     }
     pub fn pattern(mut self, v: impl Into<String>) -> Self {
@@ -559,6 +798,12 @@ impl HandlerContextBuilder {
         self.is_external = v;
         self
     }
+    /// Mark this dispatch as peer-root — the peer acting as tree owner (§6.8
+    /// row 3, no Level-2 check). Set from `DispatchCeiling::PeerRoot`.
+    pub fn peer_root(mut self, v: bool) -> Self {
+        self.peer_root = v;
+        self
+    }
     /// Mark this advance as a reactive delivery trigger (standing-model §3 /
     /// O1). Set by the dispatch seam from [`ExecuteOptions::reactive_trigger`].
     pub fn reactive_trigger(mut self, v: bool) -> Self {
@@ -570,6 +815,8 @@ impl HandlerContextBuilder {
         HandlerContext {
             handler_grant: self.handler_grant,
             caller_capability: self.caller_capability,
+            principal_capability: self.principal_capability,
+            serve_bound: self.serve_bound,
             execute: self.execute,
             params: self.params,
             pattern: self.pattern,
@@ -586,6 +833,7 @@ impl HandlerContextBuilder {
             handler_grant_hash: self.handler_grant_hash,
             bounds: self.bounds,
             is_external: self.is_external,
+            peer_root: self.peer_root,
             reactive_trigger: self.reactive_trigger,
         }
     }

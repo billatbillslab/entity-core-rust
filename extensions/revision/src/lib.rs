@@ -3227,6 +3227,15 @@ fn clone_ctx_with(parent: &HandlerContext, params: Entity, operation: String) ->
     HandlerContext {
         handler_grant: parent.handler_grant.clone(),
         caller_capability: parent.caller_capability.clone(),
+        // §6.8 row 1's two authorities ride along unchanged, and that is right
+        // **because this is not a new dispatch**: it is the same handler, the
+        // same caller and the same serve bound, with one field (`operation`)
+        // rewritten. A fresh dispatch re-derives both at the seam in
+        // `connection.rs`; this one must not, or `pull`'s inner `merge` would
+        // lose the principal that authorized `pull`.
+        principal_capability: parent.principal_capability.clone(),
+        serve_bound: parent.serve_bound.clone(),
+        peer_root: parent.peer_root,
         execute: parent.execute.clone(),
         params,
         pattern: parent.pattern.clone(),
@@ -4398,6 +4407,12 @@ mod tests {
         HandlerContext {
             handler_grant: None,
             caller_capability: None,
+            // Row-1 defaults for a hand-built context: no principal and no
+            // ceiling, which DENIES at every §6.8 row-1 site. A fixture that
+            // needs row 1 to pass arms both, the way the dispatcher does.
+            principal_capability: None,
+            serve_bound: None,
+            peer_root: false,
             execute,
             params,
             pattern: qualified,

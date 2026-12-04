@@ -172,6 +172,31 @@ pub trait RemoteEndpoint: Send + Sync {
     /// acceptor endpoint (`InboundReentryEndpoint`) has an authority slot to
     /// fill; a dialed endpoint already carries the grant the remote issued it.
     fn set_originating_capability(&self, _cap: Entity) {}
+
+    /// May this end send an **unsolicited request** — a `connect:ping` — to the
+    /// counterpart on this connection? (`EXTENSION-NETWORK` §5.0, 1.15 ①.)
+    ///
+    /// ⛔ **`true` by default, and the default is correct for every DIALED
+    /// endpoint.** The rule binds the *accepting* end only: *"a ping is a
+    /// request, and core forbids a responder to send an unsolicited request to
+    /// an initiator that has not indicated it accepts inbound dispatch: such a
+    /// client-style initiator does not read inbound EXECUTEs, and the request
+    /// corrupts its next read (§4.1)."* A peer we dialed is by construction an
+    /// end that serves requests on this connection — we are sending it one
+    /// right now — so a dialed endpoint is never gated.
+    ///
+    /// [`InboundReentryEndpoint`] overrides it: see
+    /// [`InboundReentryEndpoint::note_initiator_serves_inbound`].
+    ///
+    /// ⚠ **Gating is not demotion.** Until this turns true the accepting end
+    /// *detects the loss of that connection by transport failure alone* — it
+    /// sends no ping, and therefore counts no miss. A loop that treated the
+    /// gate as a failed ping would demote every client-style initiator within
+    /// the detection bound, which is the opposite of what 1.15 ① is for.
+    fn may_originate_keepalive(&self) -> bool {
+        true
+    }
+
     fn auth_included(&self) -> &HashMap<Hash, Entity>;
     fn next_request_id(&self) -> String;
     fn transport_type(&self) -> &'static str;
@@ -467,6 +492,26 @@ pub struct InboundReentryEndpoint {
     /// the endpoint is shared as `Arc<dyn RemoteEndpoint>` and the grant lands
     /// after construction. See PROPOSAL-SYMMETRIC-REENTRY-MUTUAL-MINTING.
     held_grant: Mutex<Option<Entity>>,
+    /// ⭐ **1.15 ①'s gate: has the initiator shown it serves inbound requests
+    /// on this connection?** (`EXTENSION-NETWORK` §5.0.)
+    ///
+    /// Starts `false`. The accepting end runs its keepalive loop *"toward the
+    /// initiator only once the initiator has shown it serves inbound requests
+    /// on that connection — by core's inbound-dispatch signal, or by sending a
+    /// `connect:ping` of its own, since every end that implements this
+    /// extension serves pings."*
+    ///
+    /// ⚠ **This tree has only the second trigger, and that is a stated
+    /// limitation rather than an oversight.** There is no *"indicated it
+    /// accepts inbound dispatch"* signal anywhere in this implementation —
+    /// core §4.1 names the concept for the leg-3 `authenticate` rule and
+    /// defines no field carrying it, and we do not send a proactive leg 3
+    /// either. So the ping trigger is the whole of it. The cost is bounded and
+    /// one-directional: a *peer* dials us, its own loop pings within one idle
+    /// interval, and we start probing then — exactly the case §5.0 says
+    /// *"between two peers nothing is lost."* A core-only client that never
+    /// pings is never probed, which is the intended outcome.
+    initiator_serves_inbound: std::sync::atomic::AtomicBool,
     /// Monotonic counter in a distinct `reentry-N` namespace so these IDs
     /// never collide with the inbound EXECUTE `request_id`s the remote chose
     /// (which we never place in `pending`).
@@ -504,6 +549,7 @@ impl InboundReentryEndpoint {
             capability,
             auth_included: HashMap::new(),
             held_grant: Mutex::new(None),
+            initiator_serves_inbound: std::sync::atomic::AtomicBool::new(false),
             request_seq: AtomicU64::new(0),
             last_activity_ms: AtomicU64::new(0),
         }
@@ -520,6 +566,23 @@ impl InboundReentryEndpoint {
     pub fn note_activity(&self) {
         self.last_activity_ms
             .store(crate::liveness::now_ms(), Ordering::Relaxed);
+    }
+
+    /// The initiator sent us a `connect:ping` on this connection, so it reads
+    /// inbound EXECUTEs and this end may now run its own loop toward it
+    /// (`EXTENSION-NETWORK` §5.0, 1.15 ①).
+    ///
+    /// ⛔ **Only a `connect:ping` sets this — NOT any inbound frame.** An
+    /// ordinary inbound EXECUTE proves the initiator *sends* requests, which
+    /// is what every client does and is not the question. The question is
+    /// whether it *serves* them, and §5.0 names exactly two things that answer
+    /// it: core's inbound-dispatch signal (which this tree has no carrier for)
+    /// and a ping of the initiator's own, *"since every end that implements
+    /// this extension serves pings."* Widening this to "we answered a frame"
+    /// would restore the unsolicited request the rule exists to prevent, on
+    /// precisely the client-style initiators it protects.
+    pub fn note_initiator_serves_inbound(&self) {
+        self.initiator_serves_inbound.store(true, Ordering::Relaxed);
     }
 
     /// The accept loop that answers this endpoint has torn down. Drop the
@@ -546,6 +609,12 @@ impl InboundReentryEndpoint {
 }
 
 impl RemoteEndpoint for InboundReentryEndpoint {
+    /// 1.15 ① at the accepting end: gated until the initiator has pinged us.
+    /// See [`InboundReentryEndpoint::note_initiator_serves_inbound`].
+    fn may_originate_keepalive(&self) -> bool {
+        self.initiator_serves_inbound
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
     fn remote_peer_id(&self) -> &str {
         &self.remote_peer_id
     }
@@ -2105,7 +2174,10 @@ pub async fn perform_connect_with_dispatch(
         protocols: vec!["entity-core/1.0".to_string()],
         hash_formats: local_hash_formats.clone(),
         key_types: entity_protocol::default_advertised_key_types(),
-        timestamp: None,
+        // §3.8 required member (0.8.3.22). ⛔ **This is the tcp + ws dial —
+        // the browser's path, and the site `entity-browser-rust` measured a
+        // live go peer refusing.** See `HelloData::timestamp`.
+        timestamp: entity_protocol::hello_timestamp_now(),
     };
     let hello_entity = hello
         .to_entity()

@@ -15,8 +15,8 @@ use thiserror::Error;
 pub use connect::{
     build_authenticate_envelope, build_connect_execute, build_connect_execute_at,
     default_advertised_hash_formats, default_advertised_key_types, default_advertised_protocols,
-    negotiate_active_format, protocols_compatible, AuthenticateData, Connection, ConnectionState,
-    HelloData, CONNECT_OPERATIONS, CONNECT_PATH,
+    hello_timestamp_now, negotiate_active_format, protocols_compatible, AuthenticateData,
+    Connection, ConnectionState, HelloData, CONNECT_OPERATIONS, CONNECT_PATH,
 };
 pub use response::{
     build_error_response, build_error_response_with_marker, build_execute_response,
@@ -702,7 +702,7 @@ mod tests {
             protocols: vec!["entity-core/1.0".to_string()],
             hash_formats: vec![],
             key_types: vec![],
-            timestamp: Some(1234567890),
+            timestamp: 1234567890,
         };
         let entity = hello.to_entity().unwrap();
         assert_eq!(entity.entity_type, entity_types::TYPE_HELLO);
@@ -710,7 +710,7 @@ mod tests {
         assert_eq!(parsed.peer_id, "test-peer-123");
         assert_eq!(parsed.nonce, vec![1u8; 32]);
         assert_eq!(parsed.protocols, vec!["entity-core/1.0"]);
-        assert_eq!(parsed.timestamp, Some(1234567890));
+        assert_eq!(parsed.timestamp, 1234567890);
     }
 
     #[test]
@@ -721,7 +721,7 @@ mod tests {
             protocols: vec![],
             hash_formats: vec![],
             key_types: vec![],
-            timestamp: None,
+            timestamp: connect::hello_timestamp_now(),
         };
         let entity = hello.to_entity().unwrap();
         let parsed = HelloData::from_entity(&entity).unwrap();
@@ -748,7 +748,7 @@ mod tests {
             protocols: vec!["entity-core/1.0".to_string()],
             hash_formats: vec![],
             key_types: vec![],
-            timestamp: None,
+            timestamp: connect::hello_timestamp_now(),
         };
         let hello_entity = remote_hello.to_entity().unwrap();
         let hello_envelope = wrap_hello_in_execute(&hello_entity);
@@ -780,7 +780,7 @@ mod tests {
             protocols: default_advertised_protocols(),
             hash_formats: vec![],
             key_types: vec![],
-            timestamp: None,
+            timestamp: connect::hello_timestamp_now(),
         };
         let hello_entity = remote_hello.to_entity().unwrap();
         conn.process_hello(&wrap_hello_in_execute(&hello_entity))

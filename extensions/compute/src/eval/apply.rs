@@ -507,6 +507,12 @@ fn resolve_apply_capability(
         }
     };
 
+    // ⚠ **This arm is the DUAL-CHECK's handler-grant half (§6.8 row 2), not
+    // row 1** — it asks whether the executing handler's grant covers the
+    // target, which is the one authority row 2 names. The row-1 half of
+    // compute's eval path (the caller/installation grant + serve bound) is the
+    // tail noted at `eval/lookup.rs`; it is a no-op until compute declares a
+    // `max_scope`, and `handle_install` is ceiling-checked today.
     let qualified_target = qualify_path(target_path, ctx.local_peer_id);
     if !entity_capability::check_permission(
         target_op,

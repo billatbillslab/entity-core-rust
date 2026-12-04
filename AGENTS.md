@@ -121,6 +121,14 @@ that lies:
   watermark advances **past** packets nobody saw. That miss is permanent, not late.
 - **If you cannot reach a counterpart's tree, write that in the tracker.** *Could not
   look* is not *nothing to see*, and an omitted row reads as clean.
+- ⛔ **When you CHANGE a scanning rule, re-take every reading made under the old one,
+  in the same session.** Fixing the rule does not fix the lines already written; a
+  date-only watermark left standing on three trackers the day after the letter rule
+  landed hid a py packet addressed `To:` us for a day. The dangerous residue is not a
+  missing check, it is a **confident negative claim in prose** — *"a real empty scan
+  rather than a checkout that was not refreshed"* — which is exactly what stops the
+  next session looking. `grep -l 'Last read' docs/status/TRACKER-*.md` is a closed
+  list; a line with no letter has not been re-scanned.
 
 Every packet addressed to us gets a row **including the ones we decline** — from the
 sender's side a refusal and a silence are indistinguishable.
@@ -291,8 +299,32 @@ direct `store.put()`. Other key facts:
 ## Protocol / interop invariants agents get wrong
 
 Cross-impl wire fidelity. Same-side round-trip tests pass with the **wrong** shape too
-(encoder + decoder agree); only a cross-impl validator catches these. Run
-`validate-peer -category <touched>` on any wire-shape change.
+(encoder + decoder agree); only a cross-impl validator catches these.
+
+⭐ **The outside measurement exists, it runs against US, and it is the gate for a
+wire-shape change: `../entity-core-go/scripts/validate-complete.sh rust`.** It builds this
+repo's image (`make build` first) and drives go's full check set at a live rust peer —
+~1675 checks over eight passes, and **every pass must exit 0**. Our four `make` verbs
+cannot see any of this: they are all same-side. Run it whenever you touch a frame shape, a
+refusal code, a handshake member or an admission rule, and quote the pass line, not a
+percentage.
+
+- ⚠ **The harness binds FIXED ports host-wide, so two seats cannot run it at once, and the
+  collision presents as a peer defect rather than as contention.** We held `9451` for three
+  runs on 2026-10-02 and blocked `entity-core-py`'s own measurement all afternoon without
+  knowing. Say so on the relevant tracker id before a long run.
+- ⚠ **A green run is not a green cohort.** It is go's check set; a member no vector covers
+  is invisible to it — which is exactly how `hello.timestamp` went missing. See
+  `docs/agents/memory/CONFORMANCE-GATES.md`.
+
+⛔ **A REQUIRED wire member is a non-`Option` field, and the type is the enforcement
+point.** `hello.timestamp` was `Option<u64>`; all six constructions set it to `None`, the
+key never reached the wire, and **every core-rust peer was refused by every go peer at
+`hello`** until the `0.8.3.22` build. ⚠ **The cohort could not see it**: our responder did not enforce
+the member either, so rust↔rust passed both ways — *cohort-consistent, not independent
+convergence* ([ADR-0012]). An `Option` on a required member makes the omission both
+representable and invisible; a bare field makes the compiler the gate and finds every site.
+When a spec revision adds a required member, change the **type**, not the call sites.
 
 - **Byte fidelity:** entity `data` must be preserved as-is — never decode+re-encode.
 - **ECF is deterministic:** sorted keys, minimal integers, definite lengths (RFC 8949 §4.2).
@@ -326,6 +358,20 @@ Cross-impl wire fidelity. Same-side round-trip tests pass with the **wrong** sha
   `hello_refusals_follow_the_4_7_order`. An admitted `authenticate` **consumes the issued
   nonce whether it is accepted or refused**; `Connection::local_nonce` being empty IS that
   mechanism.
+- **A handler-level path check is §6.8 ROW 1 or ROW 2, and the CALL SITE decides
+  which — never a shared helper, never the dispatcher.** Row 1 (the access serves a
+  principal) is `check_caller_path`: the principal's capability **and** the handler's
+  serve bound, *both* must pass — `ctx.check_caller_path(..)`. Row 2 (the handler's
+  own behalf) is one `check_path_permission` on `ctx.handler_grant` —
+  `ctx.check_own_behalf_path(..)`. A peer-root dispatch (`ctx.peer_root`) takes **no**
+  check. ⚠ **`ctx.principal_capability` is row 1's authority and `ctx.caller_capability`
+  is attribution** — they are the same value only on an inbound wire dispatch, the
+  principal is never inherited, and reading the propagated one as an authority is the
+  defect §6.8 is written to prevent. An access that merely asks *is this caller
+  entitled to ask* is not row 1 however path-shaped its argument: the three in this
+  tree (`registry:pin-bindings`, `content:ingest`, `http_live/scope.rs`) say so at the
+  site. `docs/agents/memory/AUTHORIZATION-AND-CAPABILITY.md` carries the truth table,
+  the mutations, and the fixture rules.
 - **The two 403 codes are split by WHOSE authority failed** (0.8.3.13; §6.6 item 2):
   `permission_denied` is **the handler's own grant** missing or failing §6.8 validation —
   and a handler with no valid grant is **not dispatched**; `capability_denied` is the

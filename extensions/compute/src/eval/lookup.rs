@@ -58,6 +58,23 @@ pub(super) fn eval_lookup_tree(
         path.clone()
     };
 
+    // ⚠ **NO §6.8 row-1 ceiling here yet, and the gap is stated rather than
+    // implied.** `ctx.capability` on this path is the row-1 PRINCIPAL — the
+    // installation grant on a reactive re-eval, the caller's capability on an
+    // explicit `eval` — so `0.8.3.1` owes it a `check_caller_path` against
+    // compute's serve bound. It is **a no-op today**: compute takes the
+    // own-grant default unless its manifest declares a `max_scope`, and the
+    // install-time audit (`handle_install`, which IS ceiling-checked) already
+    // covers every read a reactive subgraph performs.
+    //
+    // Threading it means a serve bound on `EvalContext`, **including the
+    // reactive re-eval path, which is built from the engine with no
+    // `HandlerContext` at all** — and compute's eval path already carries its
+    // own apply-ceiling model (`PROPOSAL-COMPUTE-APPLY-RESOURCE-CEILING`), so
+    // the two want reconciling before a second ceiling is stacked on top.
+    // `entity-core-go` is holding the identical tail for the identical reason
+    // (`ROUTING-2026-10-01-i` §5 item 1). Tracked, not forgotten.
+    //
     // §7.2 (PROPOSAL-ENTITY-NATIVE-HANDLER-DISPATCH §7.2 — CRITICAL): ctx.capability
     // MUST cover the tree read before we touch the index. For reactive mode this is
     // a redundant check (install audit covers it), but uniform enforcement is required

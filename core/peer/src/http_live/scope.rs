@@ -55,6 +55,22 @@ use crate::PeerShared;
 /// federated lookups) may need to traverse tree state that isn't
 /// strictly synchronous — though the v1 [`NamespaceScope`] is a
 /// trivial string-prefix / single-LocationIndex-lookup check.
+///
+/// ⛔ **NOT §6.8 row 1, and deliberately left alone when the `0.8.3.1`
+/// ceiling landed.** Row 1 intersects a **principal's** capability with the
+/// handler's serve bound. At the poll boundary there is **no principal** —
+/// the sentence four paragraphs up says it: *"at the poll boundary there's no
+/// protocol cap, so the served scope IS the auth on both faces."* The
+/// published `serve_scope` cap is the authority, singular; there is no
+/// caller/handler pair to intersect, and adding a ceiling here would bound
+/// the published set by the serving handler's own grant, which is a different
+/// and narrower contract than the operator published.
+///
+/// One of the three entitlement/authority shapes `entity-core-go`'s
+/// conformance gate separated from row 1 (`ROUTING-2026-10-01-i` §2); the
+/// others in this tree are `extensions/registry`'s `pin-bindings` gate and
+/// `extensions/content`'s `ingest` namespace gate. **A shared helper cannot
+/// decide the row; the call site must.**
 #[async_trait]
 pub trait ScopePredicate: Send + Sync {
     /// **Content-face.** Return `Ok(true)` iff `hash` is in the

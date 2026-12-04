@@ -419,19 +419,78 @@ impl ComputeHandler {
             }
         }
 
+        // ⛔ **§6.8 ROW 1 for the install-time coverage checks below
+        // (`0.8.3.1`, ceiling `0.8.3.2`).** `EXTENSION-COMPUTE` 3.34 routes
+        // them through `check_caller_path`, and §6.3 lists `EXTENSION-COMPUTE`
+        // §7.2 among its three worked examples for the frame. The caller is
+        // directing this handler to read and write paths on its behalf — the
+        // installation grant is §6.8's *"standing capability a principal
+        // armed for this handler"* — so the authority is the principal's
+        // capability AND this handler's serve bound, both MUST pass.
+        //
+        // The bound is `ctx.serve_bound`, which is compute's own grant unless
+        // its manifest declares a `max_scope` (`EXTENSION-COMPUTE` 3.33 does
+        // declare one). ⚠ **Absent bound DENIES** — *"never absent"* is a
+        // MUST, and a context assembled without a dispatcher has no business
+        // installing an expression that will re-evaluate under this grant
+        // forever.
+        //
+        // ⚠ **Placed HERE, after §3.3's resource arity check, and the order
+        // is observable.** An install with an absent `resource` is `400
+        // path_required`; resolving the ceiling first turned that into a 403
+        // and reddened
+        // `absent_resource_is_path_required_and_two_targets_is_ambiguous`.
+        // Lowest-numbered-failing-step, as §9.1 pins for the §4.6 ladder.
+        //
+        // PR-8: the principal's patterns canonicalize against **its own**
+        // granter, resolved from the envelope. This was `check_permission`,
+        // which takes one peer id and therefore evaluated the grant in the
+        // LOCAL frame — the V1' shape, and it matters here more than most
+        // because what is being authorized is a **standing** grant.
+        let install_ceiling = match ctx.serve_bound.as_ref() {
+            Some(b) => b.clone(),
+            None => {
+                let err = make_error_entity(
+                    "capability_denied",
+                    "no serve bound on the handler execution context — §6.8 \
+                     row 1's ceiling is never absent (0.8.3.2), so its absence \
+                     denies",
+                );
+                return Ok(HandlerResult::error(STATUS_FORBIDDEN, err));
+            }
+        };
+        let install_granter = match entity_capability::resolve_granter_peer_id(
+            &caller_cap.granter,
+            &self.local_peer_id,
+            |h| ctx.included.get(h),
+        ) {
+            Some(g) => g,
+            None => {
+                let err = make_error_entity(
+                    "capability_denied",
+                    "capability granter is unresolvable — cannot evaluate path scope",
+                );
+                return Ok(HandlerResult::error(STATUS_FORBIDDEN, err));
+            }
+        };
+        let covers_tree_path = |operation: &str, path: &str| {
+            entity_capability::check_caller_path(
+                operation,
+                path,
+                &caller_cap,
+                &install_ceiling,
+                // The frame is the handler that OWNS the operation (§6.3,
+                // 0.8.2.23): a tree read or write reached through the compute
+                // surface is `system/tree`'s authority being spent.
+                "system/tree",
+                &self.local_peer_id,
+                &install_granter,
+            )
+        };
+
         // Phase 2: Verify caller's capability covers all impure operations
         for path in &auditor.read_paths {
-            if !entity_capability::check_permission(
-                "get",
-                &format!("/{}/system/tree", self.local_peer_id),
-                &self.local_peer_id,
-                Some(&entity_capability::ResourceTarget {
-                    targets: vec![path.clone()],
-                    exclude: vec![],
-                }),
-                &caller_cap,
-                &self.local_peer_id,
-            ) {
+            if !covers_tree_path("get", path) {
                 let err = make_error_entity(
                     "capability_denied",
                     &format!("Capability does not cover read: {}", path),
@@ -441,6 +500,17 @@ impl ComputeHandler {
         }
 
         for target in &auditor.handler_targets {
+            // ⛔ **NOT converted to row 1, deliberately: this is a DISPATCH
+            // entitlement, not a path access.** The question is *does the
+            // caller's capability cover dispatching `operation` at
+            // `target.path`* — §5.2's four-dimension question, including
+            // `peers`, which §6.3's handler-level check does not ask. Putting
+            // the serve bound on it would demand compute's own declared reach
+            // cover every handler an installed expression may call, which is
+            // the shape `entity-core-go`'s gate caught at `registry:pin-bindings`
+            // (`ROUTING-2026-10-01-i` §2). The row-1 coverage of what those
+            // dispatches then TOUCH is the read/write loops around it.
+            //
             // F3 (v3.10): static literal resources audited at full resolution;
             // dynamic / absent resources fall back to handler+operation coverage
             // (target.resource = None — preserves prior behavior).
@@ -463,17 +533,7 @@ impl ComputeHandler {
             }
         }
 
-        if !entity_capability::check_permission(
-            "put",
-            &format!("/{}/system/tree", self.local_peer_id),
-            &self.local_peer_id,
-            Some(&entity_capability::ResourceTarget {
-                targets: vec![result_path.clone()],
-                exclude: vec![],
-            }),
-            &caller_cap,
-            &self.local_peer_id,
-        ) {
+        if !covers_tree_path("put", &result_path) {
             let err = make_error_entity(
                 "capability_denied",
                 &format!("Capability does not cover result write: {}", result_path),
@@ -482,17 +542,7 @@ impl ComputeHandler {
         }
 
         for path in &auditor.write_paths {
-            if !entity_capability::check_permission(
-                "put",
-                &format!("/{}/system/tree", self.local_peer_id),
-                &self.local_peer_id,
-                Some(&entity_capability::ResourceTarget {
-                    targets: vec![path.clone()],
-                    exclude: vec![],
-                }),
-                &caller_cap,
-                &self.local_peer_id,
-            ) {
+            if !covers_tree_path("put", path) {
                 let err = make_error_entity(
                     "capability_denied",
                     &format!("Capability does not cover write: {}", path),
@@ -1224,6 +1274,12 @@ mod entity_native_tests {
         HandlerContext {
             handler_grant: Some(wildcard_grant()),
             caller_capability: Some(wildcard_grant()),
+            // Row-1 defaults for a hand-built context: no principal and no
+            // ceiling, which DENIES at every §6.8 row-1 site. A fixture that
+            // needs row 1 to pass arms both, the way the dispatcher does.
+            principal_capability: None,
+            serve_bound: None,
+            peer_root: false,
             execute,
             params,
             pattern: format!("/{}/app/echo", TEST_PID),
@@ -1595,6 +1651,150 @@ mod entity_native_tests {
     /// move — an impure-op denial during evaluation stays a **200** carrying
     /// `compute/error{permission_denied}` as a propagated *value* (§3.19c), which
     /// is what the test directly below this one asserts.
+    /// ⛔ **§6.8 ROW 1 at `install`: the caller's capability AND compute's
+    /// SERVE BOUND, both MUST pass `[MUST]`** (`EXTENSION-COMPUTE` 3.34 routes
+    /// the coverage checks through `check_caller_path`; `0.8.3.1`, ceiling
+    /// `0.8.3.2`).
+    ///
+    /// ⚠ **This test exists because every other install row in this file is a
+    /// NEGATIVE one, and a negative security test can pass for the wrong
+    /// reason.** When the ceiling landed, all of them stayed green while
+    /// `install` had become unreachable — they assert `403` and the new gate
+    /// also answers `403`. Row (a) is the positive control that makes the rest
+    /// of them evidence; it is the row that fails if the ceiling refuses what
+    /// it should admit.
+    ///
+    /// Row (c) is the discriminating one: the installer covers the path and
+    /// compute's declared reach does not. An installation grant is **standing**
+    /// — it authorizes reactive re-evaluation for as long as the subgraph
+    /// lives — so a ceiling omitted here is omitted forever, not for one
+    /// request.
+    #[test]
+    fn install_requires_the_caller_and_the_serve_bound_to_both_cover_the_reads() {
+        let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+
+        let expr = Entity::new(
+            "compute/lookup/tree",
+            entity_ecf::to_ecf(&entity_ecf::cbor_map! {
+                "path" => entity_ecf::text("app/src/doc")
+            }),
+        )
+        .unwrap();
+        let expr_h = cs.put(expr).unwrap();
+        li.set(&format!("/{}/app/work/installed", TEST_PID), expr_h);
+
+        let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string());
+        let resource = entity_capability::ResourceTarget {
+            targets: vec!["app/work/installed".to_string()],
+            exclude: vec![],
+        };
+
+        // The granter is the LOCAL peer: the caller's grants below are written
+        // peer-relative, and PR-8 canonicalizes them into their GRANTER's
+        // namespace. `TEST_PID` is this entity's peer id.
+        let granter_entity =
+            entity_crypto::peer_entity_from_components(&[0x11u8; 32]).expect("peer entity");
+        let granter_hash = granter_entity.content_hash;
+
+        let entry = |handlers: Vec<String>, ops: Vec<String>, resources: Vec<String>| {
+            entity_capability::GrantEntry {
+                handlers: entity_capability::PathScope::new(handlers),
+                resources: entity_capability::PathScope::new(resources),
+                operations: entity_capability::IdScope::new(ops),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            }
+        };
+        let token =
+            |grants: Vec<entity_capability::GrantEntry>| entity_capability::CapabilityToken {
+                grants,
+                granter: entity_capability::Granter::Single(granter_hash),
+                grantee: Hash::compute("test", b"grantee"),
+                parent: None,
+                created_at: 0,
+                expires_at: None,
+                not_before: None,
+                delegation_caveats: None,
+            };
+        // An installer who may install here and read/write the whole tree.
+        let installer = token(vec![
+            entry(
+                vec!["system/compute".into()],
+                vec!["install".into()],
+                vec!["app/work/installed".into()],
+            ),
+            entry(
+                vec!["system/tree".into()],
+                vec!["get".into(), "put".into()],
+                vec!["/*/*".into()],
+            ),
+        ]);
+        let ctx_for = |bound_resources: Vec<String>| {
+            let mut ctx = make_handler_context("install");
+            ctx.resource_target = Some(resource.clone());
+            ctx.caller_capability = Some(installer.clone());
+            ctx.included.insert(granter_hash, granter_entity.clone());
+            ctx.serve_bound = Some(entity_capability::ServeBound::for_handler(
+                Some(vec![entry(
+                    vec!["system/tree".into()],
+                    vec!["get".into(), "put".into()],
+                    bound_resources,
+                )]),
+                &wildcard_grant(),
+            ));
+            ctx
+        };
+
+        // (a) POSITIVE CONTROL — both authorities cover the read and the
+        // result write. Without this row the file asserts only refusals.
+        let ok = handler
+            .handle_install(&ctx_for(vec!["/*/*".into()]))
+            .expect("handle_install returns");
+        assert_eq!(
+            ok.status, 200,
+            "a covered installer under a wide serve bound installs — this is \
+             the row that makes every 403 in this file attributable"
+        );
+
+        // (b) no serve bound at all → DENY. *"Never absent"* is a MUST, and a
+        // standing grant is the worst place to default a ceiling open.
+        let mut no_bound = ctx_for(vec!["/*/*".into()]);
+        no_bound.serve_bound = None;
+        assert_eq!(
+            handler
+                .handle_install(&no_bound)
+                .expect("handle_install returns")
+                .status,
+            403,
+            "an absent ceiling denies (§6.8, 0.8.3.2) — it is not an absent \
+             question"
+        );
+
+        // (c) THE DISCRIMINATOR — the installer covers `app/src/doc`, compute's
+        // declared reach does not. A peer that checks only the caller's
+        // capability answers 200 here.
+        let refused = handler
+            .handle_install(&ctx_for(vec![format!("/{}/other/*", TEST_PID)]))
+            .expect("handle_install returns");
+        assert_eq!(
+            refused.status, 403,
+            "the serve bound does not cover the read the installed expression \
+             will perform — *Both MUST pass*, and this one binds for the life \
+             of the subgraph"
+        );
+        let data: ciborium::Value =
+            ciborium::from_reader(refused.result.data.as_slice()).expect("decode error");
+        assert_eq!(
+            data_str(&data, "code").as_deref(),
+            Some("capability_denied"),
+            "and it is the CALLER's code, not the handler's: §6.8 gives the \
+             principal half and the ceiling half the same refusal, because \
+             naming the ceiling would leak the handler's declared reach"
+        );
+    }
+
     #[test]
     fn install_refuses_an_uncovered_caller_with_capability_denied() {
         let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
@@ -1823,6 +2023,12 @@ mod entity_native_tests {
         let ctx = HandlerContext {
             handler_grant: None,
             caller_capability: None,
+            // Row-1 defaults for a hand-built context: no principal and no
+            // ceiling, which DENIES at every §6.8 row-1 site. A fixture that
+            // needs row 1 to pass arms both, the way the dispatcher does.
+            principal_capability: None,
+            serve_bound: None,
+            peer_root: false,
             execute,
             params,
             pattern: String::new(),

@@ -160,131 +160,91 @@ impl TreeHandler {
         base_permission: &str,
         path: &str,
     ) -> Result<(), HandlerResult> {
-        // ⛔ **Scoped to an EXTERNAL dispatch, and the scope is the
-        // load-bearing decision in this function.** §6.3 authorizes the path
-        // against *"the request's capability"* — the one §5.2's
-        // `check_permission` authorized the dispatch with. In this tree that is
-        // `ctx.caller_capability` for exactly one kind of dispatch: an inbound
-        // wire EXECUTE, where it is the verified caller capability and
-        // `is_external` is set (one construction site,
-        // `connection.rs`'s `dispatch_request`).
-        //
-        // For the other two kinds it is **not** an authorization input, and
-        // treating it as one is a defect in the direction that refuses
-        // legitimate traffic:
-        //
-        // - **In-process sub-dispatch.** `make_execute_fn` propagates
-        //   `caller_capability` *unchanged* down the whole chain — its own
-        //   comment says why: *"so history transitions record the original
-        //   external caller, not the intermediate handler."* It is attribution.
-        //   The authority §5.2 actually checks for a sub-dispatch is the
-        //   dispatching handler's grant (`DispatchCeiling::Handler`), which this
-        //   context does not carry. Measured: `follow(Continuation)`'s standing
-        //   leg arrives at `tree:put` carrying the **inbox deliver token**
-        //   (`handlers:[system/inbox]`, `operations:[receive]`) four hops after
-        //   the delivery that minted it, because that is the token that
-        //   authorized the hop at the top of the chain.
-        // - **Peer-root dispatch.** §6.8: a peer-level write *"bypasses
-        //   capability verification — the peer is operating as the tree
-        //   owner"*, and the capability such a dispatch carries is explicitly
-        //   *"informational, not a security assertion."* `check_permission`'s
-        //   resource dimension already short-circuits on
-        //   `DispatchCeiling::PeerRoot`, so checking here would make the
-        //   handler-level check STRICTER than the dispatch-level one for the
-        //   same dispatch.
-        //
-        // **What this leaves open, stated rather than implied:** a sub-dispatch's
-        // handler-time-derived paths (merge's expansion) are bounded only by the
-        // dispatcher's ceiling at §5.2, and where that dispatch carries no
-        // `resource` they are bounded by nothing. Closing it needs the ceiling
-        // grant in `HandlerContext`, which is a design question about what a
-        // deputy's Level-2 authority *is* — routed, not silently left to the
-        // attribution field. Every instance `F68`/`CP-12a` measured, and every
-        // arm of `CORE-RESOURCE-EFFECTIVE-1`, is an external dispatch.
-        //
-        // ⚠ **That question is now ANSWERED and this early return is the half
-        // still outstanding (0.8.3.1 row 1 · 0.8.3.2 `serve_bound` · 0.8.3.3
-        // `ctx.serve_bound`).** §6.8 names the deputy's Level-2 authority
-        // outright — the handler's own grant, with the serve bound as a ceiling —
-        // and `ctx.handler_grant` is in this context already. **The discriminator
-        // is NOT `is_external`**: §6.8's table keys row 1 on *whether the access
-        // serves a live caller's request*, *"never by who initiated the chain and
-        // never by who derived the path."* Landing that is its own unit — it
-        // reaches every Level-2 call site in the tree, content, history, query and
-        // subscription handlers — and it is scoped and routed rather than
-        // half-applied here, because a partial row-1 is the escalation 0.8.3.1
-        // §"The ceiling is also what bounds a misclassification" describes.
-        if !ctx.is_external {
+        // ⛔ **§6.8 row 3 first: a PEER-ROOT dispatch takes no check at
+        // all.** *"The peer acting as tree owner … the capability is
+        // informational, and checking it would make the handler-level check
+        // stricter than the dispatch-level one for the same dispatch"* —
+        // `check_permission`'s resource dimension already short-circuits on
+        // `DispatchCeiling::PeerRoot`. This is the ONLY early return left, and
+        // it keys on `ctx.peer_root` rather than on `!ctx.is_external`, which
+        // is the whole of the `RZ-2` fix at this site: `is_external` is one bit
+        // over three dispatch kinds and `!is_external` was answering *"tree
+        // owner, skip it"* for in-process sub-dispatches too, so a
+        // `resource`-free sub-dispatch read any path with no authority tested
+        // anywhere.
+        if ctx.peer_root {
             return Ok(());
         }
-        // ⛔ **A null authority DENIES `[MUST]` (§6.3; 0.8.3.17).** §6.3's
-        // pseudocode gained the arm verbatim: *"if authority is null or not
-        // decodable as a capability: return DENY — an absent authority has no
-        // grants — fail closed."*
+
+        // ⛔ **Every access the TREE handler makes is caller-serving, so this
+        // site is statically §6.8 ROW 1 — and the discriminator is the
+        // PRINCIPAL, not the door.** §6.8 keys row 1 on *"whether the access
+        // serves a live caller's request"*, and names `ctx.is_external`,
+        // who initiated the chain, and who derived the path as **not** the
+        // test. The tree handler has no autonomous work of its own: `get`,
+        // `put`, every listing entry, every merge expansion and every snapshot
+        // binding exists because someone asked for it, and the result reaches
+        // them. So the only question left here is *whose* authority the access
+        // exercises, and that is answered by whether a principal armed it:
         //
-        // This read `return Ok(())`, i.e. **ALLOW**, and the shape is the one arch
-        // flagged in `entity-core-go`'s compute install: a check wrapped in *"if
-        // we have something to check with."* An absent authority is not an absent
-        // question.
+        // - **A principal is present** → row 1. `check_caller_path`: the
+        //   principal's capability AND the serve bound, both MUST pass
+        //   (0.8.3.1, ceiling 0.8.3.2). The principal is the verified caller
+        //   capability on a wire dispatch, or a standing one a principal armed
+        //   — a continuation's `dispatch_capability`, an installation grant.
+        // - **No principal** → the access serves nobody: a deputy is using the
+        //   tree as its mechanism for work of its own, which is **row 2**, *"the
+        //   executing handler's own grant, and only that."* The real bound on
+        //   that deputy is §5.2's resource dimension at the sub-dispatch seam,
+        //   which is where a deputy's reach is supposed to be checked — this row
+        //   is the floor under it, not a substitute for it.
         //
-        // **Latent rather than live here, and the search is named so the claim is
-        // reviewable:** `is_external(true)` is set at exactly one construction
-        // site in this workspace (`connection.rs`'s `dispatch_request`, the
-        // inbound wire seam — `grep -rn 'is_external(true)'` returns one hit), and
-        // that site always supplies `verified.capability`. So no path reaches this
-        // arm today with `None`. It is fixed anyway, because what makes it safe is
-        // a property of a different file, and the next `is_external` caller
-        // inherits an ALLOW it never asked for.
-        let Some(cap) = ctx.caller_capability.as_ref() else {
-            return Err(HandlerResult::error(
-                STATUS_FORBIDDEN,
-                entity_handler::error_entity(
-                    "capability_denied",
-                    "no caller capability on an external dispatch — an absent \
-                     authority has no grants and denies (§6.3; 0.8.3.17)",
-                ),
-            ));
+        // ⚠ **Row 2 here is WEAK and that is the spec's answer, not a gap we
+        // are papering over.** `ctx.handler_grant` at this site is the *tree
+        // handler's* grant, which is `/*/*` by construction because the tree
+        // handler's job is to touch any path — so row 2 passes nearly always.
+        // §6.8 is explicit that a deputy's own-behalf access is authorized by
+        // *its* grant, and the deputy's grant is not in this context; it is the
+        // `DispatchCeiling` one frame up. Stated here rather than left to be
+        // rediscovered, and routed.
+        //
+        // **This is not a shared-helper classification.** Every caller of this
+        // function is a tree operation and every one of them is caller-serving;
+        // the row is decided here *because this is the tree handler*, not
+        // because a helper applied a rule. `entity-core-go`'s gate caught the
+        // other shape — a blanket ceiling inside a generic path-check helper
+        // broke `registry:pin-bindings`, a caller-ENTITLEMENT gate rather than a
+        // path access. The three sites of that shape in this tree
+        // (`extensions/content`'s ingest namespace gate, `extensions/registry`'s
+        // resolver entitlement check, `core/peer/src/http_live/scope.rs`) are
+        // deliberately NOT routed through here.
+        let refusal = if ctx.principal_capability.is_some() {
+            ctx.check_caller_path(base_permission, path, &ctx.pattern, &self.local_peer_id)
+        } else {
+            ctx.check_own_behalf_path(base_permission, path, &ctx.pattern, &self.local_peer_id)
         };
-        let granter_peer_id = match entity_capability::resolve_granter_peer_id(
-            &cap.granter,
-            &self.local_peer_id,
-            |h| ctx.included.get(h),
-        ) {
-            Some(g) => g,
-            // Fail-closed (§1.11): a granter we cannot resolve is a frame we
-            // cannot compute, and guessing `local` here is the V1' escalation.
-            None => {
-                return Err(HandlerResult::error(
-                    STATUS_FORBIDDEN,
-                    entity_handler::error_entity(
-                        "capability_denied",
-                        "capability granter is unresolvable — cannot evaluate path scope",
-                    ),
-                ))
-            }
-        };
-        if entity_capability::check_path_permission(
-            base_permission,
-            path,
-            cap,
-            &ctx.pattern,
-            &self.local_peer_id,
-            &granter_peer_id,
-        ) {
+        let Err(refusal) = refusal else {
             return Ok(());
-        }
+        };
         tracing::warn!(
             request_id = %ctx.request_id,
             operation = %ctx.operation,
             base_permission = %base_permission,
             path = %path,
-            "tree: handler-level path check denied (§6.3)"
+            // The operator IS allowed to know which half refused; only the
+            // caller is not.
+            refusal = ?refusal,
+            principal = ctx.principal_capability.is_some(),
+            "tree: handler-level path check denied (§6.3 / §6.8)"
         );
         Err(HandlerResult::error(
             STATUS_FORBIDDEN,
             entity_handler::error_entity(
                 "capability_denied",
-                &format!("insufficient capability for path: {}", path),
+                // One code for every variant: §6.8 gives the principal half and
+                // the ceiling half the same refusal, because telling a caller
+                // WHICH of the two refused leaks the handler's declared reach.
+                &format!("{}: {}", refusal.message(), path),
             ),
         ))
     }
@@ -300,34 +260,44 @@ impl TreeHandler {
     /// Does [`Self::path_allowed`] *decide* anything on this dispatch, or is it
     /// the identity function?
     ///
-    /// ⛔ **This exists so a fast path and the filter it skips cannot disagree.**
-    /// `authorize_path` returns `Ok(())` unconditionally for a **non-external**
-    /// dispatch — the one early return left at the top of it, a deliberate
-    /// decision documented there. Any caller that *bypasses* an optimization in
-    /// order to run the filter has to bypass it on exactly that condition: bypass
-    /// on a narrower one and the filter is skipped through the optimization (the
-    /// shape this predicate was extracted for — a snapshot's tracked-root
-    /// short-circuit returning a root over unfiltered bindings); bypass on a wider
-    /// one and every peer-root dispatch pays an O(N) rebuild to run a filter that
-    /// cannot remove anything.
+    /// ⛔ **This exists so a fast path and the filter it skips cannot
+    /// disagree**, and it tracks `authorize_path`'s early returns by
+    /// construction rather than by re-spelling them. Any caller that *bypasses*
+    /// an optimization in order to run the filter has to bypass it on exactly
+    /// that condition: bypass on a narrower one and the filter is skipped
+    /// through the optimization (the shape this predicate was extracted for — a
+    /// snapshot's tracked-root short-circuit returning a root over unfiltered
+    /// bindings); bypass on a wider one and every peer-root dispatch pays an
+    /// O(N) rebuild to run a filter that cannot remove anything.
     ///
-    /// So the condition is not re-spelled at the call site. If the early returns
-    /// in `authorize_path` ever change, this changes with them, and
     /// `snapshot_under_a_scoped_cap_does_not_take_the_tracked_root_fast_path`
-    /// is the row that fails if they drift apart.
+    /// is the row that fails if the two drift apart.
     ///
-    /// ⚠ **`&& caller_capability.is_some()` came OUT when 0.8.3.17 landed**, and
-    /// the drift it would have caused is the reason this predicate is a function.
-    /// An external dispatch carrying no caller capability used to reach
-    /// `authorize_path`'s second early return and be ALLOWED, so the filter
-    /// decided nothing and this predicate correctly said so. Under 0.8.3.17 that
-    /// input **denies** — so the filter now decides everything on it, and a
-    /// predicate still reporting *inactive* would route it through the fast path
-    /// and hand back the unfiltered result the deny was supposed to withhold. The
-    /// two conditions were identical for the whole time the fail-open existed,
-    /// which is exactly when a duplicated condition is invisible.
+    /// ⚠ **Rewritten TWICE now, both times in step with a change to
+    /// `authorize_path`'s early returns, and that is the pattern this function
+    /// exists to make visible.**
+    ///
+    /// 1. `&& caller_capability.is_some()` came out when `0.8.3.17` landed: an
+    ///    external dispatch with no caller capability used to be ALLOWED, so
+    ///    the filter decided nothing; under `0.8.3.17` that input **denies**,
+    ///    and a predicate still reporting *inactive* would route it through the
+    ///    fast path and hand back the unfiltered listing the deny was supposed
+    ///    to withhold.
+    /// 2. `ctx.is_external` came out when the row-1 unit landed (`0.8.3.1`).
+    ///    `authorize_path` now runs on an in-process sub-dispatch too — row 1
+    ///    when a principal armed it, row 2 otherwise — so `is_external` named a
+    ///    strictly smaller set than *"the filter decides something"*, and the
+    ///    gap between them is the listing fast path serving unfiltered entries
+    ///    to a deputy. The ONE remaining early return is `ctx.peer_root`, so
+    ///    that is the ONE condition here.
+    ///
+    /// **The cost is real and is the right side to err on:** a peer-root
+    /// dispatch still skips (nothing to decide), while every sub-dispatch now
+    /// pays the rebuild. Both conditions were identical for the whole time
+    /// `authorize_path` early-returned on `!is_external`, which is exactly when
+    /// a duplicated condition is invisible.
     fn cap_filter_active(ctx: &HandlerContext) -> bool {
-        ctx.is_external
+        !ctx.peer_root
     }
 
     /// Get an entity by path.
@@ -2343,6 +2313,15 @@ mod tests {
         HandlerContext {
             handler_grant: None,
             caller_capability: None,
+            // §6.8 row 3: a bare fixture is the PEER invoking the handler
+            // directly — no caller, no capability, the peer acting as tree
+            // owner — and that row takes no Level-2 check. This is what
+            // `authorize_path`'s old `!is_external` early return gave these
+            // fixtures implicitly; naming it keeps them measuring the same
+            // thing. A fixture that wants row 1 calls `arm_as_wire_caller`.
+            principal_capability: None,
+            serve_bound: None,
+            peer_root: true,
             execute,
             params,
             // The QUALIFIED pattern, as `connection.rs` sets it. The bare form
@@ -2365,6 +2344,38 @@ mod tests {
             is_external: false,
             reactive_trigger: false,
         }
+    }
+
+    /// Arm a test context the way `connection.rs` arms an inbound wire
+    /// EXECUTE — **all five fields together**.
+    ///
+    /// ⛔ **A fixture that sets `caller_capability` alone is measuring a
+    /// context production cannot produce**, and under the row-1 unit it would
+    /// measure the wrong row: `caller_capability` is attribution, and §6.8 row
+    /// 1 reads `principal_capability` and `serve_bound`. The dispatcher sets
+    /// them as a group; so does this.
+    ///
+    /// The serve bound here is the own-grant default (`/*/*`) because the tree
+    /// handler declares no `max_scope` — so the ceiling admits everything and
+    /// the rows below measure the PRINCIPAL half, which is what they are for.
+    /// A fixture measuring the ceiling half passes a narrower bound.
+    fn arm_as_wire_caller(ctx: &mut HandlerContext, cap: entity_capability::CapabilityToken) {
+        let own = entity_capability::CapabilityToken {
+            grants: entity_capability::default_handler_self_grant(),
+            granter: entity_capability::Granter::Single(Hash::zero()),
+            grantee: Hash::zero(),
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+        };
+        ctx.peer_root = false;
+        ctx.is_external = true;
+        ctx.principal_capability = Some(cap.clone());
+        ctx.caller_capability = Some(cap);
+        ctx.serve_bound = Some(entity_capability::ServeBound::for_handler(None, &own));
+        ctx.handler_grant = Some(own);
     }
 
     fn decode_cbor(data: &[u8]) -> ciborium::Value {
@@ -3455,14 +3466,12 @@ mod tests {
             entity_ecf::text(&attempted_prefix),
         )]);
         let mut ctx = make_handler_context("snapshot", Some(params_val.clone()), None);
-        ctx.caller_capability = Some(cap.clone());
-        // The fixture now declares the dispatch EXTERNAL, because that is the
-        // only kind for which `caller_capability` is an authorization input
-        // rather than attribution — see `TreeHandler::authorize_path`. It was
+        // The fixture declares the dispatch EXTERNAL and arms §6.8 row 1's
+        // two authorities together — see `arm_as_wire_caller`. It was
         // implicitly external all along (the scenario is *"a caller authorized
         // for one prefix"*); nothing said so, and the check it drives used to
         // run on every dispatch.
-        ctx.is_external = true;
+        arm_as_wire_caller(&mut ctx, cap.clone());
 
         let result = tree.handle(&ctx).await.unwrap();
         assert_eq!(
@@ -3589,11 +3598,9 @@ mod tests {
         let mut cap = cap;
         cap.granter = entity_capability::Granter::Single(granter_hash);
         ctx.included.insert(granter_hash, granter_entity);
-        ctx.caller_capability = Some(cap);
-        // `authorize_path` only treats `caller_capability` as an authorization
-        // input on an EXTERNAL dispatch — see its doc comment. Every row here is
-        // a wire caller, which is what `CP-12a` measured.
-        ctx.is_external = true;
+        // Every row here is a wire caller, which is what `CP-12a` measured —
+        // so arm row 1's principal and ceiling the way the dispatcher does.
+        arm_as_wire_caller(&mut ctx, cap);
         ctx
     }
 
@@ -3659,6 +3666,115 @@ mod tests {
         // attributable to the exclude and not to a deny-everything peer.
         let allowed = external_ctx("get", None, Some(vec![qp("app/public")]), cap);
         assert_eq!(tree.handle(&allowed).await.unwrap().status, STATUS_OK);
+    }
+
+    /// ⛔ **§6.8 row 1's CEILING at this access site: a path the caller's
+    /// capability covers and the handler's SERVE BOUND does not `[MUST]`**
+    /// (0.8.3.1, ceiling 0.8.3.2).
+    ///
+    /// This is the half that cannot be measured by any row above, because
+    /// every one of them runs under the own-grant default (`/*/*`) where the
+    /// ceiling admits everything and the principal decides alone. **A peer
+    /// that omits the ceiling passes every single `CP-12a` row in this file**
+    /// — they were all written before the ceiling existed and they are all
+    /// still correct. That is the point: *whenever an outcome is reachable
+    /// from more than one source of authority, a check set that never makes
+    /// the sources disagree measures their union.*
+    ///
+    /// §6.3: *"A handler whose caller-serving reach exceeds its own grant MUST
+    /// declare `max_scope`"* — the converse of which is that a declared
+    /// `max_scope` narrower than the caller's capability binds, and the
+    /// refusal is the caller's `capability_denied` with **no indication that
+    /// it was the bound rather than the caller's own scope** (telling them
+    /// would leak the handler's declared reach).
+    ///
+    /// Mutation RUN: drop the second `grants_admit_path` call in
+    /// `check_caller_path`. This row reddens and `a_listing_omits_a_child_…`,
+    /// `an_extract_omits_a_binding_…` and the whole `CP-12a` set stay green —
+    /// **disjoint**, which is what makes this row worth its existence.
+    #[tokio::test]
+    async fn a_serve_bound_narrower_than_the_caller_refuses_the_path_the_caller_covers() {
+        let tree = make_tree();
+        let peer = test_peer_id();
+        tree.put(&qp("app/public"), make_entity("t", "public"))
+            .unwrap();
+        tree.put(&qp("other/doc"), make_entity("t", "doc")).unwrap();
+
+        // A caller granted everything under this peer — the principal half
+        // passes on both paths below.
+        let wide = entity_capability::CapabilityToken {
+            grants: vec![entity_capability::GrantEntry {
+                handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
+                resources: entity_capability::PathScope::new(vec!["/*/*".into()]),
+                operations: entity_capability::IdScope::new(vec!["get".into()]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            }],
+            granter: entity_capability::Granter::Single(Hash::zero()),
+            grantee: Hash::zero(),
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+        };
+
+        // ... and a handler that declared `max_scope: app/*`. The bound is a
+        // BOUND: it is not signed, it has no granter, and it confers nothing —
+        // it only ever intersects.
+        let declared = vec![entity_capability::GrantEntry {
+            handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
+            resources: entity_capability::PathScope::new(vec![format!("/{}/app/*", peer)]),
+            operations: entity_capability::IdScope::new(vec!["get".into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        }];
+
+        let bounded = |path: &str| {
+            let mut ctx = external_ctx("get", None, Some(vec![path.to_string()]), wide.clone());
+            ctx.serve_bound = Some(entity_capability::ServeBound::for_handler(
+                Some(declared.clone()),
+                ctx.handler_grant.as_ref().unwrap(),
+            ));
+            ctx
+        };
+
+        assert_eq!(
+            tree.handle(&bounded(&qp("other/doc")))
+                .await
+                .unwrap()
+                .status,
+            STATUS_FORBIDDEN,
+            "the caller's capability covers the `other/doc` path and the serve \
+             bound does not — *Both MUST pass*. A peer that checks only the caller's \
+             capability answers 200 here, and nothing else in this file can see it"
+        );
+        assert_eq!(
+            tree.handle(&bounded(&qp("app/public")))
+                .await
+                .unwrap()
+                .status,
+            STATUS_OK,
+            "CONTROL: inside the bound, the same caller is served. Without this \
+             the row above is satisfied by a ceiling that refuses everything, \
+             which is the failure mode of an undecodable `max_scope`"
+        );
+
+        // CONTROL — and the ceiling is not doing the principal's job either:
+        // the same narrow bound with a caller who covers NOTHING still refuses
+        // inside the bound. Row 3 of the conjunction, at this site.
+        let mut narrow_caller = bounded(&qp("app/public"));
+        let mut nothing = wide.clone();
+        nothing.grants = vec![];
+        narrow_caller.principal_capability = Some(nothing);
+        assert_eq!(
+            tree.handle(&narrow_caller).await.unwrap().status,
+            STATUS_FORBIDDEN,
+            "CONTROL: a ceiling that covers the path does not authorize a \
+             principal that does not — §6.8's forbidden substitution"
+        );
     }
 
     /// §6.7 is ACT-NEUTRAL (0.8.2.20): `extract` is a read that returns every
@@ -4711,8 +4827,8 @@ mod tests {
     // §5.4 byte fidelity across extract → merge
     // -----------------------------------------------------------------------
 
-    /// An entity whose `data` is valid CBOR that **no ECF encoder emits**:
-    /// `{"v": 1}` with the `1` written non-minimally (`0x18 0x01`). It is
+    /// An entity whose `data` is **canonical ECF that our own round trip still
+    /// loses**: `{"v": undefined}` — CBOR simple value 23, `0xF7`. It is
     /// self-consistent — `content_hash` is computed over these exact bytes —
     /// so §1.8 item-1 validation passes and `ContentStore::put` keys it at the
     /// recomputed hash, which for this entity is the same one.
@@ -4725,12 +4841,29 @@ mod tests {
     /// implementation and measures nothing. Same rule as
     /// `set_resolver_config_stores_the_submitted_bytes…`, one level down: there
     /// the fixture needed a **field** the codec cannot emit, here it needs
-    /// **bytes** it cannot emit. Measured against ciborium 0.2.2: non-minimal
-    /// uint, non-minimal bstr/tstr length, and indefinite-length text / array /
-    /// map all change under the round trip; `to_ecf` additionally sorts map
-    /// keys and drops tags.
+    /// **bytes** it cannot emit.
+    ///
+    /// ⛔ **It used to be `{"v": 1}` with the `1` written non-minimally
+    /// (`0x18 0x01`), and `0.8.3.23` retired that choice.** §1.11 refuses a
+    /// non-canonical frame at the admission boundary now, so the old fixture
+    /// cannot reach `handle_merge` at all — the row went red with `400`
+    /// (`non_canonical_ecf`) instead of measuring byte fidelity. This is
+    /// arch's §3.2 correction (`ROUTING-2026-10-02-a`), which found the same
+    /// defect in `entity-core-go`'s `merge_noncanonical_byte_fidelity`: the
+    /// check's purpose is sound, its fixture was not.
+    ///
+    /// ⚠ **`undefined` was chosen by MEASUREMENT.** Re-measured against
+    /// ciborium 0.2.2 under strict admission: non-minimal uints, non-minimal
+    /// bstr/tstr lengths, indefinite lengths and tags all still change under
+    /// the round trip — **and every one of them is now refused at the
+    /// boundary, so none is usable here.** Of the canonical candidates (a
+    /// float16, an integer vs an equal float, a `u64` past `i64::MAX`, a large
+    /// negative, mixed-major-type keys, `null`, `-0.0`, `NaN`, `Infinity`)
+    /// **all survive byte-for-byte** and would leave this row with no teeth.
+    /// `0xF7` is the one that is admissible *and* lossy: ciborium decodes it
+    /// and `to_ecf` writes back `0xF6`.
     fn noncanonical_entity() -> Entity {
-        Entity::new("test/noncanon", vec![0xa1, 0x61, 0x76, 0x18, 0x01]).unwrap()
+        Entity::new("test/noncanon", vec![0xa1, 0x61, 0x76, 0xf7]).unwrap()
     }
 
     /// Wrap an extract result as `source_envelope` and build merge params —

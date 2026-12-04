@@ -56,8 +56,21 @@ date that earned them. That is provenance, not session narration.
 | a fail-open fixed, and a listing starts returning MORE | `AUTHORIZATION-AND-CAPABILITY.md` → the fast-path guard keyed on the same condition |
 | a connect-path rule that works in the handshake and nowhere else | `PATHS-AND-VALIDATION.md` → `is_connect_path` misses the qualified §4.3 spelling |
 | a liveness loop that pings once and goes quiet, or every other tick | `SPEC-RULINGS-AND-ROUTING.md` → the `[SHOULD]` introduced what the `[MUST]` prevents |
+| you fixed a scanning rule and the trackers still look clean | `SPEC-RULINGS-AND-ROUTING.md` → correcting a control does not correct the readings taken under it; re-take them |
 | a ruling landed at one end of a connection and the other end starts failing | `SPEC-RULINGS-AND-ROUTING.md` → a both-ends loop cannot land one end at a time |
+| a byte-fidelity check that went red the day an admission rule landed | `TESTING-AND-EVIDENCE.md` → strict admission retires every non-canonical fixture, and the replacement must be measured |
+| a fidelity fixture you picked off a suggested list | `TESTING-AND-EVIDENCE.md` → every candidate on arch's list survives our codec; run `to_ecf(from_reader(b)) != b` before trusting one |
+| the cross-impl validator will not start, or a sibling's gate "broke" | `CONFORMANCE-GATES.md` → fixed ports, host-wide; contention presents as a peer defect |
+| one check in a 1600-check run failed once | `CONFORMANCE-GATES.md` → an intermittent is not a flake until located; report the runs, not the best one |
+| a test about scopes, frames or compute fails and never mentions peer-ids | `PATHS-AND-VALIDATION.md` → `0.8.3.21` retired fabricated placeholder ids; the breakage is a DENY naming the wrong subsystem |
+| a path-scope wildcard behaving more narrowly than you expected | `PATHS-AND-VALIDATION.md` → §5.2's id-scope prohibitions are not §5.4's wildcard set; path `*` is peer-scoped, id `*` is universal |
+| a required wire member that every one of our own tests is happy about | `AGENTS.md` → an `Option` on a required member is invisible to a uniformly permissive cohort; make it a bare field |
 | a green row you cannot make fail, on a detector | `TESTING-AND-EVIDENCE.md` → two defects cancelling; a detector owes a false-positive control |
+| a whole suite still green after you added a gate to the path it covers | `TESTING-AND-EVIDENCE.md` → a file of refusals cannot see a refusal that moved; add the positive control first |
+| sixty fixtures red after a context field was added | `AUTHORIZATION-AND-CAPABILITY.md` → a hand-built context declares a dispatch kind it never chose; name the kind, do not fill the field |
+| a new authority added to a check, and every existing row still passes | `AUTHORIZATION-AND-CAPABILITY.md` → they all live in the cells where the two authorities agree |
+| "where does this ceiling / row-1 check belong?" | `AUTHORIZATION-AND-CAPABILITY.md` → a shared helper cannot decide the row; the three entitlement shapes that are not row 1 |
+| a standing capability refused with *granter unresolvable* | `AUTHORIZATION-AND-CAPABILITY.md` → a locally-armed authority has no envelope; the dispatcher owes the granter entity |
 
 ## Adding to this directory
 

@@ -51,7 +51,7 @@ fn hello_envelope(
         protocols: vec!["entity-core/1.0".to_string()],
         hash_formats,
         key_types,
-        timestamp: None,
+        timestamp: entity_protocol::hello_timestamp_now(),
     };
     let hello_entity = hello.to_entity().expect("hello entity");
     let exec =

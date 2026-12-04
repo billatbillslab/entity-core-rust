@@ -679,6 +679,22 @@ impl RegistryHandler {
         // preference. Gated by
         // `an_unauthorized_pin_change_answers_not_entitled_before_it_answers_policy_rejected`;
         // moving this block below the disclosure check turns that test red.
+        //
+        // ⛔ **NOT §6.8 row 1, and deliberately left alone when the `0.8.3.1`
+        // ceiling landed.** This is a caller-**entitlement** gate: the
+        // "operation" is `OP_PIN_BINDINGS`, a capability-permission NAME the
+        // registry never performs as a path access, and the "path" is this
+        // handler's own config entity, which it writes under its OWN grant.
+        // Applying the serve bound here would demand that the registry's own
+        // narrow grant cover `pin-bindings`, which it has no reason to.
+        //
+        // `entity-core-go`'s conformance gate caught exactly this by failing
+        // `registry.v15_dispatch_config_refused` on a first cut that put the
+        // ceiling inside a shared path-check helper
+        // (`ROUTING-2026-10-01-i` §2) — **a shared helper cannot decide the
+        // row; the call site must.** This tree has all three of the shapes
+        // that re-classification found: this one, `extensions/content`'s
+        // `ingest` namespace gate, and `core/peer/src/http_live/scope.rs`.
         if let Some(cap) = &ctx.caller_capability {
             let stored = self.stored_config_entity();
             if pinned_bindings_differ(stored.as_ref(), &config_entity) {

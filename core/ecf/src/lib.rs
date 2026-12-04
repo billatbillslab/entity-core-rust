@@ -8,8 +8,8 @@ mod encoder;
 mod value;
 
 pub use encoder::{
-    ecf_for_hash, ecf_for_hash_value, encode_cbor_bstr, encode_cbor_text, encode_cbor_uint,
-    encode_head, to_ecf,
+    ecf_for_hash, ecf_for_hash_value, encode_cbor_bstr, encode_cbor_float, encode_cbor_text,
+    encode_cbor_uint, encode_head, to_ecf,
 };
 pub use value::{
     array, bool_val, bytes, default_map, integer, map_from_iter, map_insert, null, text, uinteger,
