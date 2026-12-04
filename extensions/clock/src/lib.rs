@@ -819,6 +819,7 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
+            admit_carried: None,
         }
     }
 

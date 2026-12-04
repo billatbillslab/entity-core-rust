@@ -146,6 +146,7 @@ async fn drive(root: Root) -> Result<(u32, String), ()> {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let cap_entity = cap.to_entity().expect("cap entity");
 
@@ -181,6 +182,7 @@ async fn drive(root: Root) -> Result<(u32, String), ()> {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
 
     let execute_fn = entity_peer::connection::make_execute_fn(

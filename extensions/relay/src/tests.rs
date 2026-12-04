@@ -844,6 +844,8 @@ fn inbox_relay_round_trip() {
             },
         ],
         expires_at: Some(1730999999999),
+        inbox: None,
+        carried_horizon_ms: None,
     };
     let e = d.to_entity().unwrap();
     assert_eq!(InboxRelayData::from_entity(&e).unwrap(), d);
@@ -929,6 +931,8 @@ async fn an_unreadable_inbox_relay_declaration_is_a_storage_error_not_the_defaul
             priority: 10,
         }],
         expires_at: None,
+        inbox: None,
+        carried_horizon_ms: None,
     };
     let decl_hash = cs.put(decl.to_entity().unwrap()).unwrap();
     li.set(
@@ -974,6 +978,8 @@ async fn fallback_honors_declared_inbox_relay_namespace() {
             priority: 10,
         }],
         expires_at: None,
+        inbox: None,
+        carried_horizon_ms: None,
     };
     let r = relay(&cs, &li).with_inbox_relay_resolver(Arc::new(StaticResolver(Some(decl))));
     let inner = inner_envelope(5);
@@ -1095,6 +1101,8 @@ async fn tree_resolver_returns_verified_declaration() {
             priority: 10,
         }],
         expires_at: None,
+        inbox: None,
+        carried_horizon_ms: None,
     };
     // Honest: the destination itself signs its declaration.
     publish_inbox_relay_decl(&cs, &li, &dest_pid, &decl, &dest_kp);
@@ -1126,6 +1134,8 @@ async fn tree_resolver_rejects_forged_declaration() {
             priority: 10,
         }],
         expires_at: None,
+        inbox: None,
+        carried_horizon_ms: None,
     };
     publish_inbox_relay_decl(&cs, &li, &dest_pid, &decl, &attacker_kp);
 
@@ -1340,6 +1350,8 @@ fn fixture_i1_inbox_relay_single() {
             priority: 10,
         }],
         expires_at: Some(1730999999999),
+        inbox: None,
+        carried_horizon_ms: None,
     }
     .to_entity()
     .unwrap();
@@ -1365,6 +1377,8 @@ fn fixture_i2_inbox_relay_primary_backup() {
             },
         ],
         expires_at: None,
+        inbox: None,
+        carried_horizon_ms: None,
     }
     .to_entity()
     .unwrap();

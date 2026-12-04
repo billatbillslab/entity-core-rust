@@ -1150,6 +1150,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         }
     }
 

@@ -942,3 +942,23 @@ uninterpretable — see this file's A/B rule.
 served `ecs` only, go's harness printed **NOT RUN** for its `plain` and `tls13` passes on every
 run, and all four of our `make` verbs stayed green. A declined option is a standing claim about us
 in a sibling's tree; it is worth re-reading, not filing as closed.
+
+## Measuring carried admission: which posture each category needs (2026-11-21)
+
+- **`relay_destination_grant` is MULTI-PEER**: `-addr … -category relay_destination_grant` answers *unknown
+  category*, and `-peers a` alone *"requires at least 2 peer addresses"*. Run
+  `-peers <target>,<any second peer> -identity framework-admin -only relay_destination_grant`; only
+  `clients[0]` is driven, so the second can be the A/B arm's other peer. Posture **7b**: our peer started with
+  `--seed-policy ~/.entity/seed-policies/entity-seed-policy-framework-admin.json`, no `--debug-grants`.
+- **`inbox_carried_admission` is NOT APPLICABLE under 7b** — it authors with a **fresh keypair**, which holds
+  only the default connection grants, so its receive is `403` and its control reads *"does not build carried
+  admission"* about a peer that does. Measure it on a `--debug-grants` peer, with
+  `-require-carried-admission` to turn NOT APPLICABLE into FAIL. ⚠ Its two `once` rows then FAIL here
+  regardless: this peer offers no `once` (no `once_max_ms` in `hello`), which is a separate gap.
+- **Measured 2026-11-21, A/B against the parent on ports 19791–19794:** `relay_destination_grant` 0 P / 2 F →
+  **2 P / 0 F**; `inbox_carried_admission` (debug) 0 P / 5 F → **3 P / 2 F** (the `once` pair); the full
+  single-peer debug run 1687 P / 35 W / 29 F / 37 S → **1691 P / 31 W / 29 F / 37 S** of 1788, identical FAIL set
+  (the four rows moved WARN → PASS: three carried-admission rows and `type_system_peer_inbox_relay_match`).
+- The **`relay` category stays 18/18 either way** and the 7c destination rows deliver Mode F's raw inner, so
+  neither ever saw this gap — *a green cross-impl category is not coverage of the surface it is named for*
+  (above), measured again.

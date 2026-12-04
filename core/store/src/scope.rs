@@ -4,10 +4,10 @@
 //! A root dispatch runs inside [`run`]. Every synchronous write a store makes
 //! while it is polled belongs to that scope:
 //!
-//! - **A store that commits inline** (memory, SQLite, the journaled store)
-//!   ignores the scope. Each write is kept when it returns, as before.
-//! - **A store whose commit is deferred** (IndexedDB) holds the scope's writes
-//!   pending. The scope reads them back and nobody else sees them. It registers
+//! - **A store that commits inline** (memory) ignores the scope. Each write is
+//!   kept when it returns, as before.
+//! - **A store whose commit is deferred** (IndexedDB, OPFS, SQLite — one
+//!   transaction per scope) holds the scope's writes pending. The scope reads them back and nobody else sees them. It registers
 //!   itself here ([`enlist`]) and keeps them when the scope commits.
 //!
 //! A scope commits at the end of [`run`], before its output is handed back, and

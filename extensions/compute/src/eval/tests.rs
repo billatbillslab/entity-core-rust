@@ -43,6 +43,7 @@ fn wildcard_test_cap() -> entity_capability::CapabilityToken {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     }
 }
 
@@ -2178,6 +2179,7 @@ fn cap_with_tree_read(scope: Vec<&str>) -> entity_capability::CapabilityToken {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     }
 }
 
@@ -2444,6 +2446,7 @@ fn test_apply_capability_field_dual_check_denies_outside_handler_grant() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
 
     let dispatch: TestDispatchFn =
@@ -3857,4 +3860,258 @@ fn test_cast_to_bool_is_type_mismatch() {
         ComputeValue::Error(ComputeError::TypeMismatch(_)) => {}
         other => panic!("expected TypeMismatch, got {:?}", other),
     }
+}
+
+// ---------------------------------------------------------------------------
+// core -L / A-67 DRAFT 3 §12.3 + Amendment 2 §14.1 (COMPUTE §2.3, §4.3): a
+// closure reached by a hash the REQUEST names admits each of its scope
+// bindings by *supplied* or *readable*, never because the store holds it. A
+// closure this evaluation created keeps N4, within this evaluation only.
+// ---------------------------------------------------------------------------
+
+/// A non-compute entity: not resolvable through the compute access model
+/// (`resolve`'s tier 1), so only *supplied* or the sealed set admits it.
+fn secret_entity() -> Entity {
+    Entity::new(
+        "app/secret",
+        entity_ecf::to_ecf(&entity_ecf::cbor_map! { "pin" => entity_ecf::integer(4711) }),
+    )
+    .unwrap()
+}
+
+/// A `compute/scope` binding `name` to `hash` as a `kind:"entity"` binding.
+fn scope_binding_entity(name: &str, hash: Hash) -> Entity {
+    let data = entity_ecf::cbor_map! {
+        "bindings" => Value::Map(vec![(
+            Value::Text(name.into()),
+            Value::Map(vec![
+                (Value::Text("kind".into()), Value::Text("entity".into())),
+                (Value::Text("entity_hash".into()), Value::Bytes(hash.to_bytes().to_vec())),
+            ]),
+        )])
+    };
+    Entity::new(TYPE_SCOPE, entity_ecf::to_ecf(&data)).unwrap()
+}
+
+/// A `compute/closure` entity with no params, `body`, and `env`.
+fn closure_entity(body: Hash, env: Hash) -> Entity {
+    let data = entity_ecf::cbor_map! {
+        "body" => Value::Bytes(body.to_bytes().to_vec()),
+        "env" => Value::Bytes(env.to_bytes().to_vec()),
+        "params" => Value::Array(vec![])
+    };
+    Entity::new(TYPE_CLOSURE, entity_ecf::to_ecf(&data)).unwrap()
+}
+
+/// The pre-computed closure attack (A-67 §12.3, SA-1): the request carries a
+/// closure whose environment binds `s` to H(`bound`) and whose body is
+/// `lookup/scope("s")`, then applies it. `held` puts `bound` in the content
+/// store only (held for somebody else: bound at no path this operation
+/// names); `supplied` puts it in the request's `included`.
+fn apply_a_request_named_closure(bound: &Entity, held: bool, supplied: bool) -> ComputeValue {
+    let cs = MemoryContentStore::new();
+    let li = MemoryLocationIndex::new();
+    if held {
+        cs.put(bound.clone()).unwrap();
+    }
+    let body = make_scope_lookup("s");
+    let env = scope_binding_entity("s", bound.content_hash);
+    let closure = closure_entity(body.content_hash, env.content_hash);
+    let mut included: HashMap<Hash, Entity> = [
+        (body.content_hash, body.clone()),
+        (env.content_hash, env.clone()),
+        (closure.content_hash, closure.clone()),
+    ]
+    .into();
+    if supplied {
+        included.insert(bound.content_hash, bound.clone());
+    }
+    let apply = make_apply_closure(closure.content_hash, &[]);
+    let mut budget = Budget::default_budget();
+    let cap = wildcard_test_cap();
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, TEST_PID).with_capability(Some(&cap));
+    evaluate(&apply, &Scope::new(), &mut budget, &mut ctx)
+}
+
+/// What an evaluated value answers at the dispatch boundary (F10): an error
+/// value's dispatch entity, so "byte-identical" compares what a caller gets.
+fn answered_bytes(v: &ComputeValue) -> (String, Vec<u8>) {
+    match v {
+        ComputeValue::Error(e) => {
+            let ent = e.to_dispatch_entity();
+            (ent.entity_type, ent.data)
+        }
+        ComputeValue::Entity(e) => (e.entity_type.clone(), e.data.clone()),
+        other => (format!("{other:?}"), vec![]),
+    }
+}
+
+/// ⛔ **The hole row.** A binding the store holds for somebody else is NOT
+/// admitted by the closure that names it: the evaluation answers
+/// `scope_unreachable` (N8), never the entity. Before the fix the closure
+/// returned `app/secret`, which the same caller is refused by `lookup/hash`
+/// (it is neither compute-typed nor in a sealed set).
+#[test]
+fn a_request_named_closure_does_not_read_a_held_binding() {
+    let secret = secret_entity();
+    let got = apply_a_request_named_closure(&secret, true, false);
+    assert!(
+        matches!(got, ComputeValue::Error(ComputeError::ScopeUnreachable(_))),
+        "a closure the request named read a binding the store holds for somebody else: {got:?}"
+    );
+    // Control: the same caller naming the hash directly is refused — the
+    // closure must not be a second road to it.
+    let cs = MemoryContentStore::new();
+    let li = MemoryLocationIndex::new();
+    cs.put(secret.clone()).unwrap();
+    let direct = make_hash_lookup(secret.content_hash, None);
+    assert!(
+        eval_entity(&cs, &li, &direct).is_error(),
+        "control: lookup/hash of a held non-compute entity is refused"
+    );
+}
+
+/// ⛔ **L2: held-but-not-admitted answers exactly as not-held** — the same
+/// value, code and body, so the refusal tells the caller nothing.
+#[test]
+fn a_held_binding_not_admitted_answers_as_an_unheld_one() {
+    let secret = secret_entity();
+    let held = apply_a_request_named_closure(&secret, true, false);
+    let unheld = apply_a_request_named_closure(&secret, false, false);
+    assert!(
+        matches!(
+            unheld,
+            ComputeValue::Error(ComputeError::ScopeUnreachable(_))
+        ),
+        "baseline: an unheld binding is scope_unreachable, got {unheld:?}"
+    );
+    assert_eq!(
+        answered_bytes(&held),
+        answered_bytes(&unheld),
+        "held-not-admitted and not-held must be byte-identical"
+    );
+}
+
+/// The positive half: a binding the request SUPPLIED is admitted, whether or
+/// not the store also holds it.
+#[test]
+fn a_request_named_closure_reads_a_supplied_binding() {
+    let secret = secret_entity();
+    for held in [false, true] {
+        match apply_a_request_named_closure(&secret, held, true) {
+            ComputeValue::Entity(e) => assert_eq!(e.content_hash, secret.content_hash),
+            other => panic!("a supplied binding (held={held}) is admitted, got {other:?}"),
+        }
+    }
+}
+
+/// *Supplied* is keyed by the hash the peer COMPUTES: an `included` entry
+/// under H(X) whose entity is something else admits nothing.
+#[test]
+fn a_supplied_binding_is_keyed_by_the_hash_the_peer_computes() {
+    let secret = secret_entity();
+    let cs = MemoryContentStore::new();
+    let li = MemoryLocationIndex::new();
+    let body = make_scope_lookup("s");
+    let env = scope_binding_entity("s", secret.content_hash);
+    let closure = closure_entity(body.content_hash, env.content_hash);
+    let impostor = Entity::new(
+        "app/secret",
+        entity_ecf::to_ecf(&entity_ecf::cbor_map! { "pin" => entity_ecf::integer(1) }),
+    )
+    .unwrap();
+    let included: HashMap<Hash, Entity> = [
+        (body.content_hash, body.clone()),
+        (env.content_hash, env.clone()),
+        (closure.content_hash, closure.clone()),
+        (secret.content_hash, impostor),
+    ]
+    .into();
+    let apply = make_apply_closure(closure.content_hash, &[]);
+    let mut budget = Budget::default_budget();
+    let cap = wildcard_test_cap();
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, TEST_PID).with_capability(Some(&cap));
+    let got = evaluate(&apply, &Scope::new(), &mut budget, &mut ctx);
+    assert!(
+        matches!(got, ComputeValue::Error(ComputeError::ScopeUnreachable(_))),
+        "an included entry whose hash is not its key admits nothing, got {got:?}"
+    );
+}
+
+/// ⛔ **An unheld environment is `scope_unreachable`, as a binding is**
+/// (A-67 §14.1, replacing §4.3's `not_found`). It loaded as an EMPTY scope
+/// and the body ran: a closure over a missing environment answered as if it
+/// closed over nothing.
+#[test]
+fn an_unheld_environment_is_scope_unreachable() {
+    let cs = MemoryContentStore::new();
+    let li = MemoryLocationIndex::new();
+    let body = make_literal_int(42);
+    let phantom_env = Hash::compute(TYPE_SCOPE, b"never-stored");
+    let closure = closure_entity(body.content_hash, phantom_env);
+    let included: HashMap<Hash, Entity> = [
+        (body.content_hash, body.clone()),
+        (closure.content_hash, closure.clone()),
+    ]
+    .into();
+    let apply = make_apply_closure(closure.content_hash, &[]);
+    let mut budget = Budget::default_budget();
+    let cap = wildcard_test_cap();
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, TEST_PID).with_capability(Some(&cap));
+    let got = evaluate(&apply, &Scope::new(), &mut budget, &mut ctx);
+    assert!(
+        matches!(got, ComputeValue::Error(ComputeError::ScopeUnreachable(_))),
+        "a closure over an unheld environment must not run over an empty scope, got {got:?}"
+    );
+}
+
+/// ⛔ **N4 holds for a closure THIS evaluation created, and only within it.**
+/// A closure captured over an entity the evaluation read at a path it named
+/// keeps its binding when applied in the evaluation that made it (the
+/// positive half), and is `scope_unreachable` when a fresh evaluation
+/// reaches it by hash: N4 spanning evaluations would need a *this peer
+/// created it* mark no peer keeps (§14.1).
+#[test]
+fn n4_holds_within_the_evaluation_that_created_the_closure_only() {
+    let cs = MemoryContentStore::new();
+    let li = MemoryLocationIndex::new();
+    let params = secret_entity();
+    let ph = cs.put(params.clone()).unwrap();
+    li.set(&format!("/{}/app/params", TEST_PID), ph);
+
+    // lambda() -> lookup/scope("captured"), under let captured = lookup/tree("app/params").
+    let body_h = cs.put(make_scope_lookup("captured")).unwrap();
+    let lambda_h = cs.put(make_lambda(&[], body_h)).unwrap();
+    let tree_h = cs.put(make_tree_lookup("app/params")).unwrap();
+    let (included, pid) = test_ctx();
+    let cap = wildcard_test_cap();
+
+    // The creating evaluation applies the closure it builds.
+    let apply_in_same_h = cs.put(make_apply_closure(lambda_h, &[])).unwrap();
+    let same = make_let(&[("captured", tree_h)], apply_in_same_h);
+    let mut budget = Budget::default_budget();
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid).with_capability(Some(&cap));
+    match evaluate(&same, &Scope::new(), &mut budget, &mut ctx) {
+        ComputeValue::Entity(e) => assert_eq!(e.content_hash, params.content_hash),
+        other => panic!("N4: the creating evaluation keeps its own binding, got {other:?}"),
+    }
+
+    // A fresh evaluation reaches, by hash, the closure another one returned.
+    let make = make_let(&[("captured", tree_h)], lambda_h);
+    let mut budget = Budget::default_budget();
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid).with_capability(Some(&cap));
+    let closure = match evaluate(&make, &Scope::new(), &mut budget, &mut ctx) {
+        ComputeValue::Closure(c) => c,
+        other => panic!("expected a closure, got {other:?}"),
+    };
+    let closure_h = cs.put(closure.to_entity()).unwrap();
+    let apply = make_apply_closure(closure_h, &[]);
+    let mut budget = Budget::default_budget();
+    let mut ctx = EvalContext::for_rows(&cs, &li, &included, &pid).with_capability(Some(&cap));
+    let got = evaluate(&apply, &Scope::new(), &mut budget, &mut ctx);
+    assert!(
+        matches!(got, ComputeValue::Error(ComputeError::ScopeUnreachable(_))),
+        "N4 does not span evaluations: a closure reached by hash in a fresh one admits its \
+         binding by supplied or readable only, got {got:?}"
+    );
 }

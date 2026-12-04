@@ -13,6 +13,7 @@ mod response;
 /// §4.6's session proofs — the entity that replaced the issued nonce
 /// (`0.8.3.26`).
 mod session_proof;
+mod standing;
 mod verify;
 
 use thiserror::Error;
@@ -52,15 +53,15 @@ pub use session_proof::{
     author as author_session_proof, verify as verify_session_proof, SessionProofData, SessionRole,
     VerifiedProof,
 };
+pub use standing::stored_capability_verifies;
 pub use verify::{
     capability_path_for_scan, chain_validity, check_creator_authority, collect_authority_chain,
     collect_chain_bundle, decode_execute_fields, is_operator_class_for, is_revoked,
     revocation_marker_path, stored_authority_live_async, verify_capability_chain,
     verify_capability_chain_structure, verify_request, verify_request_staged,
     verify_request_with_ctx, ChainWalkError, CreatorAuthorityResult, DurableRevocationView,
-    ExecuteFields, Issuance, IssuanceLookup, LocalPeer, MarkerLookup, PendingChecks,
-    ReadAheadRevocationView, RevocationView, VerifiedRequest, VerifyContext, MAX_CHAIN_DEPTH,
-    REVOCATIONS_PREFIX,
+    ExecuteFields, Issuance, IssuanceStep, LocalPeer, PendingChecks, ReadAheadRevocationView,
+    RevocationView, VerifiedRequest, VerifyContext, MAX_CHAIN_DEPTH, REVOCATIONS_PREFIX,
 };
 
 #[derive(Debug, Error)]
@@ -122,9 +123,11 @@ pub enum ProtocolError {
     /// -K §5.5 (post-`0.8.3.33` DRAFT 1): a root this peer signed, presented
     /// here with no issuance record (§5.1) — never recorded, dropped, or lost
     /// with the tree across a restart. `403 capability_denied`; the holder
-    /// re-establishes. **Not revocation**, which is `CapabilityRevoked` — and
-    /// never returned when a link of the chain carries a held marker (DRAFT 2
-    /// §3.3: the marker answers, `capability_revoked`).
+    /// re-establishes. **Not revocation**, which is `CapabilityRevoked`.
+    /// Returned only by the record's own step, after validity and revocation
+    /// (-K DRAFT 3 §6.5, `IssuanceStep`), so a revoked, expired or
+    /// out-of-scope root answers that step's code whether or not its record is
+    /// held.
     #[error("no issuance record of the root capability at this peer")]
     NoIssuanceRecord,
 
@@ -683,10 +686,7 @@ mod tests {
             &LocalPeer::new(
                 local_peer_id.as_str(),
                 local_kp.peer_entity().unwrap().content_hash,
-                crate::Issuance::Records {
-                    held: &|_| true,
-                    marked: &|_| false,
-                },
+                crate::Issuance::Records,
             ),
         );
         assert!(result.is_ok(), "verify_request failed: {:?}", result.err());
@@ -715,10 +715,7 @@ mod tests {
                 &LocalPeer::new(
                     local_peer_id.as_str(),
                     local_kp.peer_entity().unwrap().content_hash,
-                    crate::Issuance::Records {
-                        held: &|_| true,
-                        marked: &|_| false,
-                    },
+                    crate::Issuance::Records,
                 ),
             )
             .unwrap();
@@ -732,10 +729,7 @@ mod tests {
                 &LocalPeer::new(
                     local_peer_id.as_str(),
                     local_kp.peer_entity().unwrap().content_hash,
-                    crate::Issuance::Records {
-                        held: &|_| true,
-                        marked: &|_| false,
-                    },
+                    crate::Issuance::Records,
                 ),
             )
             .unwrap();
@@ -763,10 +757,7 @@ mod tests {
             &LocalPeer::new(
                 local_peer_id.as_str(),
                 local_kp.peer_entity().unwrap().content_hash,
-                crate::Issuance::Records {
-                    held: &|_| true,
-                    marked: &|_| false
-                }
+                crate::Issuance::Records
             ),
         )
         .is_err());
@@ -837,10 +828,7 @@ mod tests {
             &LocalPeer::new(
                 local_peer_id.as_str(),
                 local_kp.peer_entity().unwrap().content_hash,
-                crate::Issuance::Records {
-                    held: &|_| true,
-                    marked: &|_| false,
-                },
+                crate::Issuance::Records,
             ),
         )
         .unwrap_err();
@@ -2180,10 +2168,7 @@ mod tests {
             &LocalPeer::new(
                 local_peer_id.as_str(),
                 local_kp.peer_entity().unwrap().content_hash,
-                crate::Issuance::Records {
-                    held: &|_| true,
-                    marked: &|_| false,
-                },
+                crate::Issuance::Records,
             ),
         )
         .unwrap_err();
@@ -2210,10 +2195,7 @@ mod tests {
             &LocalPeer::new(
                 local_peer_id.as_str(),
                 local_kp.peer_entity().unwrap().content_hash,
-                crate::Issuance::Records {
-                    held: &|_| true,
-                    marked: &|_| false,
-                },
+                crate::Issuance::Records,
             ),
         )
         .unwrap_err();
@@ -2247,10 +2229,7 @@ mod tests {
             &LocalPeer::new(
                 local_peer_id.as_str(),
                 local_kp.peer_entity().unwrap().content_hash,
-                crate::Issuance::Records {
-                    held: &|_| true,
-                    marked: &|_| false,
-                },
+                crate::Issuance::Records,
             ),
         )
         .unwrap_err();
@@ -2364,10 +2343,7 @@ mod tests {
             &LocalPeer::new(
                 local_peer_id.as_str(),
                 local_kp.peer_entity().unwrap().content_hash,
-                crate::Issuance::Records {
-                    held: &|_| true,
-                    marked: &|_| false,
-                },
+                crate::Issuance::Records,
             ),
         )
         .unwrap_err();
@@ -2391,10 +2367,7 @@ mod tests {
                 &LocalPeer::new(
                     local_peer_id.as_str(),
                     local_kp.peer_entity().unwrap().content_hash,
-                    crate::Issuance::Records {
-                        held: &|_| true,
-                        marked: &|_| false
-                    }
+                    crate::Issuance::Records
                 ),
             )
             .is_ok(),
@@ -2431,17 +2404,20 @@ mod tests {
         let ctx = VerifyContext::new(LocalPeer::new(
             local_peer_id.as_str(),
             local_kp.peer_entity().unwrap().content_hash,
-            crate::Issuance::Records {
-                held: &|_| true,
-                marked: &|_| false,
-            },
+            crate::Issuance::Records,
         ));
 
-        // Control: no marker ⇒ admitted.
+        // Control: no marker ⇒ admitted (the root is recorded: -K's step
+        // follows this one, and is rowed below).
+        let cap_hash = decode_execute_capability(&envelope.root.data);
+        let record = (
+            entity_hash::issuance_record_path(local_peer_id.as_str(), &cap_hash),
+            cap_hash,
+        );
         let clean = EnvelopeView {
             pid: local_peer_id.as_str().to_string(),
             included: envelope.included.clone(),
-            li: std::collections::HashMap::new(),
+            li: std::collections::HashMap::from([record.clone()]),
         };
         assert!(
             verify_request_with_ctx(&envelope, &ctx, &clean).is_ok(),
@@ -2450,8 +2426,7 @@ mod tests {
 
         // A marker on the presented capability ⇒ `403 capability_revoked`,
         // with nothing to disable.
-        let cap_hash = decode_execute_capability(&envelope.root.data);
-        let mut li = std::collections::HashMap::new();
+        let mut li = std::collections::HashMap::from([record]);
         li.insert(
             revocation_marker_path(local_peer_id.as_str(), &cap_hash),
             Hash::compute("test", b"marker"),
@@ -2470,6 +2445,64 @@ mod tests {
              §5.5 401 carve-out)"
         );
         assert_eq!(err.wire_error_code_or_default(), "capability_revoked");
+    }
+
+    /// ⛔ **-K DRAFT 3: the issuance record is its own step, AFTER revocation**
+    /// (§6.5's pinned order; keystone F277/F278). The order row fails two
+    /// steps: a root with a marker AND no record answers revocation's
+    /// `capability_revoked`; the same root with no marker answers the record's
+    /// `capability_denied`. Under DRAFT 1's order (the record inside the chain
+    /// step) the first half answered `capability_denied`.
+    #[test]
+    fn k_the_issuance_record_is_its_own_step_after_revocation() {
+        let author_kp = test_keypair();
+        let local_kp = Keypair::from_seed([99u8; 32]);
+        let local_peer_id = local_kp.peer_id();
+        let envelope = build_test_execute(&author_kp, &local_kp, "system/tree", "get");
+        let ctx = VerifyContext::new(LocalPeer::new(
+            local_peer_id.as_str(),
+            local_kp.peer_entity().unwrap().content_hash,
+            crate::Issuance::Records,
+        ));
+        let cap_hash = decode_execute_capability(&envelope.root.data);
+        let view = |li: std::collections::HashMap<String, Hash>| EnvelopeView {
+            pid: local_peer_id.as_str().to_string(),
+            included: envelope.included.clone(),
+            li,
+        };
+        let marker = (
+            revocation_marker_path(local_peer_id.as_str(), &cap_hash),
+            Hash::compute("test", b"marker"),
+        );
+
+        let both = verify_request_with_ctx(
+            &envelope,
+            &ctx,
+            &view(std::collections::HashMap::from([marker])),
+        )
+        .unwrap_err();
+        assert!(matches!(both, ProtocolError::CapabilityRevoked), "{both:?}");
+        assert_eq!(
+            (both.wire_status_code(), both.wire_error_code_or_default()),
+            (403, "capability_revoked"),
+            "revoked AND unrecorded: revocation runs first and answers"
+        );
+
+        let unrecorded =
+            verify_request_with_ctx(&envelope, &ctx, &view(std::collections::HashMap::new()))
+                .unwrap_err();
+        assert!(
+            matches!(unrecorded, ProtocolError::NoIssuanceRecord),
+            "{unrecorded:?}"
+        );
+        assert_eq!(
+            (
+                unrecorded.wire_status_code(),
+                unrecorded.wire_error_code_or_default()
+            ),
+            (403, "capability_denied"),
+            "control: unrecorded alone is the record step's refusal"
+        );
     }
 
     /// A view over an envelope's `included` plus a map of tree bindings.

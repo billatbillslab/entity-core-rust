@@ -1895,6 +1895,7 @@ async fn mint_owner_self_cap(
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         let entity = token
             .to_entity()
@@ -3365,6 +3366,8 @@ impl PeerContext {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            // -K §3.6: a runtime mint draws its own nonce (Amendments 2–4).
+            nonce: Some(entity_capability::Nonce::fresh()),
         };
 
         let cap_entity = token
@@ -3635,6 +3638,62 @@ impl PeerContext {
         let handler = handler.into();
         let operation = operation.into();
         async move {
+            let local_identity = shared.identity_hash;
+            let execute_fn = entity_peer::connection::make_execute_fn(
+                shared,
+                Some(local_identity),
+                std::collections::HashMap::new(),
+                None,
+                Some(owner_cap),
+                // The owner's own SDK handle — the peer acting as itself (D1).
+                entity_peer::connection::DispatchCeiling::PeerRoot,
+            );
+            execute_fn(handler, operation, params, opts)
+                .await
+                .map_err(|e| SdkError::HandlerError(e.to_string()))
+        }
+    }
+
+    /// [`Self::execute`], **carrying** each entity in `carry` that the request
+    /// does not already carry, read from this peer's own store.
+    ///
+    /// ⛔ **A capability named only by hash is not presented** (core §6.5,
+    /// restated by core `-L` L5): `system/continuation:install` admits its
+    /// `dispatch_capability` from the request's `included` only, so a caller
+    /// that names one must send it. This handle is the owner acting as the
+    /// peer (D1, `PeerRoot`), so what the owner's store holds is the owner's
+    /// to present. A hash the store does not hold is sent uncarried, and the
+    /// handler answers it as not held. Crate-private: no other caller of this
+    /// SDK is the owner. One body for both targets: the returned future is
+    /// `Send` wherever `execute_fn`'s is (auto traits leak through `impl`).
+    pub(crate) fn execute_carrying(
+        &self,
+        handler: impl Into<String>,
+        operation: impl Into<String>,
+        params: Entity,
+        mut opts: entity_handler::ExecuteOptions,
+        carry: Vec<Hash>,
+    ) -> impl std::future::Future<Output = Result<entity_handler::HandlerResult, SdkError>> + 'static
+    {
+        let shared = self.shared.clone();
+        let owner_cap = self.owner_self_cap.clone();
+        let handler = handler.into();
+        let operation = operation.into();
+        async move {
+            for h in carry {
+                if opts.included.iter().any(|e| e.content_hash == h) {
+                    continue;
+                }
+                match shared.content_store.load(&h).await {
+                    Ok(Some(entity)) => opts.included.push(entity),
+                    Ok(None) => {}
+                    Err(e) => {
+                        return Err(SdkError::HandlerError(format!(
+                        "{handler}:{operation}: the entity to carry ({h}) could not be read: {e}"
+                    )))
+                    }
+                }
+            }
             let local_identity = shared.identity_hash;
             let execute_fn = entity_peer::connection::make_execute_fn(
                 shared,

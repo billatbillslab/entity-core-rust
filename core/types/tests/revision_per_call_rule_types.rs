@@ -74,3 +74,18 @@ fn pull_params_is_the_fetch_fields_plus_a_rule_for_one_call() {
         ],
     );
 }
+
+/// ⛔ A-67 DRAFT 3 §12.2 (G-20a-3), kept by Amendment 1 §13.1: `find-ancestor`
+/// gains a REQUIRED `prefix` — the history both versions are admitted in. A
+/// wire member added owes its descriptor line in the same edit (AGENTS.md).
+#[test]
+fn ancestor_params_declares_the_required_prefix() {
+    expect(
+        "system/revision/ancestor-params",
+        &[
+            ("prefix", false),
+            ("version_a", false),
+            ("version_b", false),
+        ],
+    );
+}

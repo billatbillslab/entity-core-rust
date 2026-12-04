@@ -135,6 +135,10 @@ const RETIRED: &[(&str, &str)] = &[
     // ROLE's RL2 refusal predates core §6.2 rule 1, which names the code of
     // every mint at a caller's request (`POST-0.8.3.31-A` DRAFT 3 E7, cut D
     // D-3): both ROLE sites answer `scope_exceeds_authority` now.
+    // Retired for a ruling: A-67 DRAFT 3 §3's `fetch-diff` row — beside `404
+    // base_not_found` it was a three-valued oracle over the store (held and a
+    // version / held and not / not held). One answer for the object now.
+    ("base_not_a_version", "A-67 DRAFT 3 §3 / Amendment 2 §14.1: retired — a held base that is not a version is 404 base_not_found, as a base not held"),
     ("assigner_authority_insufficient", "POST-0.8.3.31-A DRAFT 3 E7: ROLE's RL2 coverage check is core §6.2 rule 1's mint refusal, 403 scope_exceeds_authority"),
     ("controller_invalid", "companion DRAFT 12 item 36: §6.0a phase 3 is removed and the code retired; an unverified controller cert is ignored by phase 2"),
     ("no_live_controller", "companion DRAFT 10 item 28: no live controller is 200 with no caps (IDENTITY §6.0a); defined in no specification"),
@@ -193,7 +197,6 @@ const FROZEN: &[&str] = &[
     "authentication_failed",
     "backend_error",
     "bad_gateway",
-    "base_not_a_version",
     "base_not_found",
     "bind_already_exists",
     "bind_invalid_name",
@@ -221,6 +224,15 @@ const FROZEN: &[&str] = &[
     "delegator_does_not_hold_role",
     "delegator_must_be_local_peer",
     "deliver_token_insufficient",
+    // `EXTENSION-CONTINUATION` §3.2 step 4's `404`, defined there since
+    // install's pseudocode was written and never emitted here: an unresolvable
+    // leaf fell into the chain walk and answered `chain_unreachable`. Emitted
+    // now for a dispatch_capability not CARRIED (core §6.5, -L L5; A-67 §4).
+    "dispatch_capability_not_found",
+    // `EXTENSION-INBOX` §7.1 / §3.2a step 3 (and core §4.2b item 3): the
+    // carried entity is already in the admission record. Emitted by carried
+    // admission (`extensions/inbox/src/carried.rs`, `R-RELAY-TERM-1`).
+    "duplicate_request_id",
     "embedded_cap_unauthorized",
     "empty_query",
     "encode_failed",
@@ -236,6 +248,10 @@ const FROZEN: &[&str] = &[
     "identity_mismatch",
     "incompatible_hash_format",
     "incompatible_protocol",
+    // EXTENSION-TREE §3.8 R1 and Appendix A's `(any walk)` row: `502`, a node
+    // the walk needed did not resolve. Emitted by `core/tree`'s diff, merge and
+    // extract (G-20d-8), through `error_entity_with`.
+    "incomplete_walk",
     "inner_store_failed",
     "internal_error",
     "invalid_action",
@@ -366,6 +382,10 @@ const FROZEN: &[&str] = &[
     "unsupported_key_type",
     "unsupported_mode",
     "unsupported_operation",
+    // A-67 DRAFT 3 Amendment 2 §14.1 (*"version: `404 version_not_found`"*, one
+    // not-held code per object) and KEPT §3f.4: an inadmissible version and a
+    // version not held, at every REVISION version row.
+    "version_not_found",
     "watcher_error",
     "wrong_entry_type",
     "wrong_substitute_type",
@@ -461,6 +481,10 @@ fn codes_at_sites(sources: &[String], consts: &[(String, String)]) -> (BTreeSet<
             // floor assertion on `sites` cannot see this either — adding a
             // carrier raises the count, it never lowers it.
             ("error_message:", "error_message:".len()),
+            // `core/tree`'s error entity that carries further members
+            // (`incomplete_walk`'s `missing_hash` / `declared_by`) — a carrier
+            // added in the same edit as its first code, as this file requires.
+            ("error_entity_with(", "error_entity_with(".len()),
         ] {
             for (idx, _) in s.match_indices(needle) {
                 let after = &s[idx + skip..];

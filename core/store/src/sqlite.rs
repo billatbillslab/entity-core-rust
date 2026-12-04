@@ -37,7 +37,9 @@ use crate::{
 // ---------------------------------------------------------------------------
 
 /// Factory that opens a SQLite database and produces both `ContentStore` and
-/// `LocationIndex` implementations sharing the same connection.
+/// `LocationIndex` implementations sharing the same connection. A clone is the
+/// same database, the same connection and the same pending scopes.
+#[derive(Clone)]
 pub struct SqliteStore {
     core: Arc<Core>,
 }
@@ -77,6 +79,7 @@ impl SqliteStore {
             core: Arc::new_cyclic(|me| Core {
                 conn,
                 scoped: Mutex::new(HashMap::new()),
+                derived: Mutex::new(Vec::new()),
                 me: me.clone(),
             }),
         })
@@ -87,9 +90,31 @@ impl SqliteStore {
     /// Extensions (e.g., query indexes) can use this to create additional
     /// tables in the same database, sharing the connection. ⚠ What is written
     /// through it is outside every write scope: kept at once, and not undone
-    /// when a scope's commit fails.
+    /// when a scope's commit fails. **State derived from a binding written in
+    /// a scope goes through [`Self::attach`] instead** (G-20c-2 F-1).
     pub fn connection(&self) -> Arc<Mutex<Connection>> {
         self.core.conn.clone()
+    }
+
+    /// ⛔ **Derived state commits with the binding or not at all** (store
+    /// DRAFT 3 §7.2; G-20c-2 F-1). `derived` holds what a scope wrote to its
+    /// tables pending; this store writes it **inside the scope's one
+    /// transaction**, after the bodies and bindings, so a refused commit
+    /// leaves none of it. Held weakly: dropping `derived` detaches it.
+    pub fn attach(&self, derived: Weak<dyn SqliteDerived>) {
+        let mut all = lock(&self.core.derived);
+        all.retain(|d| d.strong_count() > 0);
+        all.push(derived);
+    }
+
+    /// Enlist this store in the scope being polled, and name it: what a
+    /// [`SqliteDerived`] keys its pending writes by. `None` outside a scope,
+    /// where a write is kept when it returns.
+    pub fn enlist(&self) -> Option<ScopeId> {
+        let id = scope::current()?;
+        let me: Arc<dyn Deferred> = self.core.clone();
+        scope::enlist(&me);
+        Some(id)
     }
 
     /// Get a `SqliteContentStore` sharing this database connection.
@@ -127,7 +152,19 @@ struct Pending {
 struct Core {
     conn: Arc<Mutex<Connection>>,
     scoped: Mutex<HashMap<ScopeId, Pending>>,
+    /// Tables derived from the bindings, written in each scope's transaction.
+    derived: Mutex<Vec<Weak<dyn SqliteDerived>>>,
     me: Weak<Core>,
+}
+
+/// Tables an extension derives from the bindings (the query indexes), kept in
+/// the same transaction as the scope that wrote them ([`SqliteStore::attach`]).
+pub trait SqliteDerived: Send + Sync {
+    /// Write what `scope` holds pending, inside its commit's transaction. An
+    /// `Err` refuses the whole commit: nothing the scope wrote lands.
+    fn apply(&self, scope: ScopeId, tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()>;
+    /// `scope` ended (kept, refused or discarded): drop what it held.
+    fn forget(&self, scope: ScopeId);
 }
 
 /// A lock that never poisons: a caller that panicked holding it left SQLite's
@@ -173,20 +210,48 @@ impl Deferred for Core {
         // The scope lock is held throughout, so a compare-and-swap in another
         // scope sees these writes either pending or kept, never neither.
         let mut scoped = lock(&self.scoped);
-        let result = match scoped.remove(&scope) {
-            Some(pending) => apply(&mut self.conn(), &pending),
-            None => Ok(()),
+        let pending = scoped.remove(&scope);
+        let derived = self.derived();
+        let result = if pending.is_none() && derived.is_empty() {
+            Ok(())
+        } else {
+            apply(
+                &mut self.conn(),
+                &pending.unwrap_or_default(),
+                scope,
+                &derived,
+            )
         };
+        for d in &derived {
+            d.forget(scope);
+        }
         drop(scoped);
         Box::pin(std::future::ready(result))
     }
 
     fn discard(&self, scope: ScopeId) {
         lock(&self.scoped).remove(&scope);
+        for d in self.derived() {
+            d.forget(scope);
+        }
     }
 }
 
-fn apply(conn: &mut Connection, p: &Pending) -> Result<(), StoreError> {
+impl Core {
+    fn derived(&self) -> Vec<Arc<dyn SqliteDerived>> {
+        lock(&self.derived)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect()
+    }
+}
+
+fn apply(
+    conn: &mut Connection,
+    p: &Pending,
+    scope: ScopeId,
+    derived: &[Arc<dyn SqliteDerived>],
+) -> Result<(), StoreError> {
     let tx = conn.transaction().map_err(commit_error)?;
     for (path, assumed) in &p.assumed {
         let now = binding_in(&tx, path)?;
@@ -220,6 +285,9 @@ fn apply(conn: &mut Connection, p: &Pending) -> Result<(), StoreError> {
             None => tx.execute("DELETE FROM locations WHERE path = ?1", params![path]),
         }
         .map_err(commit_error)?;
+    }
+    for d in derived {
+        d.apply(scope, &tx).map_err(commit_error)?;
     }
     tx.commit().map_err(commit_error)
 }
@@ -421,6 +489,11 @@ impl ContentStore for SqliteContentStore {
     /// A query on the connection: it never waits.
     fn load_now(&self, hash: &Hash) -> Option<LoadResult> {
         Some(self.read_body(hash))
+    }
+
+    /// A query keeps nothing because of a read: `load`.
+    fn load_uncached<'a>(&'a self, hash: &'a Hash) -> LoadFuture<'a> {
+        self.load(hash)
     }
 }
 

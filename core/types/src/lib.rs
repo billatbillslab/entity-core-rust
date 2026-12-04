@@ -174,6 +174,12 @@ pub const TYPE_DELIVERY_SPEC: &str = "system/delivery-spec";
 // `delivery` content_hash is referenced anywhere. Cut in one round, no
 // dual-kind acceptance window.
 pub const TYPE_INBOX_DELIVERY: &str = "system/inbox/delivery";
+/// `EXTENSION-INBOX` §2.4: a signed request delivered as content by a party
+/// other than its author, executed only by carried admission (§3.2a).
+pub const TYPE_INBOX_CARRIED: &str = "system/inbox/carried";
+/// `EXTENSION-INBOX` §3.2a step 4: where the admission records live,
+/// `system/inbox/admitted/{hex(hash)}` (peer-relative).
+pub const INBOX_ADMITTED_PREFIX: &str = "system/inbox/admitted";
 
 pub const TYPE_SUBSCRIPTION: &str = "system/subscription";
 pub const TYPE_SUBSCRIPTION_REQUEST: &str = "system/subscription/request";
@@ -857,6 +863,81 @@ impl TypeDefBuilder {
 /// silently ignored). Their content_hashes remain valid; cap chains
 /// referencing them stay verifiable byte-for-byte. New entities minted
 /// after v7.65 use this shape.
+/// `system/inbox/carried` (`EXTENSION-INBOX` §2.4): signed by the carried
+/// EXECUTE's `author`, who alone decides how long the request may be executed —
+/// no carrier sets or extends `expires_at`. `audience` repeats the EXECUTE's
+/// own; `request` names the EXECUTE, which travels in `included`.
+///
+/// ⛔ **All three members are REQUIRED, so none is an `Option`** (`AGENTS.md`:
+/// a required wire member is a non-`Option` field). A wrapper missing one does
+/// not decode, which carried admission answers `400 invalid_request`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InboxCarriedData {
+    /// The peer the request is for — a `system/peer-id` string.
+    pub audience: String,
+    /// The author's deadline, ms since the epoch.
+    pub expires_at: u64,
+    /// The carried EXECUTE's content hash.
+    pub request: Hash,
+}
+
+impl InboxCarriedData {
+    /// Decode from a `system/inbox/carried` entity. Unknown members are
+    /// MUST-ignore; a missing or mistyped required one is an error.
+    pub fn from_entity(entity: &Entity) -> Result<Self, TypesError> {
+        if entity.entity_type != TYPE_INBOX_CARRIED {
+            return Err(TypesError::WrongType {
+                expected: TYPE_INBOX_CARRIED.into(),
+                actual: entity.entity_type.clone(),
+            });
+        }
+        let value: ciborium::Value = ciborium::from_reader(entity.data.as_slice())
+            .map_err(|e| TypesError::DecodeError(e.to_string()))?;
+        let map = value
+            .as_map()
+            .ok_or_else(|| TypesError::DecodeError("expected CBOR map".into()))?;
+        let (mut audience, mut expires_at, mut request) = (None, None, None);
+        for (k, v) in map {
+            match k.as_text() {
+                Some("audience") => audience = v.as_text().map(str::to_string),
+                Some("expires_at") => {
+                    expires_at = v.as_integer().and_then(|i| u64::try_from(i).ok())
+                }
+                Some("request") => request = v.as_bytes().and_then(|b| Hash::from_bytes(b).ok()),
+                _ => {}
+            }
+        }
+        Ok(Self {
+            audience: audience
+                .ok_or_else(|| TypesError::DecodeError("missing or non-text audience".into()))?,
+            expires_at: expires_at
+                .ok_or_else(|| TypesError::DecodeError("missing or non-uint expires_at".into()))?,
+            request: request
+                .ok_or_else(|| TypesError::DecodeError("missing or non-hash request".into()))?,
+        })
+    }
+
+    /// Encode to a `system/inbox/carried` entity, in the default format.
+    pub fn to_entity(&self) -> Result<Entity, TypesError> {
+        let value = entity_ecf::Value::Map(vec![
+            (
+                entity_ecf::text("audience"),
+                entity_ecf::text(&self.audience),
+            ),
+            (
+                entity_ecf::text("expires_at"),
+                entity_ecf::integer(self.expires_at as i64),
+            ),
+            (
+                entity_ecf::text("request"),
+                entity_ecf::Value::Bytes(self.request.to_bytes()),
+            ),
+        ]);
+        Entity::new(TYPE_INBOX_CARRIED, entity_ecf::to_ecf(&value))
+            .map_err(|e| TypesError::EntityError(e.to_string()))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PeerData {
     pub public_key: Vec<u8>,

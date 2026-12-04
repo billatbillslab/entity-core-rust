@@ -950,6 +950,8 @@ impl RoleHandler {
             expires_at,
             not_before: None,
             delegation_caveats: None,
+            // -K §3.6: a runtime mint draws its own nonce (Amendments 2–4).
+            nonce: Some(entity_capability::Nonce::fresh()),
         };
         // ⛔ **A millisecond does not make a mint unique** (the identity
         // cascade's §7.9 lesson, `r79_same_terms_…`): `created_at` is in ms,
@@ -1611,6 +1613,8 @@ impl RoleHandler {
             expires_at: delegation_expires_at,
             not_before: None,
             delegation_caveats: None,
+            // -K §3.6: a runtime mint draws its own nonce (Amendments 2–4).
+            nonce: Some(entity_capability::Nonce::fresh()),
         };
         let cap_entity = match delegation_token.to_entity() {
             Ok(e) => e,
@@ -2071,6 +2075,7 @@ fn build_hypothetical_token(
         expires_at,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     }
 }
 

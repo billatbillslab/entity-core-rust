@@ -22,12 +22,14 @@
 //! - **A record is not authority.** Root trust needs the record AND a verifying
 //!   signature and chain (`verify_capability_chain_structure`).
 //! - **A record cannot un-revoke.** Markers are untouched by any of this, and
-//!   **a missing record yields to a held marker** (DRAFT 2 §3.3): root trust
-//!   answers `capability_revoked`, not `capability_denied`, when a link of the
-//!   chain is marked (`entity_protocol::Issuance::Records`'s `marked`).
+//!   **the record is its own step, after revocation** (DRAFT 3 §3.3, §6.5):
+//!   a revoked root answers `capability_revoked`, an expired one
+//!   `capability_expired` and an out-of-scope one scope's code, whether or not
+//!   its record is held (`entity_protocol::IssuanceStep`). DRAFT 2's pin is
+//!   deleted.
 //! - ⚠ **Keep record paths out of anything `revoke` or ROLE's unassign cleans
 //!   up** (go's R3; DRAFT 2 deleted revoke's optional unbind): a revocation
-//!   writes a marker and unbinds nothing. The pin keeps the answer
+//!   writes a marker and unbinds nothing. The order keeps the answer
 //!   `capability_revoked` even if one does, but a record dropped for one holder
 //!   ends every holder of those bytes (§3.2).
 
@@ -75,8 +77,9 @@ pub async fn record_issuance_async(
 ///
 /// ⛔ **Never as part of a revocation** (DRAFT 2 deleted revoke's optional
 /// unbind): a revocation is a marker and unbinds nothing. (A revoked root
-/// whose record is dropped still answers `capability_revoked` — the pin in
-/// root trust — so this is about what a revoke writes, not its code.) Call it
+/// whose record is dropped still answers `capability_revoked` — revocation
+/// runs before the record step — so this is about what a revoke writes, not
+/// its code.) Call it
 /// where the authority is no longer installed (a handler closed, a
 /// subscription dropped), or for an expired root (§3.2's sweep).
 ///

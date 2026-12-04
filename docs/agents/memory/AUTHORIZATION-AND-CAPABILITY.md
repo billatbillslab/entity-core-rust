@@ -1784,16 +1784,35 @@ and only when the subscription's grant landed in the bootstrap's millisecond).
 - ⛔ **Never drop a record as part of a revocation** — DRAFT 2 deleted revoke's optional unbind; a
   revocation is a marker. (The code no longer depends on it: see the DRAFT 2 pin below.)
 
-**DRAFT 2 pinned the code, and our DRAFT 1 rows could not have seen why** (2026-11-19, an instance of
-`AGENTS.md`'s ratified *an order row must fail two steps*). Root trust's record check runs in the chain
-step, before revocation, so a marked root whose record was dropped answered `capability_denied`. Our
-DRAFT 1 rows each failed ONE step (a dropped record; a marked root with its record held) and stayed
-green; only go's `authz_revoked_record_dropped_still_revoked`, which fails both, was red. The fix is
-one statement: `Issuance::Records { held, marked }` and `Issuance::root_trust` (`verify.rs`) — no
-record is `NoIssuanceRecord` **unless a link of the chain is marked**, then `CapabilityRevoked`.
-`marked` is `RevocationView::marker_exists`, never a restated path read. **§3.2's sweep** drops records
-of roots `Expired` under §5.5's predicate (`sweep_expired_issuance_records_async`, started from
-`start_engines`), and owes the discard record `R` nothing: a record is positive, dropping one narrows.
+**DRAFT 2 pinned the code; DRAFT 3 deleted the pin and moved the step** (2026-11-19, then
+2026-11-21). DRAFT 2 read the record inside the chain step and answered `capability_revoked` over a
+missing record when a link was marked. That pin reached one later answer and not the others:
+keystone's F277 (an expired chain whose root's record was dropped answered `capability_denied`) and
+F278 (an out-of-scope revoked root answered `capability_revoked` once its record was dropped — a code
+that moved with state the caller cannot see). **DRAFT 3: the record is its own step in §6.5's order,
+immediately after revocation of every link.** Shape here: `Issuance::{Records, TheFramePeers}` is a
+mode; the chain step returns an `IssuanceStep` (`#[must_use]`) naming the root and reads nothing;
+`PendingChecks::discharge` returns it after validity and revocation; `discharge_record(&view)`
+reads it through `RevocationView::holds_issuance_record`.
+
+- ⛔ **The record step runs in its OWN read-ahead, after the revocation read-ahead answered**
+  (Amendment 5: *"a step never reached reads nothing"*). Folded into the revocation pass, the record
+  read is fetched in the same batch as the markers, so a failing record read answers `500` to a
+  request a marker refuses. ⚠ **An in-memory index hides this**: it answers `locate` at once, the
+  marker is in hand first, and the mutation that folds the passes stays GREEN. The row needs
+  `UnreadableUnder::set_lookups_wait(true)` (`a_revoked_token_whose_record_cannot_be_read_answers_revoked`).
+- **Every road that verifies a chain rooted here owes the step**: the wire dispatcher and the
+  standing-principal road (`standing_principal_verifies`); the presented-authority arm owes none.
+  Gate: `issuance_record_sites.rs` pins the `discharge_record(` sites as a closed set.
+- **The nonce (Amendments 2–4)** is what makes "a root minted after a start differs from every root
+  minted before" true on any clock: every runtime mint, root or link, draws `Nonce::fresh()`; the
+  handshake loop redraws it. Configured authority re-issued at every start omits it (and a revoked
+  one stays revoked while its marker is kept). Gate: `mint_site_authority.rs`'s per-construction
+  `every_runtime_mint_draws_a_nonce_and_the_exemptions_are_named`.
+
+`§3.2's sweep` drops records of roots `Expired` under §5.5's predicate
+(`sweep_expired_issuance_records_async`, started from `start_engines`), and owes the discard record
+`R` nothing: a record is positive, dropping one narrows.
 
 **The second half is the subject rule, and a relay got our tree wrong.** go's relay read *"no road
 where rust presents a handler grant"*. NETWORK's standing continuations carry the handler grant as
@@ -1803,11 +1822,11 @@ presented", and find the presentation roads by grepping the CONSUMERS (`opts.cap
 `dispatch_capability`), never the mint sites.**
 
 **Enforcement:** `issuance_record_sites.rs` (a closed per-file set of `record_issuance(` sites;
-`Issuance::TheFramePeers` has one production use; no `held: &|_| true` or `marked: &|_| false`
-outside tests), `k_issuance_records.rs` (restart, dropped record, no un-revoke, a failed write
-delivers nothing, **a marked root with its record dropped answers `capability_revoked`, the boot
-sweep**), `multisig.rs`'s `k_draft_2_a_missing_record_yields_to_a_marker_on_any_link` (both root
-branches, a marker on the child only), and `core/tree`'s
+`Issuance::TheFramePeers` has one production use; the `discharge_record(` sites are closed),
+`k_issuance_records.rs` (restart, dropped record, no un-revoke, a failed write delivers nothing, a
+marked root with its record dropped answers `capability_revoked`, **F277 and F278 over the wire**,
+the boot sweep), `class3_*`'s standing-principal order row, `a_verify_walk_that_cannot_read_refuses.rs`
+(the record step's own `500`, and revoked-and-unreadable answers revoked), and `core/tree`'s
 `a_listing_whose_read_fails_partway_is_a_storage_error_not_a_shorter_listing` (§11.1). All
 mutation-checked red.
 ⚠ **What no gate sees:** a NEW mint site that records nothing. `mint_site_authority.rs` lists every
@@ -1833,3 +1852,208 @@ storage_error`), and `build_partial_result` names errored consumers in `consumer
 `core/tree` `a_consumer_that_errored_after_the_commit_is_a_207_naming_it`. Grep before touching a revocation road:
 `write_revocation_marker` whose result is unused (`#[must_use]` on ROLE's two wrappers). **Provenance:** K-46,
 2026-11-17 (browser-rust `-17-d`, arch `-17-f` §3). Five sites, where one had been reported.
+
+## ⛔ A hash the caller names is authority to nothing — admit the LEAF from the grant before anything is read
+
+**Mechanism.** `system/content:get` checked only the namespace path (the dispatcher's §5.2 gate), then served
+whatever `content_store` held. Any caller with `get` on any namespace received any H the peer held for anyone,
+including an H bound nowhere in that namespace (go's hole row `content_get_namespace`), and an H whose leaf
+`{ns}/{hex(H)}` its own grant excluded. Every content row was green: each one seeded with `store.put` and no binding,
+so **the fixtures encoded *held = served*, which is the defect** (core `-L` L3).
+
+**The rule** (core `-L` L1–L3 and Amendments 4–5; A-67 DRAFT 3 §3; arch `ROUTING-2026-11-21-l` §1). Each requested
+H goes through `SystemContentHandler::admit_leaf`, in this order:
+1. **Row 1, from the grant alone, before the index or the store is read.** `ctx.check_caller_path("get", leaf,
+   "system/content", ..)`. The frame is the content handler's own (Amendment 5 item 3), so the ceiling is its
+   `max_scope`, which already covers `system/content get` on `/*/*`. A refusal goes to `missing` and is **never
+   offered to the miss-hook**.
+2. **The namespace binds it:** `pipeline.lookup(leaf) == Some(H)`. If it does not, the store is never read and H is
+   answered as an unheld one.
+3. **A failed `lookup` is `500 storage_error`**, never `missing` (A-17f-3).
+
+No principal is §6.8 row 2 and a peer-root dispatch is row 3. `-L` judges neither, so neither runs the leaf check.
+Both still need the binding, because that is the namespace topology and not the caller rule. **The order is
+deliberate and differs from go's.** go checks the binding first and sends every unbound hash to the chain, so the
+chain's traffic shows whether an excluded leaf is bound (`A-L21-1`). `namespace_leaf` is the single spelling of the
+leaf, shared by `ingest`'s binding and `get`'s check. A second spelling would make every honest ingest `missing`.
+
+**Two fixture traps, both of which make the row vacuous rather than red:**
+- **A zero-calls row on the miss-hook needs a live `execute_fn`.** `try_substitute_resolve` returns `None` before it
+  calls the resolver when the context has none, so "never called" holds under every implementation. Pair it with a
+  control that IS called.
+- **"Byte-identical to not held" needs the right baseline.** Use a caller *permitted* on the namespace asking a peer
+  that never held H. The same refused caller against an empty peer is identical under the defect too.
+
+**Enforcement.** `extensions/content/tests/a_caller_names_a_hash.rs`: five rows, each mutation-checked red (leaf
+check deleted → rows 1 and 2; refused folded into unbound → row 2; header read without the binding → row 4; lookup
+error as unbound → the storage-error row). `handler_integration.rs`'s four `get` rows were **re-taken, not ported**.
+They now seed stored-and-bound, as `ingest` does. ⚠ **What no gate sees:** a new handler that dereferences a
+caller-named hash (`content_store.get`/`load`/`header` on a hash from params). About 30 such sites are listed in A-67
+§1–§4. CONTENT's §4.3 inline chunks do not apply here, because our `get` serves only the requested hashes and never
+expands a blob. ⚠ **No peer binary installs a `MissResolver`** (`with_miss_resolver` has no caller outside tests), so
+the chain rows measure the seam, not production traffic. **Provenance:** 2026-11-21, `-L` / A-67 CONTENT first pass.
+
+## ⛔ A hash the request names admits nothing, so a trie walk under a principal reads what the operation ADMITS and never the store (core -L, TREE half, 2026-11-21)
+
+**Mechanism.** `diff`, `merge` and `extract` reached an entity by a hash the caller named, then read it out of the
+content store: `load_snapshot` (store first) and `collect_all_bindings_async(store, root)`. The store holds entities
+for every principal and dedups across them, so *held* became a read grant. A caller that knew a root could rebuild
+`{root}` and list a private subtree through `diff` (`tree_diff_leaked_root`), and a trie naming H(X) bound X where
+the caller could read it (`tree_merge_unsupplied_leaf`).
+
+**The rule as built (`core/tree/src/lib.rs`).**
+- **Who it judges:** `admission_applies`, which is §6.8 row 1 only (`!peer_root && principal_capability.is_some()`).
+  Rows 2 and 3 are the peer's own act and read the store, as -L §3 says.
+- **The reader IS the admission.** Under a principal, a walk reads through a closure over `supplied_in(...)` (the
+  request's `included`, the envelope's `included`, each re-hashed) plus the `Anchor`'s nodes. A node held for someone
+  else and a node not held therefore miss at the same step, through one code path. That is L2 by construction, and
+  the answer is `502 incomplete_walk`.
+- **The anchor is a trie built in memory over what the caller may `get`** (`load_anchor`), never the tracked root.
+  It persists nothing. A snapshot not supplied is admitted only when its hash equals the anchor's snapshot hash.
+  An earlier state of the prefix is `404 snapshot_not_found`, the same as a snapshot not held.
+- **A leaf** (merge) is admitted when supplied, already bound at its target, or bound at `source_prefix` + rel
+  with `get` there. Otherwise the answer is `403 capability_denied`, decided before any write and without
+  consulting the store.
+
+**Not built here, and owed:** §13.1's staging (a refused or `dry_run` merge still stores the envelope it carried).
+The revision half switched `fetch-diff` to `collect_trie_entities_except_complete_*` (next entry).
+
+## ⛔ A version the caller names is admitted only from the named prefix's history (core -L, REVISION half, 2026-11-21)
+
+**Mechanism.** Every REVISION version row took a hash and read it from the store: `checkout`/`merge`/`cherry-pick`/
+`revert` bound its trie (checked only by `put` on the paths), `branch`/`tag` pointed at it unchecked (held or
+not), `diff` decoded `prefix` and ignored it, `log` walked from any `start_at`, `find-ancestor` took no prefix and
+answered `200` null, `fetch-entities` served any trie root reachable from the head and every leaf in it,
+`fetch`/`fetch-diff`/`log` served a history to a caller with no `get` on the prefix, and `resolve` bound any held
+hash. `config`/`merge-config` with no principal answered `200` and wrote; `checkout` and the three-way merge,
+`cherry-pick` and `revert` bound the head BEFORE the §9.5 check that then refused.
+
+**The rule as built (`extensions/revision/src/admit.rs`, one function per question).**
+- **Who is judged:** `admit::reader` — `Owner` (peer-root, not judged, reads what it holds), `Principal` (row 1,
+  judged), `Nobody` (no principal, not peer-root: reads nothing, writes nothing — `-C` Am. 1, H-13). ⚠ Unlike
+  `core/tree`, row 2 is NOT read-the-store here (`A-LR-2`): REVISION's own grant has no tree `get`, and letting it
+  read would make `pull` a confused deputy.
+- **`admit_version`** is the one admission: supplied (what a `pull` received, re-hashed) → admitted; owner → held
+  and a `system/revision/entry`; principal → `history_readable` (`get` of the prefix ITSELF, Am. 5 item 2) and
+  reachable by parent links from head/`branches/*`/`tags/*`, bounded (`ADMIT_WALK_LIMIT`). ⚠ **`remotes/*` is not
+  an anchor** (`A-LR-1`). Not admitted → `404 version_not_found` with one message per row, so held-not-admitted and
+  not-held are the same bytes.
+- **Not-held codes, one per object:** version `version_not_found`, snapshot `snapshot_not_found` (was `400`; and
+  `no_head` is gone at `fetch-entities`), base `base_not_found` (**`base_not_a_version` retired**), names keep
+  `branch_not_found` (checkout by branch was `400`). `find-ancestor` requires `prefix` and answers null only for
+  two admitted versions.
+- **Servability (`servable`)**: a node is served only if every binding beneath it is readable, a leaf only at a
+  path the caller may `get`; the rest is answered as not held — `missing` at `fetch-entities`, absent from
+  `fetch`'s `included`, joined to `skip` at `fetch-diff`, whose refusing collector then makes a readable leaf not
+  held `502 incomplete_walk` (declared by its bucket node). Withheld-and-held = not-held (L2).
+- **`pull`** records what it RECEIVED, requests any node or leaf that is not received or locally readable (*held*
+  admits nothing — Am. 3 item 2), admits the trie of every version the merge will make reachable (Am. 5 item 1),
+  answers `502 remote_fetch_failed` when the remote will not complete one, and passes the received set to `merge`
+  as supplied. A supplied version not in the history must have its whole trie received or locally readable.
+- **H-13** (`refuse_no_principal`) is the first step of every writing operation (12, go's list).
+
+**Fixture trap, and it bit five rows.** A row that commits `v2` and then `li.set(head, v1)` has ORPHANED `v2`: no
+reference reaches it, so no principal may name it (-L Am. 3 item 4). Keep the side under a branch first (go's
+validator does). Rows driven as `make_ctx` (no principal, not peer-root) now hit H-13 at every write; the mechanics
+rows were re-taken as `owner_ctx`, and the §9.5 put-denial rows gained a caller that may READ the history
+(`put_denied_cap`) — without it they refuse one step earlier and measure the wrong step.
+
+**Enforcement.** `extensions/revision/src/lib.rs` `tests::l_admission`, 10 rows, each red with its fix mutated
+(2026-11-21, every mutation text found once): principal read as owner → all nine version rows red (each names
+itself); `history_readable = true`; `admit_snapshot_root = true`; `servable = everything`; withheld not joined to
+`skip`; omitting collector back; H-13 off (commit, config, merge-config, branch, tag, resolve, push written; pull
+dialled); `admit_resolved` = `has`; pull's admitted = `true`; checkout's and cherry-pick's pre-authorize removed
+(head moved); find-ancestor's admission removed. Grep before adding a REVISION read of a caller-named hash:
+`content_store.load(` on a hash from params in a `handle_*` that does not go through `admit_version`. **Still owed:**
+`A-LR-3` (pull presents the session credential, not the principal's), `A-LR-5` (`diff` per path; `status`/`list`).
+
+**Enforcement:** `core/tree`'s `tests::l_admission` (8 rows, each mutation-checked). Grep before adding a TREE read
+of a caller-named hash: `content_store.load(` / `load_snapshot(` in an arm where `admission_applies(ctx)` is true.
+
+## ⛔ A closure the request names, and a capability it names, admit nothing by being held (core -L, COMPUTE and CONTINUATION, 2026-11-21)
+
+**Mechanism, COMPUTE.** `load_scope` resolved every `kind:"entity"` binding (and the environment itself)
+envelope-then-store, on N4's *"the closure was authorized at creation"*. A request carrying its own closure — env
+binding `s` → H(X), body `lookup/scope("s")` — got X back, which the same caller is refused by `lookup/hash`. An
+unheld environment loaded as an EMPTY scope and the body ran.
+**Mechanism, CONTINUATION.** `install` never resolved the `dispatch_capability` itself: the chain walk read it from
+`included` or the store. A writer in the chain of a capability held here armed a continuation under it (`200`); a
+writer not in it got `403 embedded_cap_unauthorized` where an unheld hash got `404 chain_unreachable` — the code told
+the caller what the store held. `dispatch_capability_not_found`, CONTINUATION §3.2 step 4's own code, was never
+emitted.
+
+**The rule as built.**
+- `EvalContext::created_scopes` (crate-private) records what `capture_scope` made; N4 holds for those only, within
+  one evaluation (each read-ahead pass is its own). Any other environment and its bindings go through
+  `scope::admit_scope_entity`: *supplied* (`included`, key == computed hash) or `resolve` with no `included`. Not
+  admitted and not held answer the same `scope_unreachable`, including the environment (§14.1 replaces `not_found`).
+- `handle_install` admits the leaf from `included` only (key == computed hash), before the author check and the
+  walk; otherwise `404 dispatch_capability_not_found`, nothing bound.
+- ⚠ **Moving admission to the request moves the work to every caller that sends a hash.** The SDK's
+  `ContinuationOps::install` and `follow` named the owner capability by hash and carried nothing — three SDK rows went
+  red. They carry now (`PeerContext::execute_carrying`). That is A-67 §14.2's search, done once: grep every builder of
+  a hash-naming request for a matching `included` push.
+
+**Enforcement.** `extensions/compute/src/eval/tests.rs` (6 rows from `a_request_named_closure_does_not_read_a_held_binding`)
+plus the `eval` road row `eval_of_a_request_named_closure_admits_a_binding_by_supplied_never_by_held`;
+`extensions/continuation/src/lib.rs` `install_refuses_a_dispatch_capability_held_but_not_carried`,
+`a_dispatch_capability_held_but_not_carried_answers_as_not_held`,
+`a_carried_dispatch_capability_is_keyed_by_the_hash_the_peer_computes`. Each mutation-checked red, text found once
+(`created = true`; hash check dropped; env back to `Ok(Scope::new())`; capture not recorded; install check
+`false &&`). **Not built (residue, A-67 §13.2):** `resolve` tier 1 reads any compute-typed entity from the store; the
+install walk's parent links fall back to the store; `advance` wields what the entry names. `A-LC-1`, `A-LN-1`.
+
+## ⛔ A stored record a `put` can write is not authority — the boot road re-decides it, and the fixtures were the attack
+
+**Mechanism.** `Engine::load_async` armed every `system/subscription/*` record that decoded. A caller allowed only
+`tree:put` there wrote the same bytes `subscribe` writes (SUBSCRIPTION §1.1 says a direct put *"bypasses the
+subscribe operation's validation"*), so after a restart it had a change feed of the whole peer, payload included.
+Every check `subscribe` makes ran on the live road only; the boot road read the record as if `subscribe` had.
+
+**The rule.** A record re-armed at start is re-decided from durable authority it NAMES (A-67 DRAFT 3 Amendment 2
+§14.1): the capability (`subscriber_capability`) held, decoding, verifying in this peer's frame
+(`entity_protocol::stored_capability_verifies`, the ONE verifier for a stored capability, which the continuation
+standing-principal road also calls), granted to the record's subject, granting the operation over the record's
+pattern; the pattern absolute; the record naming its own slot; anything the record opts into (`include_payload`)
+re-derived and the narrower armed. A refusal skips that record and logs its path. Only a failed READ refuses the boot.
+
+⚠ **Three fixtures planted the capability-less record and asserted it re-armed** — `restart.rs`, the engine's
+unreadable-load control, and the SDK sweep row's "foreign" subscription. Each encoded the defect as the expected
+behaviour, and each went red with the fix. Re-take them with real authority (a capability this peer signs, records and
+keeps). Do not delete the assertion. **A row that plants by `store.put` + `index.set` and expects the engine to honour
+it is a row asserting the plant works.**
+
+**Enforcement.** `extensions/subscription/src/tests/reload.rs`: one row per check, each red with only that check deleted
+(mutation run 2026-11-21), plus a control written by `subscribe`; `core/peer/tests/restart.rs` (real boot road,
+`--features sqlite`). Grep before adding a boot-time loader: `scan_all(` over a prefix a caller can `put` under, followed
+by a register with no capability read. **Provenance:** 2026-11-21, arch `ROUTING-2026-11-21-r` §4 (go `-21-a`
+G-21a-2), go S-3 and its bare-`*` load row.
+
+## ⛔ A hash is a read, and so is a path: a subscriber without `get` is told THAT, never WHAT or WHERE (G-20d-3)
+
+**Mechanism.** A subscriber holding `subscribe` and no tree `get` over its pattern was delivered, for every write
+under it, `uri`, `hash` and `previous_hash`. SUBSCRIPTION §2.3 called that the *lean* shape and treated it as
+harmless. A hash names content, so it confirms a guess, and a path under a content namespace or a signature slot
+ends in a hash. go's hole row `subscribe_lean_without_get` read OPEN at `da97173`.
+
+**The rule** (A-67 DRAFT 3 Amendment 2 §14.1, arch `-21-r` §2): two levels and no third. **`hashes`** applies when
+the capability covers tree `get` over the whole pattern under the declared `max_scope`, and **`event`** otherwise:
+`subscription_id` + `event`, with every other member absent. ⚠ **There is no `paths` level and no `list`
+operation** (the tree handler has `get` and `put`, and a listing is a `get` whose entries carry hashes). Amendment
+1 named one, go built it, and §14.1 withdrew it. The level is decided at `subscribe` from **the same read**
+`include_payload` makes (`may_get`, asked once, two consumers), stored as `disclosure`, re-derived at load with
+the narrower armed (`Disclosure::narrower`), and a record naming none arms nothing. A body is bundled only at
+`hashes`. A planted `event` + `include_payload` record was the shape that would otherwise leak it.
+
+⚠ **Every consumer of the notification had to learn that `uri` can be absent.** The SDK decoder required it
+(`path?`) and would have silently DROPPED every `event` notification. That is the "a rule that stops carrying
+something breaks every reader" shape again. `L1SubscriptionEvent.path` is `Option` now, and follow, the worker host
+and Godot each state what they do without it.
+
+**Enforcement.** `extensions/subscription/src/tests/reload.rs`: (a) `a_subscriber_without_get_is_delivered_the_event_only`
+asserts the members AND that the changed hash and path are absent from the bytes; (b) `…_with_get_is_delivered_the_hashes`;
+(c) `a_record_re_armed_without_get_coverage_narrows_to_event`, `a_record_stored_at_event_is_never_widened_at_load`
+(also the body); `a_record_naming_no_disclosure_arms_nothing`. Each went red with its fix mutated (2026-11-21,
+text found once each). Descriptor: `connect_types_match_3_8.rs`'s closed sets for `system/subscription` and
+`system/subscription/notification` (`uri` optional). Cross-impl: go's hole register `subscribe_lean_without_get`
+HOLDS. `A-S21-2` holds the no-principal and no-verdict choices.

@@ -679,6 +679,7 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
+            admit_carried: None,
         }
     }
 
@@ -795,6 +796,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         let cap = |resources: Vec<String>| entity_capability::CapabilityToken {
             grants: vec![entity_capability::GrantEntry {

@@ -334,6 +334,13 @@ pub struct InboxRelayData {
     pub relays: Vec<InboxRelayEntry>,
     /// ms-since-epoch; `None` = until superseded (§3.5).
     pub expires_at: Option<i64>,
+    /// **v1.6** — the inbox path a terminal relay delivers a relayed request
+    /// to, as a `system/inbox:receive` it authors (§3.1.1). `None` = this peer
+    /// accepts no relayed requests by that road (§3.5).
+    pub inbox: Option<String>,
+    /// **v1.6** — the furthest ahead a carried request's `expires_at` may lie
+    /// (`EXTENSION-INBOX` §3.2a step 2); present whenever `inbox` is (§3.5).
+    pub carried_horizon_ms: Option<u64>,
 }
 
 impl InboxRelayData {
@@ -347,6 +354,8 @@ impl InboxRelayData {
         Ok(Self {
             relays,
             expires_at: field_i64_opt(&map, "expires_at"),
+            inbox: field_text_opt(&map, "inbox"),
+            carried_horizon_ms: field_u64_opt(&map, "carried_horizon_ms"),
         })
     }
 
@@ -357,6 +366,14 @@ impl InboxRelayData {
         )];
         if let Some(e) = self.expires_at {
             fields.push((text("expires_at"), integer(e)));
+        }
+        // ⛔ One value, one encoding: an absent `inbox` / horizon is no key,
+        // never `null` (a v1.5 declaration encodes byte-identically).
+        if let Some(inbox) = &self.inbox {
+            fields.push((text("inbox"), text(inbox)));
+        }
+        if let Some(h) = self.carried_horizon_ms {
+            fields.push((text("carried_horizon_ms"), integer(h as i64)));
         }
         encode(TYPE_PEER_INBOX_RELAY, fields)
     }

@@ -93,6 +93,100 @@ impl PeerRelayForwarder {
     }
 }
 
+impl PeerRelayForwarder {
+    /// ⛔ **The v1.6 terminal hop — a `system/inbox:receive` THIS relay
+    /// authors `[MUST]`** (`EXTENSION-RELAY` §3.1.1; `R-RELAY-TERM-1`).
+    ///
+    /// > *"The terminal relay delivers the inner envelope as the content of a
+    /// > `system/inbox:receive` request it authors, to the inbox path in the
+    /// > destination's inbox-relay declaration (§3.5), under the capability the
+    /// > destination granted it. The inner envelope's bytes travel unaltered in
+    /// > that request's `included` map, keyed by `envelope_inner`; the relay
+    /// > never decodes them."*
+    ///
+    /// So `params` is the inner `system/envelope` entity as received — its
+    /// `data` the inner bytes, byte for byte — and the same entity rides in
+    /// `included` under its own hash. The destination's carried admission
+    /// decodes it there (`EXTENSION-INBOX` §3.2a), and verifies the request
+    /// on its author's signature, never on this relay's session.
+    ///
+    /// ⚠ **Every refusal is this hop's answer**, unlike an intermediate hop's
+    /// `401`/`403`-only reading: the receive's refusals are steps 1–4 of the
+    /// destination's admission, all about this deposit — a relay it granted no
+    /// `receive` is `403 capability_denied` (§3.5), a replay `409`. The inner
+    /// request's own answer goes to its `deliver_to`, never back here.
+    async fn deliver_carried(
+        &self,
+        ctx: &ForwardCtx<'_>,
+        conn: &dyn crate::remote::RemoteEndpoint,
+        inbox: &str,
+    ) -> ForwardOutcome {
+        // The declared path, absolute in the destination's namespace (§1.4):
+        // a peer-relative one is the destination's own.
+        let target = if inbox.starts_with('/') {
+            inbox.to_string()
+        } else {
+            format!("/{}/{}", ctx.destination, inbox)
+        };
+        let resource = entity_capability::ResourceTarget {
+            targets: vec![target],
+            exclude: vec![],
+        };
+        let mut included = HashMap::new();
+        included.insert(ctx.inner.content_hash, ctx.inner.clone());
+        match send_execute(
+            conn,
+            &self.keypair,
+            &format!("/{}/system/inbox", ctx.destination),
+            "receive",
+            ctx.inner,
+            Some(&resource),
+            None,
+            None,
+            &included,
+            None,
+        )
+        .await
+        {
+            Ok(resp) if resp.status >= 400 => ForwardOutcome::Refused {
+                status: resp.status,
+                // ⚠ Read off the answer, never minted; §3.3's default for the
+                // status only when the body carries none (a non-conformant
+                // destination).
+                code: response_code(&resp).unwrap_or_else(|| {
+                    match resp.status {
+                        400 => "invalid_request",
+                        401 => "authentication_failed",
+                        403 => "capability_denied",
+                        _ => "internal_error",
+                    }
+                    .to_string()
+                }),
+                message: format!(
+                    "the destination {} refused this relay's carried delivery with {} \
+                     (EXTENSION-RELAY v1.6 §3.1.1, EXTENSION-INBOX §3.2a)",
+                    ctx.destination, resp.status
+                ),
+            },
+            Ok(_) => ForwardOutcome::Forwarded {
+                next_hop: ctx.next_hop.to_string(),
+            },
+            Err(e) => {
+                // As the raw terminal hop: plain eviction, no liveness
+                // demotion (Amendment 12 §A1 ruling E), and the §6.2.1
+                // fallback owns the failure.
+                self.pool.remove(ctx.next_hop);
+                tracing::debug!(
+                    destination = %ctx.destination,
+                    error = %e,
+                    "relay carried terminal delivery failed mid-flight; taking §6.2.1 fallback"
+                );
+                ForwardOutcome::Unreachable
+            }
+        }
+    }
+}
+
 /// ⛔ **§1.4 PD-2 ON A RELAY HOP — THE ONE GATE, REACHED FROM HERE TOO
 /// `[MUST]`** (`EXTENSION-RELAY` **1.8** §3.1.1; arch `ROUTING-2026-10-19-b`
 /// §1, carried by `-19-c`).
@@ -252,7 +346,14 @@ impl RelayForwarder for PeerRelayForwarder {
         // entrypoint, which is `system/protocol` ground rather than a named
         // handler of ours, so it is gated on the same relay pattern that
         // authorizes the operation being performed.
-        let (pattern, operation) = ("system/relay", "forward");
+        //
+        // ⛔ **The carried terminal hop is a different outbound operation**
+        // (v1.6 §3.1.1): a `system/inbox:receive` this relay authors at the
+        // destination's declared inbox, so it is gated as one.
+        let (pattern, operation) = match (ctx.is_terminal, ctx.carried_inbox) {
+            (true, Some(_)) => ("system/inbox", "receive"),
+            _ => ("system/relay", "forward"),
+        };
         // ⛔ A standing credential this peer could not READ is `500
         // storage_error`, never the `403` below for a grant that is held.
         let authorized =
@@ -288,6 +389,10 @@ impl RelayForwarder for PeerRelayForwarder {
                     ctx.next_hop
                 ),
             };
+        }
+
+        if let (true, Some(inbox)) = (ctx.is_terminal, ctx.carried_inbox) {
+            return self.deliver_carried(&ctx, conn.as_ref(), inbox).await;
         }
 
         if ctx.is_terminal {
@@ -500,6 +605,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         }
     }
 
@@ -556,6 +662,7 @@ mod tests {
                     expires_at: None,
                     inner: &inner,
                     handler_grant: grant,
+                    carried_inbox: None,
                 };
                 now(hop_authorized(
                     &ctx,
@@ -741,6 +848,7 @@ mod tests {
                 inner: &inner,
                 // No grant: PD-2's *"a credential is not a grant"* arm.
                 handler_grant: None,
+                carried_inbox: None,
             })
             .await;
 
@@ -860,6 +968,7 @@ mod tests {
                 // reachable-and-authorized hop and an unreachable one differ
                 // for an unrelated reason.
                 handler_grant: None,
+                carried_inbox: None,
             })
             .await;
 

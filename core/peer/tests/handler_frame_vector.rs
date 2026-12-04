@@ -217,6 +217,7 @@ async fn drive(row: Row) -> Result<Vec<String>, u32> {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let cap_entity = cap.to_entity().expect("capability entity");
     let cap_sig = sign(&server_kp, server_identity, cap_entity.content_hash);

@@ -164,12 +164,14 @@ async fn get_seeded(
     (resp.status, code, message.unwrap_or_default())
 }
 
-/// ⛔ **The dispatch verify's root trust reads the issuance record ahead**:
-/// a record this peer could not READ refuses `(500, storage_error)` at the
-/// verification step — never a root with no record (`403`), and never the
-/// synchronous index's answer on a medium that could not give one.
+/// ⛔ **The issuance record is read ahead, at its OWN step** (-K DRAFT 3
+/// §6.5, after revocation): a record this peer could not READ refuses `(500,
+/// storage_error)` at the record step — never a root with no record (`403`),
+/// and never the synchronous index's answer on a medium that could not give
+/// one. ⚠ **Re-taken from DRAFT 2**, where this row asserted the refusal came
+/// from the verification step: the record is no longer read there.
 #[tokio::test]
-async fn an_unreadable_issuance_record_refuses_the_dispatch_verify() {
+async fn an_unreadable_issuance_record_refuses_at_the_record_step() {
     let index = unreadable_under(entity_hash::ISSUED_PREFIX);
     let server = start(None, Some(index.clone())).await;
     let link = connect(&server).await.expect("handshake");
@@ -184,8 +186,51 @@ async fn an_unreadable_issuance_record_refuses_the_dispatch_verify() {
         "a record the verify could not read was answered as read: {message}"
     );
     assert!(
-        message.starts_with("verification:"),
-        "the verify's own refusal, not another site's: {message}"
+        message.starts_with("issuance record:"),
+        "the record step's own refusal, not another site's: {message}"
+    );
+    server.task.abort();
+}
+
+/// ⛔ **A step never reached reads nothing** (-K Amendment 5: *"Under core
+/// §6.5's order the first failing step answers. A step never reached reads
+/// nothing, so its store failure is never seen."*). The token is revoked AND
+/// its record is unreadable: two steps fail, revocation is first, and the
+/// answer is `403 capability_revoked` — not the record read's `500`. The
+/// control is the previous row: the same unreadable record, unrevoked, is
+/// `500`.
+#[tokio::test]
+async fn a_revoked_token_whose_record_cannot_be_read_answers_revoked() {
+    let index = unreadable_under(entity_hash::ISSUED_PREFIX);
+    let server = start(None, Some(index.clone())).await;
+    let link = connect(&server).await.expect("handshake");
+    let cap = link
+        .auth_included
+        .values()
+        .find(|e| e.entity_type == entity_types::TYPE_CAP_TOKEN)
+        .expect("the handshake granted a token")
+        .clone();
+    entity_handler::write_revocation_marker_async(
+        &server.pid,
+        &cap.content_hash,
+        server.shared.identity_hash,
+        None,
+        entity_capability::wall_clock_ms(),
+        server.shared.content_store.as_ref(),
+        server.shared.pipeline.as_ref(),
+    )
+    .await
+    .expect("the marker is written");
+    index.set_armed(true);
+    // ⚠ Reads that answer at once would hide the defect: the marker would be
+    // in hand before the record is asked for, in any order of reads. A
+    // waiting medium batches what one pass asked for.
+    index.set_lookups_wait(true);
+    let (status, code, message) = get_seeded(&server, &link, "d1-issued-revoked").await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (403, Some("capability_revoked")),
+        "revocation answers before the record step is reached: {message}"
     );
     server.task.abort();
 }
@@ -267,6 +312,7 @@ async fn an_unreadable_policy_entry_link_refuses_the_handshake() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     }
     .to_entity()
     .unwrap();
@@ -386,6 +432,7 @@ async fn an_unreadable_marker_on_a_handler_grants_link_refuses_the_grant_step() 
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     }
     .to_entity()
     .unwrap();
@@ -441,6 +488,7 @@ async fn an_unreadable_signature_on_a_standing_capability_is_a_storage_error() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     }
     .to_entity()
     .unwrap();

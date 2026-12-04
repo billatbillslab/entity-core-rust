@@ -625,36 +625,27 @@ fn more_specific(cand: ((usize, usize), &str, &str), best: ((usize, usize), &str
     }
 }
 
-/// Check if a path matches a pattern (simplified §5.4 pattern matching).
+/// Check if a path matches a history config pattern — **core §5.4's
+/// `matches_pattern`, never a copy** (HISTORY §6.2: *"Pattern matching uses
+/// the core `matches_pattern` algorithm"*).
+///
+/// ⛔ **The copy this replaces had no `/*/` arm** (-M sweep, go `-20-c` §3
+/// item 3, G-20c-4). HISTORY §2.2's own table spells the peer wildcard
+/// `/*/project/*`; the copy read only the bare `*/project/*` spelling, so a
+/// config written the way the spec writes it fell to the subtree arm as the
+/// literal prefix `/*/project` and **recorded nothing**.
+///
+/// The bare `*/rest` spelling is still read, as `/*/rest` — HISTORY 1.8's
+/// `canonicalize_pattern` emits exactly that rewrite, and this tree's
+/// [`canonicalize_pattern`] still passes `*/rest` through unchanged. ⚠ That
+/// drops the old copy's bare-prefix self-match (`*/project/*` took
+/// `/{P}/project` itself) and its subtree reading of `*/project`: §5.4 has
+/// neither.
 fn matches_history_pattern(path: &str, pattern: &str) -> bool {
-    if pattern == "*" {
-        return true;
+    match pattern.strip_prefix("*/") {
+        Some(rest) => entity_capability::matches_pattern(path, &format!("/*/{rest}")),
+        None => entity_capability::matches_pattern(path, pattern),
     }
-    // Peer wildcard: `*/rest` matches any peer prefix
-    if let Some(rest) = pattern.strip_prefix("*/") {
-        // Path must be /{peer_id}/rest or /{peer_id}/rest/...
-        if let Some(after_peer) = path.strip_prefix('/') {
-            if let Some(slash_idx) = after_peer.find('/') {
-                let after_peer_prefix = &after_peer[slash_idx + 1..];
-                if let Some(prefix) = rest.strip_suffix("/*") {
-                    return after_peer_prefix.starts_with(prefix)
-                        && (after_peer_prefix.len() == prefix.len()
-                            || after_peer_prefix.as_bytes().get(prefix.len()) == Some(&b'/'));
-                }
-                return after_peer_prefix == rest
-                    || after_peer_prefix.starts_with(&format!("{}/", rest));
-            }
-        }
-        return false;
-    }
-    // Subtree pattern: `prefix/*`
-    if let Some(prefix) = pattern.strip_suffix("/*") {
-        return path.starts_with(prefix)
-            && path.len() > prefix.len()
-            && path.as_bytes()[prefix.len()] == b'/';
-    }
-    // Exact match
-    path == pattern
 }
 
 /// Find the most specific history configuration matching a path.
@@ -1129,6 +1120,41 @@ mod tests {
             "/peerA/other/readme",
             "*/project/*"
         ));
+    }
+
+    /// -M sweep (G-20c-4): HISTORY §2.2's table spells the peer wildcard
+    /// `/*/project/*`, and the hand-rolled copy read it as the literal prefix
+    /// `/*/project` — a config written the spec's way recorded nothing. The
+    /// boundary and the no-self-match are §5.4's, now that this IS §5.4's
+    /// matcher.
+    #[test]
+    fn a_canonical_peer_wildcard_config_matches_every_peers_subtree() {
+        let pid = test_peer_id();
+        let rows: &[(&str, &str, bool)] = &[
+            ("/peerA/project/readme", "/*/project/*", true),
+            ("/peerB/project/sub/file", "/*/project/*", true),
+            ("/peerA/other/readme", "/*/project/*", false),
+            ("/peerA/projectile/x", "/*/project/*", false),
+            ("/peerA/project", "/*/project/*", false),
+            ("/peerA/projectile/x", "*/project/*", false),
+            ("/peerA/project", "*/project/*", false),
+        ];
+        for (path, pattern, want) in rows {
+            assert_eq!(
+                matches_history_pattern(path, pattern),
+                *want,
+                "{path} against {pattern}"
+            );
+        }
+        // And it reaches config selection: a `/*/project/*` config is chosen.
+        let cfg = HistoryConfig {
+            name: "any-peer".into(),
+            pattern: "/*/project/*".into(),
+            enabled: true,
+            ..HistoryConfig::default()
+        };
+        let chosen = select_matching_config(&[cfg], &format!("/{pid}/project/readme"), &pid);
+        assert_eq!(chosen.map(|c| c.name), Some("any-peer".to_string()));
     }
 
     // --- process_event integration ---

@@ -776,6 +776,88 @@ impl From<TrieWalkError> for entity_store::StoreError {
     }
 }
 
+/// ⛔ **A node the walk needed and could not resolve** (EXTENSION-TREE §3.8 R1),
+/// with the cut point R3 requires: `missing_hash` is the unresolvable child,
+/// `declared_by` the hash of the node (or, for a root, the snapshot) that
+/// declared it. Answered `502 incomplete_walk`, never a shorter result.
+///
+/// ⚠ **Under a principal's request "could not resolve" includes "held, and not
+/// admitted"** (core -L L2, Amendment 3 item 5): the reader a walk is given is
+/// what the operation admits, so a node held for someone else and a node not
+/// held at all miss at the same step, through the same code path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IncompleteWalk {
+    /// The child the walk needed and could not resolve.
+    pub missing_hash: Hash,
+    /// The node that declared it — the cut point (R3).
+    pub declared_by: Hash,
+}
+
+/// Every binding a trie at `root` holds, through `read`, or the first node the
+/// walk needed and could not resolve (§3.8 R1/R2/R3). `root_declared_by` is
+/// what names the root — the snapshot entity — and is the cut point when the
+/// root itself does not resolve.
+///
+/// Children are derived by decoding each node and reading its declared
+/// entries (R2), and a child is never enqueued on the condition that it is
+/// already present. A resolved entity that is not a node does not resolve as a
+/// node, and is the same miss. The order is the nodes' own entry order, so the
+/// node reported is a function of the trie and the reader alone.
+pub fn collect_all_bindings_through(
+    read: NodeReader<'_>,
+    root: Hash,
+    root_declared_by: Hash,
+) -> Result<BTreeMap<String, Hash>, Box<IncompleteWalk>> {
+    let mut out = BTreeMap::new();
+    let mut pending = vec![(root, root_declared_by)];
+    let mut seen = HashSet::new();
+    while let Some((h, declared_by)) = pending.pop() {
+        if !seen.insert(h) {
+            continue;
+        }
+        let node = read(&h)
+            .and_then(|e| SnapshotNodeData::from_cbor(&e.data))
+            .ok_or_else(|| {
+                Box::new(IncompleteWalk {
+                    missing_hash: h,
+                    declared_by,
+                })
+            })?;
+        // Reversed onto the stack, so links are walked in entry order.
+        for entry in node.data.iter().rev() {
+            match entry {
+                Entry::Bucket(b) => {
+                    for (k, v) in b {
+                        out.insert(k.clone(), *v);
+                    }
+                }
+                Entry::Link(sub) => pending.push((*sub, h)),
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The node among `nodes` whose bucket binds `key` to `value` — the
+/// `declared_by` of a leaf value a collector could not resolve (§3.8 R3; A-67
+/// DRAFT 3 Amendment 2 §14.1, *"with `declared_by` the bucket node"*).
+pub fn bucket_node_declaring<'a>(
+    nodes: impl IntoIterator<Item = &'a Entity>,
+    key: &str,
+    value: &Hash,
+) -> Option<Hash> {
+    nodes.into_iter().find_map(|e| {
+        let node = SnapshotNodeData::from_cbor(&e.data)?;
+        node.data
+            .iter()
+            .any(|entry| match entry {
+                Entry::Bucket(b) => b.iter().any(|(k, v)| k == key && v == value),
+                Entry::Link(_) => false,
+            })
+            .then_some(e.content_hash)
+    })
+}
+
 /// ⛔ [`collect_all_bindings_with`] that **fails where it skipped** (K-58): a node the
 /// store holds and cannot read, or does not hold, is `Err`. The skipping walk
 /// handed `checkout`, `merge`, `diff` and the revision log a PARTIAL snapshot —
@@ -952,7 +1034,17 @@ pub fn collect_reachable_hashes_with(
 }
 
 /// Walk the trie at `node_hash` collecting every node + value entity whose
-/// hash is NOT in `skip` into `collected`, through `read`. Content-addressed
+/// hash is NOT in `skip` into `collected`, through `read`.
+///
+/// ⛔ **This collector OMITS a node or a leaf value `read` does not answer, and
+/// that is non-conformant for a result that carries bytes** (EXTENSION-TREE
+/// §3.8 R1; A-67 DRAFT 3 Amendment 2 §14.1, G-20d-8: *"R1 reaches a leaf value
+/// exactly when the operation's result carries or depends on its bytes …
+/// the transfer and closure collectors"*). Its caller is `revision:fetch-diff`,
+/// whose result is a transfer. [`collect_trie_entities_except_complete_with`]
+/// is the form that refuses; the revision half switches to it.
+///
+/// Content-addressed
 /// equality means a subtree whose root hash matches the receiver's is shared
 /// verbatim and need not be transmitted; same for any value entity already in
 /// the receiver's base closure. Used by `revision:fetch-diff`.
@@ -1002,6 +1094,63 @@ pub async fn collect_trie_entities_except_async(
         let mut collected = BTreeMap::new();
         collect_trie_entities_except_with(read, node_hash, skip, &mut collected);
         collected
+    })
+    .await
+}
+
+/// [`collect_trie_entities_except_with`] that **refuses where it omitted**
+/// (EXTENSION-TREE §3.8 R1/R3; G-20d-8): a node or a leaf value the walk needs
+/// and `read` does not answer is `Err`, naming it and the node that declared
+/// it. `root_declared_by` is the cut point when `node_hash` itself misses.
+pub fn collect_trie_entities_except_complete_with(
+    read: NodeReader<'_>,
+    node_hash: Hash,
+    root_declared_by: Hash,
+    skip: &HashSet<Hash>,
+) -> Result<BTreeMap<Hash, Entity>, Box<IncompleteWalk>> {
+    let mut collected = BTreeMap::new();
+    // `(hash, declared_by, is_node)`: a leaf value is collected, never walked.
+    let mut pending = vec![(node_hash, root_declared_by, true)];
+    while let Some((h, declared_by, is_node)) = pending.pop() {
+        if skip.contains(&h) || collected.contains_key(&h) {
+            continue;
+        }
+        let entity = read(&h).ok_or_else(|| {
+            Box::new(IncompleteWalk {
+                missing_hash: h,
+                declared_by,
+            })
+        })?;
+        let node = is_node
+            .then(|| SnapshotNodeData::from_cbor(&entity.data))
+            .flatten();
+        collected.insert(h, entity);
+        let Some(node) = node else { continue };
+        for entry in node.data.iter().rev() {
+            match entry {
+                Entry::Bucket(b) => {
+                    for (_, v) in b.iter().rev() {
+                        pending.push((*v, h, false));
+                    }
+                }
+                Entry::Link(sub) => pending.push((*sub, h, true)),
+            }
+        }
+    }
+    Ok(collected)
+}
+
+/// [`collect_trie_entities_except_complete_with`] from an awaited caller, over
+/// the store: `Err` when a read failed (`500`/`507`), `Ok(Err(_))` when a node
+/// or value is not held (`502 incomplete_walk`).
+pub async fn collect_trie_entities_except_complete_async(
+    store: &dyn ContentStore,
+    node_hash: Hash,
+    root_declared_by: Hash,
+    skip: &HashSet<Hash>,
+) -> Result<Result<BTreeMap<Hash, Entity>, Box<IncompleteWalk>>, entity_store::StoreError> {
+    entity_store::load_for_sync_walk(store, &Default::default(), |read| {
+        collect_trie_entities_except_complete_with(read, node_hash, root_declared_by, skip)
     })
     .await
 }
@@ -1535,5 +1684,46 @@ mod tests {
         assert_eq!(join_path("a", ""), "a");
         assert_eq!(join_path("a", "b"), "a/b");
         assert_eq!(join_path("", ""), "");
+    }
+
+    /// G-20d-8: the transfer collector that refuses — a leaf value or a node
+    /// not held is `Err`, naming it and the node that declared it, where
+    /// [`collect_trie_entities_except_with`] (the control) leaves it out.
+    #[test]
+    fn the_complete_transfer_collector_refuses_where_the_skipping_one_omits() {
+        let store = test_store();
+        let leaf = Entity::new("t", vec![0x01]).unwrap();
+        let bindings: BTreeMap<String, Hash> =
+            BTreeMap::from([("a".to_string(), leaf.content_hash)]);
+        let root = build_trie_edit(&bindings).unwrap().store(&store).unwrap();
+        let declarer = Hash::zero();
+        let skip = HashSet::new();
+
+        let mut omitted = BTreeMap::new();
+        collect_trie_entities_except_with(&rd(&store), root, &skip, &mut omitted);
+        assert!(
+            !omitted.contains_key(&leaf.content_hash),
+            "control: omitted"
+        );
+        assert_eq!(
+            collect_trie_entities_except_complete_with(&rd(&store), root, declarer, &skip),
+            Err(Box::new(IncompleteWalk {
+                missing_hash: leaf.content_hash,
+                declared_by: root
+            }))
+        );
+        store.put(leaf.clone()).unwrap();
+        let whole =
+            collect_trie_entities_except_complete_with(&rd(&store), root, declarer, &skip).unwrap();
+        assert!(whole.contains_key(&leaf.content_hash) && whole.contains_key(&root));
+        // A root not held is declared by what named it.
+        let absent = Hash::new(0, [9u8; 32]);
+        assert_eq!(
+            collect_trie_entities_except_complete_with(&rd(&store), absent, declarer, &skip),
+            Err(Box::new(IncompleteWalk {
+                missing_hash: absent,
+                declared_by: declarer
+            }))
+        );
     }
 }

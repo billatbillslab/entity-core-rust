@@ -300,6 +300,9 @@ impl<'a> ContinuationOps<'a> {
     /// - body whose `entity_type` is not `system/continuation` or
     ///   `system/continuation/join` (precheck, before dispatch),
     /// - `403 missing_author` / `403 embedded_cap_unauthorized` (auth chain),
+    /// - `404 dispatch_capability_not_found` (the body names a
+    ///   `dispatch_capability` this peer's store does not hold, so it could
+    ///   not be carried — the handler admits it from `included` only),
     /// - `404 chain_unreachable` (auth chain cannot be walked),
     /// - any other non-2xx handler status.
     #[cfg(not(target_arch = "wasm32"))]
@@ -311,9 +314,10 @@ impl<'a> ContinuationOps<'a> {
         let path = path.into();
         let typecheck = check_install_body_type(&body);
         let opts = path_resource_opts(path);
+        let carry = named_dispatch_capability(&body).into_iter().collect();
         let fut = self
             .ctx
-            .execute("system/continuation", "install", body, opts);
+            .execute_carrying("system/continuation", "install", body, opts, carry);
         async move {
             typecheck?;
             let result = fut.await?;
@@ -331,9 +335,10 @@ impl<'a> ContinuationOps<'a> {
         let path = path.into();
         let typecheck = check_install_body_type(&body);
         let opts = path_resource_opts(path);
+        let carry = named_dispatch_capability(&body).into_iter().collect();
         let fut = self
             .ctx
-            .execute("system/continuation", "install", body, opts);
+            .execute_carrying("system/continuation", "install", body, opts, carry);
         async move {
             typecheck?;
             let result = fut.await?;
@@ -542,6 +547,21 @@ pub fn build_advance_params(result_bytes: Vec<u8>, status: Option<u32>) -> Entit
 /// or `system/continuation/join`. Rejecting at the wrapper avoids a
 /// round-trip with a clearer error than the handler's
 /// `400 invalid_params`.
+/// The `dispatch_capability` a continuation body names, if it names one.
+///
+/// ⛔ **`install` admits it from the request's `included` only** (core §6.5,
+/// `-L` L5; `EXTENSION-CONTINUATION` §3.2 step 4): a capability named only by
+/// hash is not presented, and is answered `404 dispatch_capability_not_found`.
+/// So [`ContinuationOps::install`] carries the one the body names.
+pub(crate) fn named_dispatch_capability(body: &Entity) -> Option<Hash> {
+    let v: ciborium::Value = ciborium::from_reader(body.data.as_slice()).ok()?;
+    v.as_map()?
+        .iter()
+        .find(|(k, _)| k.as_text() == Some("dispatch_capability"))
+        .and_then(|(_, v)| v.as_bytes())
+        .and_then(|b| Hash::from_bytes(b).ok())
+}
+
 pub fn check_install_body_type(body: &Entity) -> Result<(), SdkError> {
     match body.entity_type.as_str() {
         "system/continuation" | "system/continuation/join" => Ok(()),

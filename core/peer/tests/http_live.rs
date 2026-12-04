@@ -2246,6 +2246,7 @@ async fn amendment5_cap_token_scope_is_drift_free_vs_check_permission() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
 
     let scope = CapTokenScope::new(cap);
@@ -2364,6 +2365,7 @@ async fn cap_token_content_face_honors_patterned_and_unmatchable_handler_exclude
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
 
     let rows: Vec<(&str, PathScope, bool)> = vec![
@@ -2486,6 +2488,7 @@ async fn every_scope_predicate_surfaces_a_bare_foreign_peer_id() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
 
     // A peer-id the local peer holds nothing under and has no cap for.

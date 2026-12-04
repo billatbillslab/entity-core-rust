@@ -80,6 +80,7 @@ impl Fixture {
             expires_at: a.expires_at,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         }
         .to_entity()
         .unwrap();
@@ -143,6 +144,7 @@ impl Fixture {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         let execute_fn = entity_peer::connection::make_execute_fn(
             shared.clone(),
@@ -263,4 +265,68 @@ async fn a_foreign_root_is_not_a_local_dispatch_authority() {
         })
         .await;
     assert_eq!(f.spend(foreign).await, denied());
+}
+
+/// ⛔ **-K DRAFT 3 on the standing-principal road: the root's issuance record
+/// is its own step, after validity and revocation** (§6.5; go's DRAFT 3 relay
+/// §1 item 1: *"check every site that verifies a chain rooted at the local
+/// peer, not only the wire entry"*). Each arm fails two steps — the record is
+/// dropped on all three — and the earlier step answers: an expired root is
+/// `capability_expired`, a revoked one `capability_revoked`. The live root
+/// with its record dropped is the record step's `capability_denied`, so the
+/// drop is real and the step runs.
+#[tokio::test]
+async fn k_draft_3_a_standing_capability_owes_its_record_after_validity_and_revocation() {
+    let f = Fixture::new(0x86);
+    let shared = f.peer.shared();
+    let pid = f.peer.peer_id().to_string();
+    let live = f.mine(None, None).await;
+    let expired = f.mine(None, Some(1)).await;
+    let revoked = f.mine(None, Some(u64::MAX / 2)).await;
+    assert_eq!(
+        f.spend(live.clone()).await.0,
+        200,
+        "control: recorded and live"
+    );
+    entity_handler::write_revocation_marker_async(
+        &pid,
+        &revoked.content_hash,
+        f.identity(),
+        None,
+        1,
+        shared.content_store.as_ref(),
+        shared.pipeline.as_ref(),
+    )
+    .await
+    .expect("the marker is written");
+    for root in [&live, &expired, &revoked] {
+        entity_handler::drop_issuance_record_async(
+            &pid,
+            &root.content_hash,
+            shared.pipeline.as_ref(),
+        )
+        .await
+        .expect("the record is dropped");
+        assert!(
+            !entity_handler::holds_issuance_record_async(
+                &pid,
+                &root.content_hash,
+                shared.location_index.as_ref()
+            )
+            .await
+            .unwrap(),
+            "the drop landed"
+        );
+    }
+    assert_eq!(f.spend(live).await, denied(), "the record step refuses");
+    assert_eq!(
+        f.spend(expired).await,
+        (403, "capability_expired".into()),
+        "validity answers before the record step"
+    );
+    assert_eq!(
+        f.spend(revoked).await,
+        (403, "capability_revoked".into()),
+        "revocation answers before the record step"
+    );
 }

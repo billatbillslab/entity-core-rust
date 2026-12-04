@@ -1136,6 +1136,7 @@ async fn quorum_update_keeps_its_entitled_signers_carried_signatures() {
         is_external: false,
         reactive_trigger: false,
         session_peer_id: None,
+        admit_carried: None,
     };
     let result = handler.handle(&ctx).await.unwrap();
     assert_eq!(result.status, 200);
@@ -1271,6 +1272,7 @@ fn quorum_op_ctx(
         is_external: false,
         reactive_trigger: false,
         session_peer_id: None,
+        admit_carried: None,
     }
 }
 
@@ -1611,6 +1613,7 @@ async fn a_self_event_binds_at_its_own_path_never_over_the_quorum() {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         let mut ctx = quorum_op_ctx(
             "publish",
@@ -1647,6 +1650,7 @@ async fn a_self_event_binds_at_its_own_path_never_over_the_quorum() {
                 expires_at: None,
                 not_before: None,
                 delegation_caveats: None,
+                nonce: None,
             },
         ));
         ctx
@@ -2249,6 +2253,7 @@ async fn an_unreadable_entitled_signer_identity_is_a_storage_error_not_an_update
         is_external: false,
         reactive_trigger: false,
         session_peer_id: None,
+        admit_carried: None,
     };
     let result = handler.handle(&ctx).await.unwrap();
     let code = entity_handler::decode_error_entity(&result.result).and_then(|(c, _)| c);

@@ -65,8 +65,11 @@ pub enum ForwardOutcome {
     /// received. This tree does the latter where PD-2 denies and the former
     /// where the next hop does.
     Refused {
-        /// The status to answer the caller with — `401` or `403` only; see
-        /// `PeerRelayForwarder` for why a hop does not relay every status.
+        /// The status to answer the caller with — `401` or `403` only from an
+        /// intermediate hop (see `PeerRelayForwarder` for why a hop does not
+        /// relay every status); any refusal of a terminal hop's carried
+        /// `system/inbox:receive`, whose steps 1–4 are about this hop's deposit
+        /// (`EXTENSION-INBOX` §3.2a).
         status: u32,
         /// §3.3's code for it, `capability_denied` for the PD-2 refusal.
         code: String,
@@ -144,6 +147,19 @@ pub struct ForwardCtx<'a> {
     /// *then* PD-2 runs with that grant as the presented credential.
     /// Connecting spends no handler's grant, so it is outside PD-2's scope.
     pub handler_grant: Option<&'a entity_capability::CapabilityToken>,
+    /// ⛔ **v1.6 (§3.1.1, §3.5) — the destination's declared inbox, which makes
+    /// the terminal hop a `system/inbox:receive` THIS relay authors** there,
+    /// carrying the inner envelope's bytes unaltered as its content, admitted by
+    /// the destination's carried admission (`EXTENSION-INBOX` §3.2a) — never
+    /// the originator's request written onto this relay's session.
+    ///
+    /// The handler fills it from the destination's verified inbox-relay
+    /// declaration ([`crate::InboxRelayResolver`]), on the terminal hop only.
+    /// `None` — no declaration, or one naming no `inbox` — keeps the raw
+    /// delivery, which a session admits on the request's own signature
+    /// (core §4.2a); that interim is go's too, and is recorded in
+    /// `docs/SPEC-AMBIGUITIES.md`.
+    pub carried_inbox: Option<&'a str>,
 }
 
 /// Pluggable outbound delivery for Mode F. Implemented in `core/peer` over the

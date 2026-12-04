@@ -447,10 +447,70 @@ under the connection guard poisoned the shared `Mutex<Connection>` and every lat
 read back by that scope only, and kept in ONE transaction at its commit; a failed statement rolls all back and refuses
 the commit (`507` for a full disk, else `500`). A CAS in a scope compares against another open scope's pending write
 first and records what it relied on, re-checked inside the commit. ⚠ **Writes through `SqliteStore::connection()` are
-outside every scope** (the SQLite query indexes): a dispatch whose commit fails can leave index entries for writes
-not kept, as the in-memory query indexes can. ⚠ **Lock order is scope-map then connection**, everywhere (`commit`,
+outside every scope** — which is why derived tables go through `SqliteStore::attach` instead (next entry; the query
+indexes did not until G-20c-2 F-1). ⚠ **Lock order is scope-map then connection**, everywhere (`commit`,
 `cas_scoped`); a reader takes the scope map and releases it before the connection. **Enforcement:** `sqlite.rs`'s
 `a_scoped_write_is_seen_by_its_scope_and_by_nobody_else_until_it_commits`, `a_commit_that_fails_lands_nothing_the_scope_wrote`,
 `a_compare_and_swap_in_a_scope_is_never_a_lost_update`, `a_failed_sync_read_leaves_the_store_usable`, and the full
 stack `core/peer/tests/sqlite_a_refused_commit_lands_nothing.rs`, each red on the old implementation. A fault is
 injected with a SQLite `TRIGGER … RAISE(ABORT)` on one path, which fails the commit at exactly that statement.
+
+## ⛔ A read that touches every body once must not cache what it read (2026-11-21, K-69)
+
+**Symptom:** after a browser reload a ~3.5 MB file was fully resident again (browser-rust
+`a_large_file_comes_back_from_disk_after_a_reload`, both arms: `resident` 6 157 → 3 534 761) — from the merge of the
+F-2 rebuild on, with every core-rust row green. No row asserted residency *after a boot that does work*; the store rows
+asserted it after a bare reopen, where nothing reads.
+
+**Mechanism:** the browser stores' shared core (`write_behind.rs`) keeps every body read from the medium in its
+byte-bounded LRU (`read_cold` → `Bodies::cache`, default 32 MiB): *the tab holds what it reads*, which is right for
+a body a caller asked for. The F-2 boot rebuild `load`s **every** bound body — and since -L CONTENT (2026-11-21) every chunk of an
+ingested file is a binding — so the boot filled the cache with the whole store, up to its bound.
+
+**Rule:** a reader that touches every body once and will not touch it again reads through
+**`ContentStore::load_uncached`**: memory answers if the body is already there, else one read, verified and
+quarantined exactly as `load` (`read_cold`, `Retain::Nothing`), that does not enter the cache. The default is `load`
+(right for a map or SQLite); ⚠ **a store with a cache states its own and a wrapper forwards it**, or it answers
+through the inner store's caching `load`. Rejected: deciding from a header (type + size) that a body has no refs —
+`walker::extract_hash_refs` reads any body's CBOR untyped, so a header cannot prove an empty answer. The boot still
+reads every body (one read per binding, I/O); it no longer keeps them. **Enforcement:** gate
+`every_content_store_states_load_now.rs`'s `every_content_store_states_load_uncached` (closed set);
+`write_behind.rs` `a_body_read_without_caching_leaves_memory_as_it_found_it` (red with `Retain::Cache`),
+`a_read_without_caching_quarantines_bytes_that_do_not_rehash`; `indexing.rs`
+`the_rebuild_reads_each_body_once_and_keeps_none_of_them` (a caching spy store; red with `load` in `rebuild`);
+browser `idb_cases` / `opfs_browser.rs` `a_read_that_keeps_nothing_leaves_a_re{opened,started}_store_cold`, and the
+whole boot in `query_reload_browser.rs` `a_reload_does_not_keep_the_bodies_its_rebuild_read`.
+
+## ⛔ Derived state commits with the binding or not at all, and an index that does not persist is rebuilt at boot (2026-11-21, G-20c-2 F-1/F-2/F-3)
+
+**Symptom (before):** a dispatch whose commit was refused left `find` matches for a binding that never landed
+(SQLite: `SqliteQueryIndexes` wrote straight to `connection()` in Phase 1 and `.expect`ed; memory: `QueryIndexes`
+applied at once). On IndexedDB/OPFS, `find`/`count` saw nothing written before a reload — the in-memory index started
+empty at every boot and `QueryIndexStore::rebuild` had been deleted with no caller. A worker subscription's snapshot
+seeded a mirror that lacked held, cold bodies (`build_initial_snapshot` used the synchronous `list_entities`, which
+drops a body still being read), so `cache_slots` answered *absent*.
+
+**Now.** (1) **A table derived from bindings is a `SqliteDerived`** attached to the store (`SqliteStore::attach`,
+held weakly): a scope's rows are held (`pending::Delta`), read back by that scope only, and written by `Core::commit`
+**inside the scope's one transaction**, after bodies and bindings; `forget` runs on every end (kept, refused,
+discarded). `SqliteStore::enlist` names the scope. (2) **In memory, a scope's index writes ride
+`scope::after_commit`** — applied when a deferred store's commit keeps the scope, at once when nothing deferred is
+enlisted, and dropped with the closure (a `Drop` guard, `Flush`) when the commit is refused. ⚠ **Do not enlist a
+memory index as a `Deferred`**: enlisting anything flips `after_commit` from *now* to *at commit* for every
+announcement in a memory peer's scope. (3) **`QueryIndexStore::is_persistent`** (default `false`, SQLite `true`) and
+`entity_query::rebuild` (`scan_all` + `load_uncached`, `Err` on any read, the build fails `query index rebuild: …`)
+run in `build_async` before the indexer is registered. A new non-persistent index pays a boot scan of every body; that
+is the cost model arch named, not a defect — ⚠ **but the scan must not KEEP what it read** (next entry, K-69). (4) **A snapshot a mirror trusts waits for every body**
+(`list_entities_async`), and the `Change` events routed while it is read are **held and sent after it**, in order —
+the proxy drops a `Change` that precedes its `Snapshot`, so an awaited snapshot without the hold loses writes.
+
+**Enforcement:** `indexing.rs` `a_refused_commit_leaves_no_index_rows_for_the_binding_it_refused`,
+`a_rebuilt_index_answers_what_the_index_answered_before_the_reload`, `a_rebuild_that_cannot_read_a_body_is_err_not_a_shorter_index`;
+`sqlite_index.rs` `a_refused_commit_leaves_no_query_rows_for_the_binding_it_refused`,
+`a_scopes_query_rows_are_seen_by_nobody_else_until_it_commits`; `core/peer/tests/a_query_after_a_reload_answers_what_it_answered_before.rs`
+(native reload: stores that outlive the peer); `bindings/sdk/tests/query_reload_browser.rs` (a real IndexedDB
+reopened, `make test-browser`); `bindings/sdk/tests/snapshot_listing_sites.rs` (a closed list of synchronous
+`list_entities` callers — the worker host is wasm32-only with no lane that can drive a subscribe, so its half is a
+grep). Each was red with its fix reverted (2026-11-21). ⚠ **Not covered:** the subscription callback's own
+`lookup.get_by_hash` for a `Change` (a just-written body, hot in practice) and godot's `list_entities_async`, which
+calls the synchronous form on a native store.

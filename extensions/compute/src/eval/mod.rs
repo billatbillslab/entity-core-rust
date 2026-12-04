@@ -158,6 +158,15 @@ pub struct EvalContext<'a> {
     /// `None` reads the index directly and refuses every `store`: there is
     /// no write pipeline to bind through.
     pub tree: Option<&'a dyn TreeAccess>,
+    /// ⛔ **Every `compute/scope` THIS evaluation captured** (`capture_scope`).
+    /// N4 — a binding resolves straight from the store — holds for these
+    /// only: such a closure is an entity the peer computed from values this
+    /// evaluation admitted. Any other environment was reached by a hash the
+    /// request names, and each of its bindings is admitted by *supplied* or
+    /// *readable* (core `-L`; A-67 DRAFT 3 §12.3, Amendment 2 §14.1: *N4
+    /// holds within one evaluation only*). Private so that nothing outside
+    /// the evaluator can declare a scope its own.
+    pub(crate) created_scopes: HashSet<Hash>,
 }
 
 impl<'a> EvalContext<'a> {
@@ -183,6 +192,7 @@ impl<'a> EvalContext<'a> {
             bodies: None,
             incomplete: None,
             tree: None,
+            created_scopes: HashSet::new(),
         }
     }
 

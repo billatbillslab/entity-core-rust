@@ -1442,6 +1442,10 @@ impl ContentStore for NotifyingContentStore {
         self.inner.load_now(hash)
     }
 
+    fn load_uncached<'a>(&'a self, hash: &'a Hash) -> LoadFuture<'a> {
+        self.inner.load_uncached(hash)
+    }
+
     fn remove(&self, hash: &Hash) -> bool {
         self.inner.remove(hash)
     }
@@ -1642,6 +1646,23 @@ pub trait ContentStore: Send + Sync {
             std::task::Poll::Ready(answer) => Some(answer),
             std::task::Poll::Pending => None,
         }
+    }
+
+    /// [`load`](Self::load)'s answer, **keeping nothing in memory because of
+    /// this read** (K-69): a body already in memory answers from there, and a
+    /// body only the medium holds is read, verified as `load` verifies it, and
+    /// returned without entering any cache. For a reader that touches every
+    /// body once and will not touch it again — the query index's boot rebuild
+    /// (`entity_query::rebuild`), where a caching `load` left
+    /// every body the peer holds resident after a reload.
+    ///
+    /// **`Err` is not absence**, exactly as for `load`. The default is `load`,
+    /// right for a store that keeps nothing because of a read (a map, SQLite).
+    /// ⚠ **A store with a read cache states its own, and a wrapper forwards
+    /// it** — a wrapper that leans on the default answers through its inner
+    /// store's caching `load` (gate `every_content_store_states_load_now.rs`).
+    fn load_uncached<'a>(&'a self, hash: &'a Hash) -> LoadFuture<'a> {
+        self.load(hash)
     }
 
     /// Remove an entity. Returns true if it was present.
@@ -2223,6 +2244,11 @@ impl ContentStore for MemoryContentStore {
 
     fn load_now(&self, hash: &Hash) -> Option<LoadResult> {
         Some(Ok(self.get_now(hash)))
+    }
+
+    /// A map keeps nothing because of a read: `load`.
+    fn load_uncached<'a>(&'a self, hash: &'a Hash) -> LoadFuture<'a> {
+        self.load(hash)
     }
 
     fn remove(&self, hash: &Hash) -> bool {

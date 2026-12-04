@@ -10,6 +10,8 @@
 //! decision. Rows: `load_now_answers_from_memory_and_never_starts_a_read`,
 //! `only_a_read_that_waits_costs_a_pass_and_it_is_read_once`.
 //!
+//! The same holds for `load_uncached` (K-69), the read that keeps nothing.
+//!
 //! Test-only implementations (inside a `#[cfg(test)]` module or under `tests/`)
 //! are exempt: the default is the right answer for a spy.
 
@@ -119,7 +121,30 @@ fn every_content_store_states_load_now() {
     );
 }
 
-/// ⚠ A scanner that matches nothing passes the row above. The production set,
+/// ⛔ **And `load_uncached`** (K-69): the boot rebuild reads every body through
+/// it so that none stays in memory. A store with a read cache that leans on the
+/// default (`load`) caches what the rebuild read; a wrapper that leans on it
+/// answers through its inner store's caching `load`, never its
+/// `load_uncached`. Mutation: delete `OpfsContentStore`'s forward — this row
+/// names it, and the browser row `a_reload_does_not_keep_the_bodies_its_rebuild_read`
+/// goes red.
+#[test]
+fn every_content_store_states_load_uncached() {
+    let missing: Vec<String> = production_impls()
+        .into_iter()
+        .filter(|(_, _, body)| !body.contains("fn load_uncached<"))
+        .map(|(file, ty, _)| format!("{} — {ty}", file.display()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "a production ContentStore leans on the trait default for `load_uncached`. \
+         State it: read without caching, or forward to the store your `load` \
+         reads:\n{}",
+        missing.join("\n")
+    );
+}
+
+/// ⚠ A scanner that matches nothing passes the rows above. The production set,
 /// closed: a new implementation is added here in the same edit.
 #[test]
 fn the_scanner_sees_every_production_content_store() {

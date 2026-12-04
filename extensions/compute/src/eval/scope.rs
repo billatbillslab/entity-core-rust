@@ -11,7 +11,10 @@
 //!
 //! `load_scope` reads the kind tag and resolves entity hashes via the
 //! content-store-direct path (N6), inheriting the closure's authorization (N4
-//! — no `is_compute_type` / sealed-set gate). **Eager resolution (v3.19b
+//! — no `is_compute_type` / sealed-set gate) **for a scope this evaluation
+//! captured only**; a scope reached by a hash the request names admits each
+//! binding by *supplied* or *readable* (core `-L`, A-67 §12.3/§14.1; see
+//! `load_scope`). **Eager resolution (v3.19b
 //! close-out):** all bindings are resolved on apply; a
 //! `kind:"entity"` binding hash that resolves in neither the envelope
 //! `included` map nor the content store fails the apply itself with
@@ -81,6 +84,8 @@ pub(super) fn capture_scope(scope: &Scope, ctx: &mut EvalContext<'_>) -> Option<
     let entity = Entity::new(TYPE_SCOPE, data_bytes).expect("scope entity");
     let hash = entity.content_hash;
     ctx.encountered.insert(hash, entity.clone());
+    // N4 holds for this scope within this evaluation (`load_scope`).
+    ctx.created_scopes.insert(hash);
     let _ = ctx.content_store.put(entity);
     Some(hash)
 }
@@ -151,16 +156,21 @@ fn kind_value_binding(value: Value) -> Value {
 /// with `Err(ComputeError::ScopeUnreachable(_))`. Callers propagate the error
 /// as a value at status 200 (F10).
 ///
-/// **N6 — content-store-direct.** Scope and binding entities resolve via the
-/// envelope `included` map (§4.2 tier 1, when populated by N7's deferred wire)
-/// and the local content store. The tree-scoped resolution tier and the
-/// `validate_compute_resolvable` gate (`is_compute_type` / sealed-set) are
-/// bypassed for scope resolution: the closure was already authorized at its
-/// referencing context, and its bindings are structurally part of it (N4).
+/// ⛔ **N4 holds only for a scope THIS evaluation captured**
+/// (`EvalContext::created_scopes`; core `-L`, A-67 DRAFT 3 §12.3 and
+/// Amendment 2 §14.1). Such a closure is an entity the peer computed from
+/// values this evaluation admitted, so its environment and its bindings
+/// resolve content-store-direct (N6). **Any other environment was reached by
+/// a hash the request names** (a pre-computed closure as an argument, SA-1),
+/// and it and each of its `kind:"entity"` bindings is admitted by *supplied*
+/// or *readable* only ([`admit_scope_entity`]) — that the store holds it
+/// admits it for no one. An inadmissible one and an unheld one answer the
+/// same `scope_unreachable` (N8), byte for byte.
 ///
-/// When the scope entity itself can't be resolved (legacy §1546 path), this
-/// returns `Ok(Scope::new())` — the closure-apply site has already produced
-/// the "closure scope entity not found" `not_found` error before getting here.
+/// ⛔ **An unheld or inadmissible environment is `scope_unreachable`, as a
+/// binding is** (§14.1 replaces §4.3's `not_found`). It loaded as an empty
+/// scope here, so a closure over a missing environment ran as if it closed
+/// over nothing.
 pub(crate) fn load_scope(
     env_hash: &Option<Hash>,
     ctx: &mut EvalContext<'_>,
@@ -170,9 +180,20 @@ pub(crate) fn load_scope(
         None => return Ok(Scope::new()),
     };
 
-    let entity = match resolve_scope_entity(hash, ctx) {
+    let created = ctx.created_scopes.contains(hash);
+    let reached = if created {
+        resolve_scope_entity(hash, ctx)
+    } else {
+        admit_scope_entity(hash, ctx)
+    };
+    let entity = match reached {
         Some(e) => e,
-        None => return Ok(Scope::new()),
+        None => {
+            return Err(ComputeError::ScopeUnreachable(format!(
+                "closure environment not resolvable: {}",
+                hash
+            )))
+        }
     };
 
     ctx.encountered.insert(*hash, entity.clone());
@@ -186,7 +207,7 @@ pub(crate) fn load_scope(
     if let Some(Value::Map(entries)) = data.get("bindings") {
         for (k, binding) in entries {
             if let Value::Text(name) = k {
-                let value = decode_scope_binding(binding, ctx)?;
+                let value = decode_scope_binding(binding, created, ctx)?;
                 scope.set(name.clone(), value);
             }
         }
@@ -195,9 +216,8 @@ pub(crate) fn load_scope(
     Ok(scope)
 }
 
-/// Resolve a scope-related hash via envelope-included first, content store
-/// second (v3.19b N6 + the §4.2 tier-1 envelope-included path for the deferred
-/// N7 cross-peer arrival).
+/// N4's road, for a scope THIS evaluation created: envelope-included first,
+/// content store second (v3.19b N6).
 fn resolve_scope_entity(hash: &Hash, ctx: &EvalContext<'_>) -> Option<Entity> {
     if let Some(e) = ctx.included.get(hash) {
         return Some(e.clone());
@@ -205,11 +225,40 @@ fn resolve_scope_entity(hash: &Hash, ctx: &EvalContext<'_>) -> Option<Entity> {
     ctx.read_body(hash)
 }
 
+/// ⛔ **The one admission for an entity a request-named scope reaches** (core
+/// `-L` L1–L3): *supplied* — in the request's `included`, under the hash the
+/// peer COMPUTES, never the map's key — or *readable* through the
+/// evaluation's own access model (`resolve` with no `included`: the
+/// encountered set, then the store only for what that model admits — a
+/// compute-typed entity or the installed sealed set). Never because the
+/// content store holds it.
+///
+/// ⚠ `resolve`'s tier 1 still reads ANY compute-typed entity from the store;
+/// that is A-67's placeholder row (*COMPUTE `resolve` falls back to the
+/// content store for any compute-typed entity*, §13.2), not this row.
+fn admit_scope_entity(hash: &Hash, ctx: &EvalContext<'_>) -> Option<Entity> {
+    if let Some(e) = ctx
+        .included
+        .get(hash)
+        .filter(|e| e.content_hash == *hash && e.validate().is_ok())
+    {
+        return Some(e.clone());
+    }
+    crate::resolve::resolve(
+        hash,
+        &std::collections::HashMap::new(),
+        &ctx.encountered,
+        &|h| ctx.read_body(h),
+        &ctx.authorized_data_hashes,
+    )
+}
+
 /// Decode a single kind-tagged binding. **Eager:** an unresolvable entity
 /// hash (or any malformed shape) returns `Err(ScopeUnreachable)`, aborting
 /// the entire `load_scope` per the v3.19b close-out empirical pin.
 fn decode_scope_binding(
     binding: &Value,
+    created: bool,
     ctx: &mut EvalContext<'_>,
 ) -> Result<ComputeValue, ComputeError> {
     let kind = binding
@@ -237,9 +286,14 @@ fn decode_scope_binding(
                     "kind:\"entity\" binding has malformed entity_hash".into(),
                 )
             })?;
-            // N4 + N6: content-store-direct (with envelope-included on the
-            // happy path for cross-peer arrivals).
-            let resolved = resolve_scope_entity(&hash, ctx).ok_or_else(|| {
+            // N4 + N6 for a scope this evaluation created; *supplied* or
+            // *readable* for any other (`load_scope`).
+            let reached = if created {
+                resolve_scope_entity(&hash, ctx)
+            } else {
+                admit_scope_entity(&hash, ctx)
+            };
+            let resolved = reached.ok_or_else(|| {
                 ComputeError::ScopeUnreachable(format!(
                     "scope binding entity not resolvable: {}",
                     hash

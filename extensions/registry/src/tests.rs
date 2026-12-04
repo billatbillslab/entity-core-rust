@@ -4923,6 +4923,7 @@ fn registry_cap(operations: &[&str]) -> entity_capability::CapabilityToken {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     }
 }
 

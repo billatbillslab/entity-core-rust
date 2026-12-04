@@ -3448,7 +3448,8 @@ impl EntityPeer {
                     .map(|h| h.to_bytes().to_vec())
                     .unwrap_or_default();
                 if let Ok(mut q) = queue_for_cb.lock() {
-                    q.push_back((evt.path, hash_bytes));
+                    // `event`-level notifications name no path (A-67 §14.1): "".
+                    q.push_back((evt.path.unwrap_or_default(), hash_bytes));
                 }
             };
             let raw = match ctx.subscribe(prefix_owned, cb).await {
@@ -3513,7 +3514,8 @@ impl EntityPeer {
                     .map(|h| h.to_bytes().to_vec())
                     .unwrap_or_default();
                 if let Ok(mut q) = queue_for_cb.lock() {
-                    q.push_back((evt.path, hash_bytes));
+                    // `event`-level notifications name no path (A-67 §14.1): "".
+                    q.push_back((evt.path.unwrap_or_default(), hash_bytes));
                 }
             };
             let raw = match ctx.subscribe_with_options(prefix_owned, opts, cb).await {

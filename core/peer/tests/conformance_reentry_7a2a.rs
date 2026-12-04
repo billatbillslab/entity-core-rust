@@ -134,6 +134,7 @@ fn rebind_dispatch_outbound_grant(
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let entity = token.to_entity().expect("grant entity");
     let hash = shared.content_store.put(entity.clone()).expect("put grant");
@@ -422,6 +423,7 @@ async fn dispatch_outbound_roundtrip_op(
         expires_at: matches!(granted, Granted::ValidatorExpired).then_some(1),
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let cap_entity = cap.to_entity().expect("cap entity");
     // -K §5.1: a root A signs carries A's issuance record — A's production

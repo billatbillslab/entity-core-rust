@@ -18,10 +18,14 @@
 //!    appears in exactly one production file**, the -I presented-credential
 //!    arm (§3.2: *"where root trust is relaxed, the record check goes with
 //!    it"*). A second use is a root-trust road that reads no record.
-//! 3. **No production code holds every record or sees no marker**
-//!    (`held: &|_| true`, `marked: &|_| false`): each is a skip spelled as a
-//!    lookup — the second switches off DRAFT 2 §3.3's pin, so a revoked root
-//!    whose record was dropped answers `capability_denied` again.
+//! 3. **The record step is discharged at a CLOSED set of production sites**
+//!    (-K DRAFT 3 §6.5: the record is its own step, after revocation). The
+//!    chain step only names the root ([`entity_protocol::IssuanceStep`],
+//!    `#[must_use]`); a site that verifies a chain rooted here and never calls
+//!    `discharge_record(` reads no record at all, and every row that presents
+//!    a recorded root stays green. DRAFT 2's lookups (`held: &|_| true`,
+//!    `marked: &|_| false`) are gone with the closures they spelled, and a
+//!    revert that brought one back is still refused here.
 //!
 //! ⚠ **What this does not see:** a mint site that records NOTHING and was never
 //! in `SITES`. `mint_site_authority.rs` enumerates every `CapabilityToken {`
@@ -130,7 +134,7 @@ fn root_trust_relaxes_the_record_check_at_exactly_one_site() {
     let found = count("Issuance::TheFramePeers");
     let mut want = BTreeMap::new();
     want.insert("core/peer/src/connection.rs".to_string(), 1usize);
-    // The definition itself: `Issuance::root_trust` and the `Debug` arm.
+    // The definition itself: `Issuance::owed` and the `Debug` arm.
     want.insert("core/protocol/src/verify.rs".to_string(), 2usize);
     assert_eq!(
         found, want,
@@ -141,28 +145,34 @@ fn root_trust_relaxes_the_record_check_at_exactly_one_site() {
 }
 
 #[test]
-fn no_production_code_holds_every_record_or_sees_no_marker() {
-    // Both spellings `rustfmt` can leave a `Records { .. }` field in, and the
-    // tuple form this variant had before DRAFT 2 (a revert would bring it back).
-    let found = count_any(&[
+fn the_record_step_is_discharged_at_a_closed_set_of_sites_after_revocation() {
+    let found = count("discharge_record(");
+    let mut want = BTreeMap::new();
+    // The wire dispatcher (after `PendingChecks::discharge`, in its own
+    // read-ahead).
+    want.insert("core/peer/src/connection.rs".to_string(), 1usize);
+    // `stored_capability_verifies`: a stored capability (a continuation's
+    // standing principal, a subscription re-armed at boot), after its
+    // revocation pass, in its own read-ahead. ONE statement for both roads.
+    want.insert("core/protocol/src/standing.rs".to_string(), 1usize);
+    // `verify_request_with_ctx`: validity, revocation, then the record.
+    want.insert("core/protocol/src/verify.rs".to_string(), 1usize);
+    assert_eq!(
+        found, want,
+        "-K DRAFT 3 §6.5: every road that verifies a chain rooted at this peer owes the \
+         record step, immediately after revocation. A new site: say which road and where \
+         its revocation step is. A vanished one: that road reads no record, and a root \
+         whose record was dropped is honoured there."
+    );
+    // DRAFT 2's lookups, spelled as skips — a revert would bring them back.
+    let skips = count_any(&[
         "held: &|_| true",
         "marked: &|_| false",
         "Records(&|_| true)",
     ]);
     assert!(
-        found.is_empty(),
-        "`held: &|_| true` is the record check switched off, and `marked: &|_| false` \
-         is DRAFT 2 §3.3's pin switched off, each spelled as a lookup; they belong in \
-         test fixtures only: {found:#?}"
-    );
-    // The scan sees the fixtures it excludes, or it is not matching the tree.
-    let fixtures = std::fs::read_to_string(
-        workspace_root().join("core/protocol/tests/rev7_order_and_codes.rs"),
-    )
-    .unwrap();
-    assert!(
-        fixtures.contains("held: &|_| true") && fixtures.contains("marked: &|_| false"),
-        "the needles no longer match the fixture spelling; re-take them"
+        skips.is_empty(),
+        "DRAFT 2's record lookup spelled as a skip is back in production: {skips:#?}"
     );
 }
 

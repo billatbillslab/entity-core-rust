@@ -112,6 +112,7 @@ fn make_caller_cap(grants: Vec<GrantEntry>, identity_hash: Hash) -> CapabilityTo
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     }
 }
 
@@ -167,6 +168,7 @@ fn build_ctx(
         is_external: false,
         reactive_trigger: false,
         session_peer_id: None,
+        admit_carried: None,
     }
 }
 
@@ -1847,6 +1849,7 @@ fn is_attenuated_accepts_a_nil_child_expiry_under_a_finite_parent() {
         expires_at: Some(1_000_000),
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let mut child = parent.clone();
     child.expires_at = None;
@@ -3661,6 +3664,60 @@ async fn step4_define_and_exclude_answer_a_bind_and_a_sweep_the_store_could_not_
         1,
         "the token stays bound, for the next sweep"
     );
+}
+
+/// ⛔ **-K Amendment 5: the marker is written BEFORE any index of the token is
+/// removed, and a marker that did not land leaves the token bound and
+/// uncounted** (`ROUTING-2026-11-21-r` SA-PY-137; go `-20-c` §3 item 1: *"a
+/// sweep never reports revoked when its marker write failed"*). The token's
+/// marker path refuses; `:exclude` answers `500 storage_error`, the token is
+/// still bound where the next sweep finds it, and no marker is held. The
+/// reverse order — unbind, then fail to mark — leaves a live token no index
+/// can find, which is K1's violation exactly. Control: the same exclude with
+/// the marker path readable revokes and unbinds.
+#[tokio::test]
+async fn k_am5_an_exclude_whose_marker_does_not_land_leaves_the_token_bound_and_uncounted() {
+    for refuse in [false, true] {
+        let (handler, cs, li, flaky, _, pid, identity_hash) = flaky_fixture();
+        let (alice, _, r) = assign_alice(&handler, &cs, &li, &pid, identity_hash).await;
+        assert_eq!(r.status, STATUS_OK, "fixture: assigned");
+        let prefix = format!("/{pid}/{}", prefix_role_derived_peer("admin", &alice));
+        let tokens: Vec<Hash> = li.list(&prefix).iter().map(|e| e.hash).collect();
+        assert_eq!(tokens.len(), 1, "fixture: one role-derived token");
+        let token = tokens[0];
+        if refuse {
+            flaky.arm(entity_hash::revocation_marker_path(&pid, &token));
+        }
+        let exclusion_path = format!("/{pid}/{}", path_role_exclusion("admin", &alice));
+        let r = handler
+            .handle(&build_ctx(
+                "exclude",
+                &exclusion_path,
+                empty_params(),
+                Some(wildcard_cap(identity_hash)),
+                &pid,
+                identity_hash,
+            ))
+            .await
+            .unwrap();
+        if refuse {
+            assert_eq!(
+                pair_of(&r),
+                (500, Some("storage_error".into())),
+                "a marker that did not land is the store's failure"
+            );
+            assert_eq!(
+                count_caps(&li, &cs, &prefix),
+                1,
+                "-K Am. 5: the token stays bound, for the next sweep"
+            );
+            assert!(!marked(&li, &pid, &token), "and nothing claims it revoked");
+        } else {
+            assert_eq!(r.status, STATUS_OK, "control: the exclude completes");
+            assert!(marked(&li, &pid, &token), "control: the token is marked");
+            assert_eq!(count_caps(&li, &cs, &prefix), 0, "control: and unbound");
+        }
+    }
 }
 
 /// ⛔ **Step 4 — the exclusion sweep hook's AWAITED form, on the real write

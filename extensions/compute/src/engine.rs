@@ -471,14 +471,17 @@ impl Installed {
         let token = grant.and_then(|e| entity_capability::CapabilityToken::from_entity(e).ok());
         match token {
             Some(token) => {
-                if let Some(expires_at) = token.expires_at {
-                    let now = web_time::SystemTime::now()
-                        .duration_since(web_time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    if now > expires_at {
-                        return None;
-                    }
+                // §5.5's one validity predicate, on the ms clock it is stated
+                // in. ⛔ This compared `expires_at` (ms) with the clock in
+                // SECONDS, so an expired grant never froze its subgraph.
+                if entity_capability::capability_validity(
+                    token.created_at,
+                    token.not_before,
+                    token.expires_at,
+                    &entity_capability::Clocks::now(),
+                ) == entity_capability::Validity::Expired
+                {
+                    return None;
                 }
                 Some(Some(token))
             }
@@ -903,6 +906,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         let grant_h = cs.put(grant.to_entity().unwrap()).unwrap();
 
@@ -1171,6 +1175,68 @@ mod tests {
         data_str(&decode_data(&e).unwrap(), "status").unwrap()
     }
 
+    /// ⛔ **An installation grant that has EXPIRED freezes the subgraph** (§7.2)
+    /// — judged by §5.5's validity predicate on the millisecond clock. The
+    /// check compared `expires_at` (ms) with the clock in SECONDS, so a grant
+    /// that expired an hour ago read as live for another five decades and
+    /// kept the subgraph evaluating. Control: a grant with no `expires_at`
+    /// stays active. Driven through a real `NotifyingLocationIndex` write.
+    #[tokio::test]
+    async fn an_expired_installation_grant_freezes_the_subgraph() {
+        use entity_store::WritePipeline;
+        for expired in [false, true] {
+            let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+            let index = Arc::new(entity_store::NotifyingLocationIndex::new(
+                Arc::new(MemoryLocationIndex::new()),
+                Arc::new(|_| {}),
+            ));
+            let now = entity_capability::wall_clock_ms();
+            let token = entity_capability::CapabilityToken {
+                minted_under: None,
+                grants: entity_capability::wildcard_handler_grant(),
+                granter: entity_capability::Granter::Single(Hash::compute("t", b"granter")),
+                grantee: Hash::compute("t", b"grantee"),
+                parent: None,
+                created_at: now - 7_200_000,
+                // An hour ago, in ms: past every skew allowance.
+                expires_at: expired.then_some(now - 3_600_000),
+                not_before: None,
+                delegation_caveats: None,
+                nonce: None,
+            };
+            let grant = cs.put(token.to_entity().unwrap()).unwrap();
+            let sg = install_over(&cs, index.as_ref(), grant);
+            let engine = Arc::new(ComputeEngine::new(
+                cs.clone(),
+                index.clone(),
+                TEST_PID.to_string(),
+                Hash::compute("test", b"identity"),
+            ));
+            engine.dependency_index.add(
+                &format!("/{}/app/data/x", TEST_PID),
+                DependencyEntry {
+                    expression_uri: "app/expr/1".into(),
+                    subgraph_path: "system/compute/processes/test1".into(),
+                },
+            );
+            index.register_hook(engine.clone());
+            let lit_h = cs.put(make_literal_int(42)).unwrap();
+            let cascade = index
+                .set_async(
+                    &format!("/{}/app/data/x", TEST_PID),
+                    lit_h,
+                    ExecutionContext::default(),
+                )
+                .await;
+            assert!(cascade.binding_committed);
+            assert_eq!(
+                status_of(&cs, index.as_ref(), &sg).await,
+                if expired { "frozen" } else { "active" },
+                "expired = {expired}: an expired installation grant evaluates nothing"
+            );
+        }
+    }
+
     /// ⛔ **An awaited write whose subgraph's installation grant is held and
     /// cannot be READ halts the cascade `(500, storage_error)` and does NOT
     /// freeze the subgraph** (step 4). Before: the failed read was *grant not
@@ -1198,6 +1264,7 @@ mod tests {
                     expires_at: None,
                     not_before: None,
                     delegation_caveats: None,
+                    nonce: None,
                 };
                 let h = cs.put(token.to_entity().unwrap()).unwrap();
                 cold.make_unreadable(h);
@@ -1279,6 +1346,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         let grant = cs.put(token.to_entity().unwrap()).unwrap();
         install_over(&cs, li.as_ref(), grant);
@@ -1392,6 +1460,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         let grant = cs.put(token.to_entity().unwrap()).unwrap();
         let meta = put(

@@ -8,6 +8,7 @@
 pub mod cursor;
 pub mod index;
 pub mod indexing;
+mod pending;
 #[cfg(feature = "sqlite")]
 pub mod sqlite_index;
 pub mod walker;
@@ -34,7 +35,7 @@ const MAX_QUERY_LIMIT: u64 = 10_000;
 
 // Re-exports
 pub use index::{QueryIndexStore, QueryIndexes};
-pub use indexing::{QueryIndexHook, QUERY_INDEX_CONSUMER};
+pub use indexing::{rebuild, QueryIndexHook, QUERY_INDEX_CONSUMER};
 #[cfg(feature = "sqlite")]
 pub use sqlite_index::SqliteQueryIndexes;
 
@@ -933,6 +934,7 @@ mod tests {
             is_external: false,
             reactive_trigger: false,
             session_peer_id: None,
+            admit_carried: None,
         }
     }
 
@@ -1357,6 +1359,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
 
         // Query for exact type "app/user" — allowed by type_scope
@@ -1428,6 +1431,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         });
         ctx.included.insert(granter_hash, granter_entity);
         // §6.8 row 1's PRINCIPAL is the caller's verified capability, which is
@@ -1446,6 +1450,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         ctx.principal_capability = ctx.caller_capability.clone();
         ctx.serve_bound = Some(entity_capability::ServeBound::for_handler(None, &own));
@@ -2026,7 +2031,7 @@ mod sqlite_handler_tests {
         let content_store: Arc<dyn ContentStore> = Arc::new(store.content_store());
         let location_index: Arc<dyn LocationIndex> = Arc::new(store.location_index());
         let indexes: Arc<dyn QueryIndexStore> =
-            Arc::new(crate::sqlite_index::SqliteQueryIndexes::new(store.connection()).unwrap());
+            Arc::new(crate::sqlite_index::SqliteQueryIndexes::new(&store).unwrap());
         let handler = QueryHandler::new(
             indexes.clone(),
             content_store.clone(),
@@ -2082,6 +2087,7 @@ mod sqlite_handler_tests {
             is_external: false,
             reactive_trigger: false,
             session_peer_id: None,
+            admit_carried: None,
         }
     }
 

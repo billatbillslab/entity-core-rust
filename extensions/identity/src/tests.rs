@@ -621,6 +621,7 @@ fn build_ctx_with_grants(
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let broad = token(grants);
     let mut ctx = build_ctx(handler, operation, resource, params_data);
@@ -697,6 +698,7 @@ fn build_ctx(
         is_external: false,
         reactive_trigger: false,
         session_peer_id: None,
+        admit_carried: None,
     }
 }
 
@@ -1203,6 +1205,7 @@ async fn s15_controller_grants_beyond_the_callers_capability_is_refused() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     arm_principal(&mut ctx, &narrow);
 
@@ -5627,6 +5630,7 @@ async fn s76_a_callers_record_carries_the_link_and_a_revoked_one_mints_nothing()
         expires_at: Some(deadline),
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let mut ctx = build_ctx_as_caller(&h, &handler, "configure", Some(&pc_path), params);
     arm_principal(&mut ctx, &presented);
@@ -5790,6 +5794,7 @@ fn s76_presented(h: &Harness, expires_at: Option<u64>) -> entity_capability::Cap
         expires_at,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     }
 }
 
@@ -6873,6 +6878,7 @@ async fn x12_configure_reads_the_presented_capability_in_its_granters_frame() {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         ctx.included.insert(x_entity.content_hash, x_entity);
         arm_principal(&mut ctx, &presented);

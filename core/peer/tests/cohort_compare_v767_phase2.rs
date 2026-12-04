@@ -132,6 +132,7 @@ fn build_root_cap(granter_home: &Hash, grantee_home: &Hash, active_format: u8) -
         expires_at: Some(0),
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let entity = token
         .to_entity_with_format(active_format)

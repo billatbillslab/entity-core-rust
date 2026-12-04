@@ -119,43 +119,33 @@ pub struct LocalPeer<'a> {
     /// store in hand (an install-time creator check, a unit fixture building its
     /// own map). The dispatcher, which has one, supplies it.
     pub signature_for: Option<&'a SignatureFromPointer<'a>>,
-    /// ⛔ **-K §5.5: whose issuance record root trust reads** (post-`0.8.3.33`
-    /// DRAFT 1). Required at construction, never defaulted: a record check
-    /// that a constructor could omit is a root-trust step that is both
-    /// representable-as-absent and invisible (`hello.timestamp`).
-    pub issued: Issuance<'a>,
+    /// ⛔ **-K §5.5: whether root trust owes this peer's issuance record**
+    /// (post-`0.8.3.33`). Required at construction, never defaulted: a record
+    /// check that a constructor could omit is a root-trust step that is both
+    /// representable-as-absent and invisible (`hello.timestamp`). The record
+    /// itself is read later, as its own step ([`IssuanceStep`]).
+    pub issued: Issuance,
 }
-
-/// `root content hash → does this peer hold its issuance record`.
-pub type IssuanceLookup<'a> = dyn Fn(&Hash) -> bool + Send + Sync + 'a;
-
-/// `link content hash → does this peer hold a revocation marker for it` —
-/// §5.1 `marker_exists`, supplied as [`RevocationView::marker_exists`] so the
-/// marker read keeps its one statement.
-pub type MarkerLookup<'a> = dyn Fn(&Hash) -> bool + Send + Sync + 'a;
 
 /// ⛔ **Whose issuance record a chain's root is checked against** (-K §5.5).
 ///
-/// > *"…and the local peer holds its issuance record of the root (§5.1). With
-/// > no record, the chain is refused `403 capability_denied`. … Where root
-/// > trust is relaxed (the presented-authority arm, §1.4), the record check is
-/// > relaxed with it: it is the issuer's, made where the chain is checked
-/// > against the issuer."*
-#[derive(Clone, Copy)]
-pub enum Issuance<'a> {
-    /// The frame peer IS this peer: a root it signed verifies only while
-    /// `held` answers `true` for the root's content hash.
-    ///
-    /// ⛔ **`marked` is how a missing record yields to a marker** (-K DRAFT 2
-    /// §3.3): *"A root with a marker answers `capability_revoked`, whether or
-    /// not its record is held."* The record check sits in the chain step,
-    /// which §6.5 runs before revocation, so without it a revoked root whose
-    /// record was dropped answers `capability_denied`. Measured by go's
-    /// `authz.authz_revoked_record_dropped_still_revoked`.
-    Records {
-        held: &'a IssuanceLookup<'a>,
-        marked: &'a MarkerLookup<'a>,
-    },
+/// > *"A root the local peer signed is honored only while the local peer holds
+/// > its issuance record of it (§5.1). The record is checked as its own step,
+/// > after revocation of every link (§6.5): with no record, `403
+/// > capability_denied`. … Where root trust is relaxed (the presented-authority
+/// > arm, §1.4), the check of the record is relaxed with it."*
+///
+/// ⛔ **The record is NOT read at the chain step** (-K DRAFT 3 §3.3; keystone
+/// F277–F279). The chain step only names the root whose record is owed — an
+/// [`IssuanceStep`] — and the caller discharges it after validity and
+/// revocation, so no earlier step's code depends on record state, and a record
+/// read that fails is never seen by a request an earlier step refuses
+/// (Amendment 5). DRAFT 2's `marked` pin is deleted with the reason it existed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Issuance {
+    /// The frame peer IS this peer: a root it signed (single-sig, or a
+    /// multi-granter it co-signed) owes this peer's record, as its own step.
+    Records,
     /// The frame peer is ANOTHER peer — the presented-authority arm (§1.4
     /// PD-2, narrowed by `-I`), which verifies a credential the target minted
     /// in the target's frame. The record is the target's, and the target
@@ -163,27 +153,54 @@ pub enum Issuance<'a> {
     TheFramePeers,
 }
 
-impl Issuance<'_> {
-    /// -K §5.5's record step of root trust, over the whole presented `chain`
-    /// (leaf to root) — ⭐ **the one statement of the DRAFT 2 pin**: no
-    /// record is `NoIssuanceRecord` (`403 capability_denied`) **unless a link
-    /// of the chain carries a held marker**, which is `CapabilityRevoked`
-    /// (`403 capability_revoked`).
-    fn root_trust(
-        &self,
-        root: &Hash,
-        chain: &[(Entity, CapabilityChainFields)],
-    ) -> Result<(), ProtocolError> {
+impl Issuance {
+    /// The record step a root rooted in this frame owes: `root` under
+    /// `Records`, nothing under `TheFramePeers`.
+    fn owed(self, root: Hash) -> IssuanceStep {
         match self {
-            Issuance::TheFramePeers => Ok(()),
-            Issuance::Records { held, .. } if held(root) => Ok(()),
-            Issuance::Records { marked, .. } => {
-                if chain.iter().any(|(link, _)| marked(&link.content_hash)) {
-                    Err(ProtocolError::CapabilityRevoked)
-                } else {
-                    Err(ProtocolError::NoIssuanceRecord)
-                }
+            Issuance::Records => IssuanceStep { root: Some(root) },
+            Issuance::TheFramePeers => IssuanceStep { root: None },
+        }
+    }
+}
+
+/// ⛔ **-K §6.5's issuance-record step, owed by a verified chain and run AFTER
+/// revocation of every link `[MUST]`** (DRAFT 3).
+///
+/// The pinned order: *"… → revocation of every link (`403 capability_revoked`)
+/// → **the issuance record** (`403 capability_denied`) → the handler's grant"*.
+/// A chain step that verified a root this peer signed returns one of these
+/// naming the root; [`Self::discharge_record`] reads the record. ⚠ **Dropping
+/// one is the record check switched off** — the type is `#[must_use]`, and the
+/// production sites that discharge it are a closed set
+/// (`core/handler/tests/issuance_record_sites.rs`).
+#[must_use = "an IssuanceStep that is never discharged means the root's issuance record was \
+              never checked: discharge it AFTER validity and revocation (-K DRAFT 3 §6.5)"]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IssuanceStep {
+    root: Option<Hash>,
+}
+
+impl IssuanceStep {
+    /// The root whose record this step reads, or `None` where root trust is
+    /// relaxed (the presented-authority arm) and no record is owed here.
+    pub fn root(&self) -> Option<Hash> {
+        self.root
+    }
+
+    /// Read the record (§5.5 `holds_issuance_record`, through
+    /// [`RevocationView::holds_issuance_record`]): none is
+    /// [`ProtocolError::NoIssuanceRecord`] (`403 capability_denied`). Call it
+    /// **after** validity and revocation have answered.
+    pub fn discharge_record<V: RevocationView + ?Sized>(
+        self,
+        view: &V,
+    ) -> Result<(), ProtocolError> {
+        match self.root {
+            Some(root) if !view.holds_issuance_record(&root) => {
+                Err(ProtocolError::NoIssuanceRecord)
             }
+            _ => Ok(()),
         }
     }
 }
@@ -205,7 +222,7 @@ impl std::fmt::Debug for LocalPeer<'_> {
             .field(
                 "issued",
                 &match self.issued {
-                    Issuance::Records { .. } => "records",
+                    Issuance::Records => "records",
                     Issuance::TheFramePeers => "the frame peer's",
                 },
             )
@@ -214,7 +231,7 @@ impl std::fmt::Debug for LocalPeer<'_> {
 }
 
 impl<'a> LocalPeer<'a> {
-    pub fn new(peer_id: &'a str, identity: Hash, issued: Issuance<'a>) -> Self {
+    pub fn new(peer_id: &'a str, identity: Hash, issued: Issuance) -> Self {
         Self {
             peer_id,
             identity,
@@ -235,12 +252,17 @@ impl<'a> LocalPeer<'a> {
 ///
 /// Checks: content hash, signature, author identity, capability chain.
 /// Does NOT check permission (that requires handler resolution first).
+///
+/// ⚠ **The chain step alone**: validity, revocation and -K's issuance record
+/// all follow scope in §6.5's order, so none of them runs here. A caller that
+/// wants them wants [`verify_request_with_ctx`] (no scope step) or
+/// [`verify_request_staged`] (a dispatcher with one).
 #[tracing::instrument(level = "debug", skip_all, fields(included = envelope.included.len()))]
 pub fn verify_request(
     envelope: &Envelope,
     local: &LocalPeer<'_>,
 ) -> Result<VerifiedRequest, ProtocolError> {
-    verify_request_judging(envelope, local, None)
+    verify_request_judging(envelope, local, None).map(|(verified, _chain_only)| verified)
 }
 
 /// [`verify_request`] with the author's-deadline step at §5.2's position
@@ -250,7 +272,7 @@ pub fn verify_request_judging(
     envelope: &Envelope,
     local: &LocalPeer<'_>,
     deadline: Option<&entity_capability::Clocks>,
-) -> Result<VerifiedRequest, ProtocolError> {
+) -> Result<(VerifiedRequest, IssuanceStep), ProtocolError> {
     let execute = &envelope.root;
 
     // 1. V7 §1.2 v7.66 format-code dispatch precedes hash validation.
@@ -522,17 +544,20 @@ pub fn verify_request_judging(
     // verdict** and discharged by the dispatcher after `check_permission` —
     // see [`PendingChecks`], and see `verify_request_with_ctx` for the
     // composition a caller with no scope step wants.
-    verify_capability_chain_structure(&capability_hash, &envelope.included, local)
+    let record = verify_capability_chain_structure(&capability_hash, &envelope.included, local)
         .map_err(normalize)?;
 
-    Ok(VerifiedRequest {
-        author_hash,
-        capability_hash,
-        capability: cap_token,
-        request_id: execute_data.request_id,
-        uri: execute_data.uri,
-        operation: execute_data.operation,
-    })
+    Ok((
+        VerifiedRequest {
+            author_hash,
+            capability_hash,
+            capability: cap_token,
+            request_id: execute_data.request_id,
+            uri: execute_data.uri,
+            operation: execute_data.operation,
+        },
+        record,
+    ))
 }
 
 /// ⛔ **§5.2's steps 3 and 4, held back until scope has answered `[MUST]`**
@@ -554,17 +579,27 @@ pub fn verify_request_judging(
 pub struct PendingChecks {
     capability_hash: Hash,
     validity: entity_capability::Validity,
+    record: IssuanceStep,
 }
 
 impl PendingChecks {
     /// Step 3 (validity, S-8's predicate) then step 4 (revocation of every link
     /// and key). Call **after** the scope check.
-    pub fn discharge<V: RevocationView + ?Sized>(self, view: &V) -> Result<(), ProtocolError> {
+    ///
+    /// ⛔ **Returns the issuance-record step, which comes next** (-K DRAFT 3
+    /// §6.5) and is discharged by the caller — through its own read where the
+    /// reads are the caller's, so a record read that fails is never seen by a
+    /// request validity or revocation refused (Amendment 5: *"a step never
+    /// reached reads nothing"*).
+    pub fn discharge<V: RevocationView + ?Sized>(
+        self,
+        view: &V,
+    ) -> Result<IssuanceStep, ProtocolError> {
         validity_error(self.validity)?;
         if is_revoked(&self.capability_hash, view) {
             return Err(ProtocolError::CapabilityRevoked);
         }
-        Ok(())
+        Ok(self.record)
     }
 
     /// The validity verdict alone, for a caller that holds no revocation view.
@@ -706,7 +741,7 @@ pub fn verify_request_with_ctx<V: RevocationView + ?Sized>(
     view: &V,
 ) -> Result<VerifiedRequest, ProtocolError> {
     let (verified, pending) = verify_request_staged(envelope, ctx)?;
-    pending.discharge(view)?;
+    pending.discharge(view)?.discharge_record(view)?;
     Ok(verified)
 }
 
@@ -728,7 +763,8 @@ pub fn verify_request_staged(
     envelope: &Envelope,
     ctx: &VerifyContext<'_>,
 ) -> Result<(VerifiedRequest, PendingChecks), ProtocolError> {
-    let verified = verify_request_judging(envelope, &ctx.local, ctx.author_deadline.as_ref())?;
+    let (verified, record) =
+        verify_request_judging(envelope, &ctx.local, ctx.author_deadline.as_ref())?;
     let capability_hash = verified.capability_hash;
     let validity = chain_validity(&capability_hash, &envelope.included);
     Ok((
@@ -736,6 +772,7 @@ pub fn verify_request_staged(
         PendingChecks {
             capability_hash,
             validity,
+            record,
         },
     ))
 }
@@ -1087,6 +1124,16 @@ pub trait RevocationView {
     fn marker_exists_durable(&self, link: &Hash) -> bool {
         self.locate(&revocation_marker_path(self.local_peer_id(), link))
             .is_some()
+    }
+
+    /// -K §5.5 `holds_issuance_record` — **does this peer hold its record of
+    /// root `h`**, read through this view's [`Self::locate`]. The predicate's
+    /// one statement is `entity_handler::holds_issuance_record_via`; this is
+    /// the read the dispatcher's record step ([`IssuanceStep`]) makes, after
+    /// revocation. ⚠ **Do not override it**: a second copy of the predicate
+    /// is a rule with a hole.
+    fn holds_issuance_record(&self, root: &Hash) -> bool {
+        entity_handler::holds_issuance_record_via(self.local_peer_id(), root, |p| self.locate(p))
     }
 
     // ⛔ **`withdrawn` is DELETED with withdrawals** (revision 12).
@@ -1495,14 +1542,18 @@ pub fn verify_capability_chain(
     capability_hash: &Hash,
     included: &BTreeMap<Hash, Entity>,
     local: &LocalPeer<'_>,
-) -> Result<(), ProtocolError> {
-    verify_capability_chain_structure(capability_hash, included, local)?;
+) -> Result<IssuanceStep, ProtocolError> {
+    let record = verify_capability_chain_structure(capability_hash, included, local)?;
     // ⚠ **Structure THEN validity, and this composition is for callers with no
     // scope step of their own** (an outbound credential check, a creator-
     // authority check). The *dispatch* path must not use it: rev 7 G-1 puts
     // **scope** between these two, and the dispatcher gets the two halves
     // separately so it can. See [`PendingChecks`].
-    validity_error(chain_validity(capability_hash, included))
+    //
+    // ⛔ **The record step is returned, not run** (-K DRAFT 3): it follows
+    // revocation, which this composition does not check.
+    validity_error(chain_validity(capability_hash, included))?;
+    Ok(record)
 }
 
 /// The chain's **structure** — step 1 of rev 7 G-1's order: signatures,
@@ -1512,8 +1563,11 @@ pub fn verify_capability_chain_structure(
     capability_hash: &Hash,
     included: &BTreeMap<Hash, Entity>,
     local: &LocalPeer<'_>,
-) -> Result<(), ProtocolError> {
+) -> Result<IssuanceStep, ProtocolError> {
     let local_peer_id = local.peer_id;
+    // -K DRAFT 3: the root's record step, owed once root trust has named a
+    // root this peer signed. Nothing is owed until it does.
+    let mut record = IssuanceStep { root: None };
     // 0. ⛔ The map this function is handed must be **content-addressed**, and
     //    that is a precondition of every line below rather than a nicety: the
     //    chain walk resolves `granter`, `grantee` and `parent` by KEY, so an
@@ -1938,9 +1992,9 @@ pub fn verify_capability_chain_structure(
                     if granter_peer_id != local_peer_id {
                         return Err(ProtocolError::NotLocalPeer);
                     }
-                    // -K §5.5: and the local peer holds its issuance record
-                    // (or, lacking it, a marker answers — DRAFT 2 §3.3).
-                    local.issued.root_trust(&current_hash, &chain)?;
+                    // -K §5.5: and the local peer's issuance record is owed —
+                    // read as its own step, after revocation (DRAFT 3 §3.3).
+                    record = local.issued.owed(current_hash);
                 }
             }
 
@@ -2110,15 +2164,16 @@ pub fn verify_capability_chain_structure(
                     return Err(ProtocolError::NotLocalPeer);
                 }
                 // -K §5.5: *"For a multi-sig root, the local peer holds its
-                // record of having signed it."*
-                local.issued.root_trust(&current_hash, &chain)?;
+                // record of having signed it"* — owed, and read as its own
+                // step after revocation (DRAFT 3 §3.3).
+                record = local.issued.owed(current_hash);
                 // Multi-sig is root-only (M3) — no chain-linkage check at this
                 // position.
             }
         }
     }
 
-    Ok(())
+    Ok(record)
 }
 
 // ---------------------------------------------------------------------------

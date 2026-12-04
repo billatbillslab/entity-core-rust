@@ -1486,6 +1486,17 @@ single-peer harness"*. It now asserts `remote_empty`, which only a dispatched `f
 `bindings/sdk` `a_two_peer_pull_over_an_explicit_dial_merges_the_remotes_records`, red with either
 the call or `internal_scope` reverted.
 
+**The fifth shape, 2026-11-21 (go `-20-f` §4 / SA-PY-136, found by reading another seat's fix against our
+tree) — RESTART is a road.** `subscribe` checks that the caller's capability grants `subscribe` over the
+pattern, and that a payload needs `get`. `SubscriptionEngine::load_async` re-arms every stored record that
+decodes and checks neither, and the delivery decision (`decide`) checks only that the `deliver_token` is
+held and unexpired. **So a record planted by `tree:put` under `system/subscription/` is armed at the next
+boot.** No row restarts a peer over a record that `subscribe` did not write, so every row was green.
+**Add to the list of roads: re-arming from the store at boot.** Every check made when a record is
+*accepted* has to be made again when it is *loaded*, or the store becomes a way round the check.
+**Enforcement owed:** a row that plants the record by `put`, restarts, and asserts that nothing is
+delivered (with the mutation red). It is built with the fix, which is first in our `-21-a` §3 order.
+
 ## A pass that judges each statement ONCE, in bind order, lets one statement's side effect go stale under another's verdict
 
 - ⛔ **Judging once in order makes the verdict a function of the order whenever accepting one
@@ -1698,3 +1709,95 @@ large depth. **Rule:** when a control fails, fix the fixture before reading the 
 measured nothing. Instance: `core/tree`'s
 `a_put_with_expected_hash_refused_before_the_write_answers_the_refusals_pair`, whose subject is a SAME-STATUS split
 (`409 hash_mismatch` vs `409 cascade_depth_exceeded`) that only the pair sees.
+
+## A refusal row passes VACUOUSLY when an earlier step refuses for another reason (2026-11-21, -L TREE half)
+
+**Mechanism.** `a_diff_of_a_rebuilt_snapshot_lists_nothing_the_caller_did_not_supply` asserted *"no 200 listing
+X, and `502 incomplete_walk`"*. With the fix reverted (admission off), it stayed green. The walk started at the
+baseline, and the empty baseline's root node was carried by no one, so the walk missed there, before it ever
+reached the private trie. The refusal was real, but it came from the wrong step. The row measured the fixture.
+
+**Rule.** Carry everything except the thing under test, whole: the baseline snapshot and its node, the leaves the
+row is not about. Then require the row to go red under the mutation that removes the fix. ⭐ **The L2 instrument
+that worked:** to show that *held, not admitted* answers byte-identically to *not held*, drive the same request
+context against a SECOND fresh peer that does not hold the hash, and compare `(status, result.content_hash)`.
+Nothing else differs between the two, which a hand-built "not held" hash cannot promise.
+
+**Enforcement:** the row now carries the baseline whole, and its admission-off mutation run is recorded in the
+commit message.
+
+## ⚠ The site gates read a crate's `src/` as production unless the test code is where they look for it
+
+**Symptom:** `issuance_record_sites.rs` (or another `*_sites.rs` scanner) fails with a new site in a file that only
+holds test fixtures. **Cause:** the scanners skip a `tests/` directory, a file named exactly `tests.rs`, and
+everything after a file's first `#[cfg(test)]` — and nothing else. A test module declared `#[cfg(test)] mod
+foo_tests;` keeps its gate in the PARENT file, so `foo_tests.rs` has no `#[cfg(test)]` of its own and is counted.
+**Remedy:** put it under `src/tests/` (`#[cfg(test)] #[path = "tests/foo.rs"] mod foo_tests;`), as
+`extensions/subscription/src/tests/reload.rs` is. Do not add the fixture to `SITES`: a pinned test site is a
+production count that lies. (2026-11-21.)
+⛔ **And declare that module at the END of the parent file, beside its other `#[cfg(test)]` block.** Declared at
+the top (as first merged, 2026-11-21), its `#[cfg(test)]` became the file's FIRST, and every `*_sites` scanner
+stopped there — blind to all of `subscription/src/lib.rs`'s production code, while still passing. Only
+`subtree_matcher_sites`'s pinned positive control (`scope_includes`'s trailing `*`) noticed, and only after a
+merge. **A scanner keyed on "first `#[cfg(test)]`" is a gate a one-line edit switches off.**
+
+## ⚠ A read-ahead over an in-memory index cannot see a batched read — the mutation stays green
+
+*(2026-11-21, -K Amendment 5, candidate: bit us once.)* `entity_store::read_ahead` answers a
+`locate` at once when the index's future is ready, and batches only what pended. Every memory
+double is ready at once, so **an ordering defect between two reads in one pass is invisible**: the
+first read's answer is in hand before the second is asked for, in either order. Measured: folding
+the -K record step into the revocation pass (record read batched with the markers) left
+`a_revoked_token_whose_record_cannot_be_read_answers_revoked` green until the index pended.
+**Instrument:** `UnreadableUnder::set_lookups_wait(true)` — every `lookup` pends once, as a disk
+read does. Use it on any row about *a step never reached reads nothing*, then require the mutation
+to move. Rows on IndexedDB/OPFS/SQLite stores would see it for free; the memory rows do not.
+
+## ⛔ A carried request filed in the mailbox reads `200` to every row that asserts the receive (2026-11-21, carried admission)
+
+**Symptom:** a peer that "receives" relayed or carried requests answers every deposit `200` and every row
+reading the `receive`'s status is green — while nothing ever runs. That was this tree until 2026-11-21: the
+inbox filed a `system/inbox/carried` under its `request_id`. go's `relay_destination_grant` saw it because it
+asserts the carried `tree:put`'s **binding**. **Rule:** a carried-admission row asserts what only the
+EXECUTED inner request produces (its binding), or for a step-5 refusal the one `system/inbox/delivery` at its
+`deliver_to` carrying the pair — never the deposit's status alone. And the 403 row (a relay holding no
+`receive`) runs **behind its own control**: a 403 from a destination that refuses every deposit proves nothing.
+
+Gate: `core/peer/tests/carried_admission_at_the_destination.rs` (11 rows) and the two relay rows in
+`core/peer/src/lib.rs` (`test_relay_terminal_raw_frame_delivery`, `test_relay_source_route_three_hop`, right
+side up again). **Mutations executed, text asserted found, measured:**
+
+| mutation | rows that reddened |
+|---|---|
+| the `is_carried` branch removed (the old mailbox) | all 11, and both relay rows |
+| step 1 signatures not checked | wrapper-not-signed (c), forged-and-expired (k) |
+| step 1 `audience` not checked | (d) only — the dispatcher's own audience gate then refuses at step 5 and the depositor sees `202` |
+| step 1 `deliver_to` not required | (g) — the request then runs synchronously and binds |
+| step 2 deadline / horizon not checked | (e) / (f) |
+| step 3 record not checked (`set` for `compare_and_create`) | (a)'s replay half |
+| step 5 refusal not delivered | (h), (i), (j) |
+| the dispatcher's carried structure step returning `None` | (i) |
+| the forwarder ignoring the declared inbox / the handler resolving none / the relay grant lacking `receive` | both relay rows |
+
+⚠ **Not run, and why:** an ORDER mutation (step 2 before step 1) — row (k) fails two steps and reddens under
+"signatures not checked", which is the same observation; a mutation swapping the two blocks was not built.
+
+## `dispatch_raw(request_id, frame)` demuxes on the id you PASS, so a mismatch is a hang, not an error (2026-11-21)
+
+**Symptom:** every row times out with *"every EXECUTE is answered: Elapsed"* — which reads as the peer
+dropping frames. **Cause:** the test passed `"deposit-{row}"` to `dispatch_raw` while the envelope carried
+`"deposit-{row}-{now}"`; the response arrived and was never matched. **Rule:** compute the `request_id` once
+and pass the same value to the builder and to `dispatch_raw`.
+
+## ⛔ "Built" checked against a counterpart's INSTRUMENT covers only the rows it has (2026-11-21)
+
+**What happened:** our `-21-b` told go and arch that release item 2 ("-L first pass") was built, because go's hole
+register went 1 → 8 HOLD and every `revision` row passed. go had built -L at **six** handlers. We had built two
+(CONTENT, TREE). The REVISION half, go's `223f6f15` with its nine version rows, has **no row in either instrument**,
+so the register and the validator were green over an open confidentiality hole. It was caught only by reading
+go's next packet, which listed what it built by commit. Corrected in our `-21-c`.
+**Rule:** a completion claim names the counterpart's **build list** (commit by commit), not its row list. Before
+saying an item is built, list the sites the counterpart's packet names for it and point at ours for each one. An
+instrument going green says only that the rows it has now pass; that is the ratified *a gate is only as wide as
+the shapes in it*, applied to a status claim instead of a gate. **Enforcement:** none mechanical. The check is the
+per-site list in the packet. A tracker row that says "built" cites one commit per counterpart site.

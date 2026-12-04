@@ -16,9 +16,15 @@
 //!   `root_hash` and `ingested_count`. Entity mode stores the single
 //!   `entity` and returns its hash.
 //!
-//! The handler is type-agnostic — `get` returns any entity in the store
-//! (blob, chunk, capability token, type def, …); §6 explicitly states
-//! it's not a blob-only handler.
+//! The handler is type-agnostic — `get` returns any entity type (blob,
+//! chunk, capability token, type def, …); §6 explicitly states it's not a
+//! blob-only handler.
+//!
+//! ⛔ **But `get` serves only what the NAMESPACE binds, and only to a
+//! principal that may `get` the leaf** (core `-L` L1–L3; A-67 DRAFT 3's
+//! CONTENT §6.2 row; `-L` Amendment 5 item 3). Holding a hash is not a read
+//! grant: the store holds entities for every principal at once. See
+//! `SystemContentHandler::admit_leaf`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -146,13 +152,17 @@ impl SystemContentHandler {
         // (0.8.2.20). The presence gate this replaces had no arity check at
         // all, so `targets:[A,B]` silently used the first and a lone pattern
         // target was accepted as a namespace.
-        if let Err(e) = entity_handler::require_single_resource_path(
+        //
+        // The selected path is the namespace: `get`'s ANCHOR (core `-L`
+        // Amendment 1), and every requested hash is admitted against it.
+        let namespace_uri = match entity_handler::require_single_resource_path(
             ctx.resource_target.as_ref(),
             &self.local_peer_id,
             "system/content:get (the namespace path)",
         ) {
-            return e;
-        }
+            Ok(p) => p,
+            Err(e) => return e,
+        };
         let params: Value = match ciborium::from_reader(ctx.params.data.as_slice()) {
             Ok(v) => v,
             Err(e) => return bad_request("invalid_params", &format!("cbor: {}", e)),
@@ -206,10 +216,32 @@ impl SystemContentHandler {
                 continue;
             }
 
+            // ⛔ **Admission BEFORE the store and before the miss-hook** (core
+            // `-L` L1–L3, Amendment 4; arch `ROUTING-2026-11-21-l` §1). A
+            // refused leaf answers exactly as a hash not held — `missing`,
+            // nothing included — at THIS step, so it never reaches the
+            // substitute chain: a refused request causes no outbound work.
+            // An unbound hash never reads the store (holding admits nothing),
+            // and so is answered as an unheld one is, miss-hook included.
+            let bound = match self.admit_leaf(ctx, &namespace_uri, &h).await {
+                Ok(Admission::Refused) => {
+                    missing.push(h);
+                    continue;
+                }
+                Ok(Admission::Unbound) => false,
+                Ok(Admission::Bound) => true,
+                Err(refused) => return refused,
+            };
+
             // The header first: a body that will not fit the frame is routed
             // to `missing` without being read, which matters when reading it
             // is a disk read (a large body kept cold, DESIGN-2026-11-15-b).
-            let held = match self.content_store.header(&h) {
+            let header = if bound {
+                self.content_store.header(&h)
+            } else {
+                None
+            };
+            let held = match header {
                 Some(header) => {
                     let next = used.saturating_add(header_entry_cost(&header));
                     if next > budget && !included.is_empty() {
@@ -265,6 +297,65 @@ impl SystemContentHandler {
             Err(e) => return bad_request("encode_failed", &e.to_string()),
         };
         HandlerResult::ok_with_included(result, included)
+    }
+
+    /// ⛔ **Is `h` admitted for this request under `namespace_uri`?** (core
+    /// `-L` L1–L3; A-67 DRAFT 3 §3's CONTENT §6.2 row; `-L` Amendment 5 item 3.)
+    ///
+    /// 1. **Row 1 — a principal is present** (and this is not a peer-root
+    ///    dispatch): `get` of the leaf `{namespace}/{hex(H)}` must pass
+    ///    `check_caller_path` **in `system/content`'s frame** — the principal's
+    ///    capability AND this handler's serve bound (`max_scope`). A tree-frame
+    ///    reading would erase CONTENT §6.4.3's probe-by-hash row (Amendment 5
+    ///    item 3). Refused → [`Admission::Refused`], decided from the grant
+    ///    alone, **before** anything is read, so neither the answer nor the
+    ///    outbound work depends on what this peer holds or binds.
+    /// 2. **The namespace binds it**: `{namespace}/{hex(H)} → H`, written by
+    ///    `ingest` (§6.4.2). Anything else is [`Admission::Unbound`] — the
+    ///    namespace does not contain it, however the store came to hold it (L3).
+    ///
+    /// ⚠ **No principal is §6.8 row 2** (a deputy's own work, already bounded
+    /// by §5.2 at its sub-dispatch seam), which `-L` does not judge — *"a peer's
+    /// own act … is not judged by it"* — and a peer-root dispatch takes no
+    /// Level-2 check (§6.8 row 3). Both still need the binding: that is the
+    /// namespace-scoped topology (§6.4.1–§6.4.2), not the caller rule.
+    ///
+    /// ⛔ **A binding that cannot be read is not an absent one** (A-17f-3):
+    /// `Err` answers the refusal's own pair (`500 storage_error`).
+    async fn admit_leaf(
+        &self,
+        ctx: &HandlerContext,
+        namespace_uri: &str,
+        h: &Hash,
+    ) -> Result<Admission, HandlerResult> {
+        let leaf = namespace_leaf(namespace_uri, h);
+        if !ctx.peer_root && ctx.principal_capability.is_some() {
+            if let Err(refusal) =
+                ctx.check_caller_path("get", &leaf, CONTENT_FRAME, &self.local_peer_id)
+            {
+                // The operator may know why; the caller is answered as for a
+                // hash not held.
+                tracing::debug!(
+                    request_id = %ctx.request_id,
+                    leaf = %leaf,
+                    refusal = ?refusal,
+                    "content get: a leaf the principal may not get is answered as not held (-L L2)"
+                );
+                return Ok(Admission::Refused);
+            }
+        }
+        let Some(index) = self.pipeline.as_ref() else {
+            // No index wired: no namespace binds anything here.
+            return Ok(Admission::Unbound);
+        };
+        match index.lookup(&leaf).await {
+            Ok(Some(bound)) if bound == *h => Ok(Admission::Bound),
+            Ok(_) => Ok(Admission::Unbound),
+            Err(e) => Err(entity_handler::store_refusal_result(
+                &e,
+                "content get: the namespace binding could not be read",
+            )),
+        }
     }
 
     /// Offer a local-store miss to the substitute-source hook.
@@ -404,7 +495,7 @@ impl SystemContentHandler {
         namespace_uri: &str,
         h: &Hash,
     ) -> Option<HandlerResult> {
-        let path = format!("{}/{}", namespace_uri, hex_encode_hash(h));
+        let path = namespace_leaf(namespace_uri, h);
         if let Some(ref pipeline) = self.pipeline {
             let cascade = pipeline.set_async(&path, *h, EmitContext::default()).await;
             return entity_handler::write_refusal_result(
@@ -583,6 +674,29 @@ impl Handler for SystemContentHandler {
             &["get", "put", "ingest"],
         ))
     }
+}
+
+/// The frame `get`'s per-leaf check is read in (core §6.3's frame rule:
+/// *"`EXTENSION-CONTENT`'s `get` passes `system/content`"*).
+const CONTENT_FRAME: &str = "system/content";
+
+/// What `SystemContentHandler::admit_leaf` decided for one requested hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    /// The principal may not `get` the leaf: answered as not held, and the
+    /// miss-hook is NOT offered it (core `-L` Amendment 4).
+    Refused,
+    /// The namespace does not bind it: the store is not read for it.
+    Unbound,
+    /// Bound at `{namespace}/{hex(H)}` → H, and (row 1) gettable there.
+    Bound,
+}
+
+/// ⭐ **The one spelling of the §6.4.2 leaf** — `{namespace}/{hex(H)}`, the
+/// full wire hash — for both the binding `ingest` writes and the leaf `get`
+/// admits against. Two spellings would let `get` miss every honest ingest.
+fn namespace_leaf(namespace_uri: &str, h: &Hash) -> String {
+    format!("{}/{}", namespace_uri, hex_encode_hash(h))
 }
 
 // ---------------------------------------------------------------------------

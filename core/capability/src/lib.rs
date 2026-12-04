@@ -745,6 +745,52 @@ impl From<Hash> for Granter {
     }
 }
 
+/// ⛔ **-K §3.6's `nonce`: what makes a token this peer mints at runtime its
+/// own token** (post-`0.8.3.33` -K Amendments 2–4).
+///
+/// > *"every token the peer mints at runtime, a root or a child it delegates
+/// > itself, carries a `nonce` of 16 bytes from a cryptographically secure
+/// > random source `[MUST]`"* — *"The minter chooses the nonce, never the
+/// > request `[MUST]`"*.
+///
+/// A token is the hash of its fields, so without it two mints with equal
+/// fields are ONE token with one record and one marker: a post-restart re-mint
+/// reproduces a revoked root's bytes (keystone F280), and a drop meant for one
+/// holder ends the other's. **Read by no one** — nothing verifies it and no
+/// authority depends on it. Configured authority the peer re-issues at every
+/// start MAY omit it (Amendment 3), and then a revoked one stays revoked for
+/// as long as its marker is kept.
+///
+/// ⚠ **Never taken from a request.** The only constructors are [`Self::fresh`]
+/// (a mint) and [`Self::from_wire`] (the decoder reproducing bytes that already
+/// exist). ⚠ **A term comparison ignores it** — two grants with the same terms
+/// and different nonces are the same terms, different tokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Nonce(Vec<u8>);
+
+impl Nonce {
+    /// The length a minter draws (-K §3.4: *"16 bytes"*).
+    pub const LEN: usize = 16;
+
+    /// A fresh nonce: [`Self::LEN`] bytes from the OS CSPRNG
+    /// ([`entity_crypto::random_bytes`]). Every runtime mint site calls this;
+    /// `core/handler/tests/mint_site_authority.rs` holds the list.
+    pub fn fresh() -> Self {
+        Self(entity_crypto::random_bytes::<{ Nonce::LEN }>().to_vec())
+    }
+
+    /// The bytes a decoded token carries, kept as they are, whatever their
+    /// length: the token's hash is over them, and *read by no one* leaves a
+    /// verifier nothing to judge.
+    pub fn from_wire(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// Capability token data (§3.6).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CapabilityToken {
@@ -780,6 +826,11 @@ pub struct CapabilityToken {
     pub expires_at: Option<u64>,
     pub not_before: Option<u64>,
     pub delegation_caveats: Option<DelegationCaveats>,
+    /// -K §3.6's `nonce` ([`Nonce`]): `Some(Nonce::fresh())` on every token
+    /// this peer mints at runtime, root or link; `None` only on configured
+    /// authority re-issued at every start, a probe that is never signed, or a
+    /// decoded token that carried none. Absent on the wire when `None`.
+    pub nonce: Option<Nonce>,
 }
 
 /// Delegation caveats — flat struct, NOT an array (§5.7).
@@ -1280,11 +1331,65 @@ fn strip_wildcard(pattern: &str) -> &str {
     }
 }
 
-/// Check if two patterns could match any common concrete path.
-fn patterns_overlap(a: &str, b: &str) -> bool {
+/// Check if two patterns could match any common concrete path (§5.2's
+/// `patterns_overlap`, as corrected by post-`0.8.3.33` -M DRAFT 2).
+///
+/// ⛔ **THE ERROR DIRECTION IS PART OF THE CONTRACT** (-M M2). A wrong `true`
+/// refuses more than it must; a wrong `false` is an authorization hole,
+/// because [`pattern_subject_survives_grant_excludes`] `continue`s past a
+/// grant exclude this function calls disjoint, and the pattern target is
+/// admitted over the paths that exclude names. This function MAY answer
+/// `true` more often than the text's, and MUST NOT answer `false` more often.
+///
+/// Three arms, in the text's order:
+/// - **A concrete operand is answered by [`matches_pattern`]** (-M M3). A
+///   concrete path overlaps a pattern exactly when the pattern matches it, so
+///   the arm is exact — and it keeps a node and its own subtree (`/{P}/a`,
+///   `/{P}/a/*`) disjoint, as §5.4 makes them (row M-j).
+/// - **The peer wildcard** (-M M1). `/*/rest` matches any peer's subtree
+///   (§5.4), so when EITHER operand begins `/*/` both drop their first segment
+///   ([`after_peer`]) and the remainders are compared — the step
+///   `matches_pattern` takes. Compared as characters, `/*/secret` and
+///   `/{P}/secret` share no prefix, and the exclude was skipped (rows M-a,
+///   M-b, M-f, M-h).
+/// - **Otherwise the character-prefix comparison**, kept deliberately: it
+///   over-answers `/{P}/sec/*` against `/{P}/secret/*` (a safe denial), and
+///   segment-exact overlap is -M §6 item 1, still open.
+pub fn patterns_overlap(a: &str, b: &str) -> bool {
+    if !is_pattern(a) {
+        return matches_pattern(a, b);
+    }
+    if !is_pattern(b) {
+        return matches_pattern(b, a);
+    }
+    if a.starts_with("/*/") || b.starts_with("/*/") {
+        return patterns_overlap(after_peer(a), after_peer(b));
+    }
     let pa = strip_wildcard(a);
     let pb = strip_wildcard(b);
     pa.starts_with(pb) || pb.starts_with(pa)
+}
+
+/// -M's `after_peer`: `p` without its first segment, `/{seg}/rest` → `rest`.
+/// A path of one segment has nothing after it: `""`. Bare `*` is unchanged.
+///
+/// ⛔ **One departure from DRAFT 2's text, in M2's permitted direction: `/*`
+/// gives `*`, not `""`.** `/*` is §5.4's universal subtree (`matches_pattern`
+/// admits every absolute path under it), so what follows its first segment is
+/// *anything*. The text's `""` makes `patterns_overlap("/*", "/*/secret/*")`
+/// recurse to `matches_pattern("", "secret/*")` — **`false`** — so a grant of
+/// include `/*`, exclude `/*/secret/*` admits the pattern target `/*` over the
+/// excluded subtree (row `m_rust_1_a_universal_target_overlaps_a_peer_wildcard_exclude`;
+/// `docs/SPEC-AMBIGUITIES.md`). Answering `*` can only turn a `false` into a
+/// `true`, which M2 allows.
+fn after_peer(p: &str) -> &str {
+    if p == "*" || p == "/*" {
+        return "*";
+    }
+    match p.get(1..).and_then(|rest| rest.find('/')) {
+        Some(i) => &p[i + 2..],
+        None => "",
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3039,6 +3144,11 @@ impl CapabilityToken {
             entries.push((text("minted_under"), Value::Bytes(m.to_bytes().to_vec())));
         }
 
+        // nonce — -K §3.6, absent when there is none (one value, one encoding)
+        if let Some(ref n) = self.nonce {
+            entries.push((text("nonce"), Value::Bytes(n.as_bytes().to_vec())));
+        }
+
         // not_before
         if let Some(nb) = self.not_before {
             entries.push((text("not_before"), uinteger(nb)));
@@ -3099,6 +3209,7 @@ impl CapabilityToken {
         let mut expires_at = None;
         let mut not_before = None;
         let mut delegation_caveats = None;
+        let mut nonce = None;
 
         for (k, v) in map {
             match k.as_text() {
@@ -3196,6 +3307,18 @@ impl CapabilityToken {
                 Some("delegation_caveats") => {
                     delegation_caveats = Some(decode_delegation_caveats(v)?);
                 }
+                // -K §3.6: `primitive/bytes`, optional. Kept as carried so the
+                // token re-encodes to its own bytes; `null` is absent (our
+                // optional-field convention), any other type is malformed.
+                Some("nonce") => {
+                    if let Some(b) = v.as_bytes() {
+                        nonce = Some(Nonce::from_wire(b.clone()));
+                    } else if !v.is_null() {
+                        return Err(CapabilityError::Invalid(
+                            "nonce must be bytes (primitive/bytes)".into(),
+                        ));
+                    }
+                }
                 _ => {}
             }
         }
@@ -3214,6 +3337,7 @@ impl CapabilityToken {
             expires_at,
             not_before,
             delegation_caveats,
+            nonce,
         })
     }
 }
@@ -5138,6 +5262,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         }
     }
 
@@ -6983,6 +7108,7 @@ mod tests {
                 max_delegation_ttl: Some(86400000),
                 unknown_keys: Vec::new(),
             }),
+            nonce: None,
         };
 
         let entity = token.to_entity().unwrap();
@@ -7107,6 +7233,7 @@ mod temporal_field_wire_tests {
             expires_at,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         }
     }
 

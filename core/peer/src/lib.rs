@@ -3,6 +3,10 @@
 //! A Peer is the top-level runtime: it holds the identity, stores, handlers,
 //! and manages connections. PeerBuilder enforces initialization order.
 
+/// `EXTENSION-INBOX` §3.2a step 5 — carried admission's dispatch, the hook
+/// the inbox reaches the dispatcher by. Crate-internal: it is set on every
+/// handler context the dispatcher builds and called by nothing else.
+mod carried_admission;
 pub mod connection;
 pub mod connection_state;
 #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
@@ -1753,7 +1757,7 @@ impl PeerBuilder {
         self.location_index = Some(Arc::new(store.location_index()));
         #[cfg(feature = "query")]
         {
-            let query_idx = entity_query::SqliteQueryIndexes::new(store.connection())
+            let query_idx = entity_query::SqliteQueryIndexes::new(&store)
                 .map_err(|e| PeerError::BuildError(format!("sqlite query indexes: {e}")))?;
             self.query_indexes = Some(Arc::new(query_idx));
         }
@@ -1930,6 +1934,22 @@ impl PeerBuilder {
         // cannot. First, because a consumer before it that halted would skip
         // it, and the index would disagree with a committed binding. Never the
         // decorator as well: that indexes every write twice.
+        //
+        // ⛔ **An index that does not persist is rebuilt from the bindings
+        // first** (G-20c-2 F-2): over IndexedDB or OPFS the bindings survive a
+        // reload and the in-memory default does not, so `find` answered nothing
+        // written before it. A binding list or body that cannot be read fails
+        // the build — never an index over the part that was read.
+        #[cfg(feature = "query")]
+        if !query_indexes.is_persistent() {
+            entity_query::rebuild(
+                query_indexes.as_ref(),
+                notifying_li.as_ref(),
+                content_store.as_ref(),
+            )
+            .await
+            .map_err(|e| PeerError::BuildError(format!("query index rebuild: {e}")))?;
+        }
         #[cfg(feature = "query")]
         emit_dispatcher.register_hook(Arc::new(entity_query::QueryIndexHook::new(
             content_store.clone(),
@@ -2186,7 +2206,10 @@ impl PeerBuilder {
                     pipeline.clone(),
                     pid.clone(),
                 )
-                .with_retentions(retentions.clone()),
+                .with_retentions(retentions.clone())
+                // The frame each stored subscriber capability verifies in at
+                // load (A-67 §14.1): without it the load re-arms nothing.
+                .with_identity(identity_hash),
             );
             // Restart equivalence: rebuild the routing index from
             // durable tree state. Without this call, persistent peers
@@ -4000,6 +4023,7 @@ async fn create_handler_grant(
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
 
     let cap_entity = cap_token
@@ -5034,6 +5058,7 @@ mod tests {
                 bounds: None,
                 is_external: false,
                 reactive_trigger: false,
+                admit_carried: None,
             }
         };
 
@@ -5713,6 +5738,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
 
         let execute_fn = connection::make_execute_fn(
@@ -6320,6 +6346,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
 
         let foreign_resource = |path: String| entity_handler::ExecuteOptions {
@@ -6661,6 +6688,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         let foreign_entity = foreign_token.to_entity().unwrap();
         peer.tree()
@@ -6899,6 +6927,7 @@ mod tests {
             expires_at: Some(1), // 1ms past epoch — long expired
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         let expired_entity = expired_token.to_entity().unwrap();
         let expired_hash = expired_entity.content_hash;
@@ -7104,6 +7133,7 @@ mod tests {
             // CapabilityToken::to_ecf (a separate, pre-existing bug).
             not_before: Some(i64::MAX as u64),
             delegation_caveats: None,
+            nonce: None,
         };
         let future_entity = future_token.to_entity().unwrap();
         let future_hash = future_entity.content_hash;
@@ -8888,15 +8918,160 @@ mod tests {
         server_handle.abort();
     }
 
-    /// EXTENSION-RELAY §3.1.1 terminal-hop **raw-frame** delivery, end-to-end
-    /// over live TCP: A builds a fully-signed inner EXECUTE for C's tree, hands
-    /// it to relay B as opaque bytes, and B writes those bytes **verbatim** into
-    /// C's inbound frame. C verifies A's own signature + capability chain (never
-    /// needing the RELAY extension to receive) and the payload lands at C's tree
-    /// byte-identical — the property Go's decode-then-redispatch model only
-    /// approximates. This is the Rust proof of the raw-frame path the shared Go
-    /// validator cannot yet exercise (it builds an unsigned ExecuteData inner);
-    /// see `docs/SPEC-AMBIGUITIES.md` (RELAY §3.1.1 terminal-hop).
+    /// The result `deliver_token` an author hands a destination for a carried
+    /// request's answer (`EXTENSION-INBOX` §3.2a step 1 requires a
+    /// `deliver_to`): a child of the author's own grant from the destination,
+    /// narrowed to `receive` on one inbox there and delegated to the
+    /// destination — the inbox-owner rule, and go's validator's shape.
+    #[cfg(feature = "relay")]
+    fn carried_result_deliver_to(
+        author: &entity_crypto::IdentityKeypair,
+        parent: &entity_entity::Entity,
+        dest_identity: entity_hash::Hash,
+        uri: &str,
+    ) -> remote::DeliverToParams {
+        let now = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let identity = author.peer_entity().unwrap();
+        let token = entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: vec![entity_capability::deliver_token_grant_for(uri, "receive")],
+            granter: entity_capability::Granter::Single(identity.content_hash),
+            grantee: dest_identity,
+            parent: Some(parent.content_hash),
+            created_at: now,
+            expires_at: Some(now + 5 * 60_000),
+            not_before: None,
+            delegation_caveats: None,
+            nonce: None,
+        }
+        .to_entity()
+        .unwrap();
+        let sig = entity_types::SignatureData {
+            target: token.content_hash,
+            signer: identity.content_hash,
+            signature: author.sign(&token.content_hash.to_bytes()),
+        }
+        .to_entity()
+        .unwrap();
+        remote::DeliverToParams {
+            deliver_to_uri: uri.to_string(),
+            deliver_to_operation: "receive".to_string(),
+            deliver_token: token,
+            deliver_token_sig: sig,
+            local_identity: identity,
+        }
+    }
+
+    /// The inner envelope an originator sends through relays to a destination
+    /// that admits carried requests (`EXTENSION-RELAY` v1.6 §3.1;
+    /// `EXTENSION-INBOX` §2.4): root a `system/inbox/carried` the EXECUTE's
+    /// author signs, `included` the EXECUTE, its own `included` and both
+    /// signatures — as the `system/envelope` entity `envelope_inner` names.
+    #[cfg(feature = "relay")]
+    fn wrap_carried(
+        author: &entity_crypto::IdentityKeypair,
+        exec: &entity_entity::Envelope,
+        audience: &str,
+        expires_at: u64,
+    ) -> entity_entity::Entity {
+        let carried = entity_types::InboxCarriedData {
+            audience: audience.to_string(),
+            expires_at,
+            request: exec.root.content_hash,
+        }
+        .to_entity()
+        .unwrap();
+        let sig = entity_types::SignatureData {
+            target: carried.content_hash,
+            signer: author.peer_entity().unwrap().content_hash,
+            signature: author.sign(&carried.content_hash.to_bytes()),
+        }
+        .to_entity()
+        .unwrap();
+        let mut inner = entity_entity::Envelope::new(carried);
+        for e in exec.included.values() {
+            inner.include(e.clone());
+        }
+        inner.include(exec.root.clone());
+        inner.include(sig);
+        entity_entity::Entity::new(
+            entity_types::TYPE_ENVELOPE,
+            entity_wire::encode_envelope(&inner),
+        )
+        .unwrap()
+    }
+
+    /// Publish `dest`'s signed inbox-relay declaration, naming `inbox`, in the
+    /// relay `host`'s tree — where its `TreeInboxRelayResolver` reads it, with
+    /// the destination's signature at the destination's own pointer.
+    #[cfg(feature = "relay")]
+    async fn publish_inbox_declaration(
+        host: &Peer,
+        host_pid: &str,
+        dest_kp: &entity_crypto::IdentityKeypair,
+        dest_pid: &str,
+        inbox: &str,
+    ) {
+        let decl = entity_relay::data::InboxRelayData {
+            relays: vec![entity_relay::data::InboxRelayEntry {
+                relay: host_pid.to_string(),
+                namespace: dest_pid.to_string(),
+                priority: 0,
+            }],
+            expires_at: None,
+            inbox: Some(inbox.to_string()),
+            carried_horizon_ms: Some(entity_inbox::DEFAULT_CARRIED_HORIZON_MS),
+        }
+        .to_entity()
+        .unwrap();
+        let sig = entity_types::SignatureData {
+            target: decl.content_hash,
+            signer: dest_kp.peer_entity().unwrap().content_hash,
+            signature: dest_kp.sign(&decl.content_hash.to_bytes()),
+        }
+        .to_entity()
+        .unwrap();
+        host.tree()
+            .put_async(
+                &entity_hash::invariant_signature_path(dest_pid, &decl.content_hash),
+                sig,
+            )
+            .await
+            .unwrap();
+        host.tree()
+            .put_async(
+                &format!("/{}/{}", host_pid, entity_relay::inbox_relay_path(dest_pid)),
+                decl,
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Is `path` bound at `peer` within 3 s? The carried request's handler runs
+    /// in the destination's spawned `deliver_to` task.
+    #[cfg(feature = "relay")]
+    async fn bound_within(peer: &Peer, path: &str) -> Option<entity_entity::Entity> {
+        for _ in 0..120 {
+            if let Some(e) = peer.tree().load(path).await.unwrap() {
+                return Some(e);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        None
+    }
+
+    /// EXTENSION-RELAY v1.6 §3.1.1 terminal hop, end-to-end over live TCP: A
+    /// builds a fully-signed inner EXECUTE for C's tree, wraps it in a
+    /// `system/inbox/carried` it signs, and hands it to relay B as opaque
+    /// bytes. C's inbox-relay declaration names an `inbox`, so B delivers the
+    /// inner envelope as the **content of a `system/inbox:receive` B authors**
+    /// there; C admits it by carried admission (`EXTENSION-INBOX` §3.2a),
+    /// verifies A's own signature and capability chain, and the payload lands
+    /// at C's tree byte-identical — the inner bytes were never decoded on the
+    /// way (§9).
     #[tokio::test]
     #[cfg(feature = "relay")]
     async fn test_relay_terminal_raw_frame_delivery() {
@@ -9029,8 +9204,21 @@ mod tests {
         };
 
         // Build the inner EXECUTE envelope — fully signed by A, carrying A's
-        // capability chain in its `included` set so C can verify it standalone.
-        let inner_env = remote::build_authenticated_execute(
+        // capability chain in its `included` set so C can verify it standalone,
+        // its own `expires_at` (a carried request is unprotected, §4.2a) and a
+        // `deliver_to` at C for its answer (§3.2a step 1).
+        let ahead = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 60_000;
+        let deliver_to = carried_result_deliver_to(
+            &a_kp,
+            &conn_c.capability,
+            c.keypair().peer_entity().unwrap().content_hash,
+            &format!("entity://{}/system/inbox/relay-mp2-results", c_pid),
+        );
+        let inner_env = remote::build_authenticated_execute_with(
             &a_kp,
             &conn_c.capability,
             &conn_c.auth_included,
@@ -9041,17 +9229,27 @@ mod tests {
             "put",
             &put_params,
             Some(&resource),
+            Some(&deliver_to),
             None,
-            None,
+            remote::AuthoredTerms {
+                expires_at: Some(ahead),
+                once: None,
+            },
         )
         .unwrap();
-        // The opaque inner: a `system/envelope` entity whose data is the inner
-        // envelope's raw bytes. The relay forwards these verbatim (§3.1.1).
-        let inner_entity = entity_entity::Entity::new(
-            entity_types::TYPE_ENVELOPE,
-            entity_wire::encode_envelope(&inner_env),
+        // The opaque inner: a `system/envelope` entity whose data is the
+        // carried request's envelope, root the wrapper A signs. The relay
+        // forwards these bytes verbatim (§3.1.1).
+        let inner_entity = wrap_carried(&a_kp, &inner_env, &c_pid, ahead);
+        // C declares where relayed requests go; B resolves it (§3.5).
+        publish_inbox_declaration(
+            &b,
+            &b_pid,
+            c.keypair(),
+            &c_pid,
+            &format!("/{}/system/inbox/relayed", c_pid),
         )
-        .unwrap();
+        .await;
 
         // --- A → B :forward(dest=C, next=C). Connect to B and dispatch the
         //     relay forward-request, carrying the opaque inner in `included`.
@@ -9118,49 +9316,23 @@ mod tests {
             "expected live terminal delivery, got status={status:?}"
         );
 
-        // ⛔ **THE DELIVERY IS STILL REFUSED, AND THE RULE THAT REFUSES IT HAS
-        // CHANGED — re-pointed, not re-asserted** (`0.8.3.29` §1.12;
-        // `0.8.3.27` retires `401 not_session_author`, §4.7's retirement note).
-        //
-        // This comment said *"`401 not_session_author`, and the payload never
-        // binds"*. That code is **MUST-NOT-emit**: §4.2a as replaced carries
-        // any request that verifies on its own, *whoever sent it*. B wrote A's
-        // envelope verbatim onto its session to C, so what C now refuses it for
-        // is its **address**: A's signed `audience` names B, not C, and §6.5's
-        // address gate answers `400 invalid_request` — before authorship and
-        // before the signature.
-        //
-        // ⚠ **The assertion did not move and could not have caught this**: it
-        // observes an ABSENCE (nothing bound at C), which holds under either
-        // rule. `AGENTS.md` records this exact shape — *a row whose failure
-        // MESSAGE asserts the old diagnosis* — and the message is what was
-        // wrong, which is why item 12 of the fold is a citation sweep rather
-        // than a code change.
-        //
-        // This assertion is the **inverse of what it was**, and the inversion is
-        // the finding: see `docs/SPEC-AMBIGUITIES.md`, RELAY §3.1.1, resolved
-        // 2026-10-15. RELAY v1.6 makes the terminal hop a `system/inbox:receive`
-        // the **relay** authors, admitted by `EXTENSION-INBOX` §3.2a — which is
-        // **unbuilt here**, so this peer cannot complete a terminal delivery to
-        // any conformant destination, its own included (`R-RELAY-TERM-1`).
-        //
-        // ⚠ **It is asserted rather than `#[ignore]`d on purpose.** A skip counts
-        // as a failure in this ecosystem and, worse, reads as "not measured"
-        // when the truth is "measured, and the delivery does not happen." The row
-        // reddens the day the conformant terminal hop lands — which is exactly
-        // when somebody should be reading this comment.
-        assert!(
-            c.tree().load(&delivery_path).await.unwrap().is_none(),
-            "§4.2a as replaced: A's envelope names B as its `audience`, so C refuses it \
-             `400 invalid_request` at §6.5's address gate and the raw-frame terminal hop \
-             binds nothing at C. (It was `401 not_session_author`, which `0.8.3.27` \
-             retires.) If this now FAILS, the conformant RELAY v1.6 terminal hop has \
-             landed and this row owes its original byte-identity assertions back — \
-             restore them from git history rather than rewriting them"
+        // ⭐ **RIGHT SIDE UP AGAIN — the conformant terminal hop has landed**
+        // (`R-RELAY-TERM-1`). This row was inverted on 2026-10-15 to pin the
+        // refusal of the raw-frame hop, with the note *"if this now FAILS, the
+        // conformant RELAY v1.6 terminal hop has landed and this row owes its
+        // original byte-identity assertions back"*. They are back, restored from
+        // this file's history before that inversion rather than rewritten, and
+        // they now measure the v1.6 shape: B authors a `system/inbox:receive` at C's declared inbox, C admits it
+        // by carried admission and runs A's put on A's own authority.
+        let got = bound_within(&c, &delivery_path)
+            .await
+            .expect("payload should be present at C's tree after relay delivery");
+        assert_eq!(
+            got.content_hash, payload.content_hash,
+            "payload content_hash must match the source byte-for-byte (the inner \
+             bytes travelled unopened, §9)"
         );
-        // The source payload is unchanged and still the thing that was *meant* to
-        // arrive; kept so the fixture's subject survives the inversion.
-        assert_eq!(payload.entity_type, "test/relay-mp2-payload");
+        assert_eq!(got.entity_type, "test/relay-mp2-payload");
 
         c_handle.abort();
         b_handle.abort();
@@ -9312,7 +9484,18 @@ mod tests {
             targets: vec![delivery_path.clone()],
             exclude: vec![],
         };
-        let inner_env = remote::build_authenticated_execute(
+        let ahead = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 60_000;
+        let deliver_to = carried_result_deliver_to(
+            &a_kp,
+            &conn_d.capability,
+            d.keypair().peer_entity().unwrap().content_hash,
+            &format!("entity://{}/system/inbox/relay-srcr-results", d_pid),
+        );
+        let inner_env = remote::build_authenticated_execute_with(
             &a_kp,
             &conn_d.capability,
             &conn_d.auth_included,
@@ -9323,15 +9506,25 @@ mod tests {
             "put",
             &put_params,
             Some(&resource),
+            Some(&deliver_to),
             None,
-            None,
+            remote::AuthoredTerms {
+                expires_at: Some(ahead),
+                once: None,
+            },
         )
         .unwrap();
-        let inner_entity = entity_entity::Entity::new(
-            entity_types::TYPE_ENVELOPE,
-            entity_wire::encode_envelope(&inner_env),
+        let inner_entity = wrap_carried(&a_kp, &inner_env, &d_pid, ahead);
+        // D declares where relayed requests go; the TERMINAL relay, C, resolves
+        // it (§3.5). B, the intermediate hop, needs nothing.
+        publish_inbox_declaration(
+            &c,
+            &c_pid,
+            d.keypair(),
+            &d_pid,
+            &format!("/{}/system/inbox/relayed", d_pid),
         )
-        .unwrap();
+        .await;
 
         // --- A → B :forward(dest=D, route=[C, D]). B pops to C, C delivers to D.
         let conn_b = remote::perform_connect(
@@ -9379,33 +9572,21 @@ mod tests {
         // Allow the B→C→D chain to complete (each hop is its own dispatch).
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
 
-        // ⛔ **The ROUTING still works and the TERMINAL DELIVERY does not**, and
-        // separating those two is the whole value of keeping this row.
-        //
-        // B's `:forward` answered `200` above — the intermediate hop popped the
-        // route head and forwarded to C exactly as §3.1.1 asks, so source
-        // routing, TTL and inner opacity are all still measured by this test.
-        // What no longer happens is the last step: C writes A's envelope onto
-        // its own session to D, and the frame names B as its `audience` — so D
-        // refuses it `400 invalid_request` at §6.5's address gate. (It was
-        // `401 not_session_author`; `0.8.3.27` retires that code — §4.7's
-        // retirement note.)
-        //
-        // Inverted 2026-10-15 for the same reason as
-        // `test_relay_terminal_raw_frame_delivery`; see
-        // `docs/SPEC-AMBIGUITIES.md` (RELAY §3.1.1, resolved) and
-        // `R-RELAY-TERM-1`. RELAY v1.6's relay-authored `system/inbox:receive`
-        // plus `EXTENSION-INBOX` §3.2a carried admission is the owed build.
-        assert!(
-            d.tree().load(&delivery_path).await.unwrap().is_none(),
-            "§4.2a as replaced: C's terminal hop writes A's envelope onto C's session to \
-             D, and the envelope's `audience` is not D — `400 invalid_request` at the \
-             address gate. (It was `401 not_session_author`, retired at `0.8.3.27`.) The \
-             two ROUTING hops above are what this row still measures. If this FAILS, the \
-             conformant terminal hop has landed and the byte-identity assertions are owed \
-             back from git history"
+        // ⭐ **Right side up again** (`R-RELAY-TERM-1`; see
+        // `test_relay_terminal_raw_frame_delivery`). Both routing hops are
+        // still measured — B's `:forward` answered `200` above, popping the
+        // route head onto C — and now so is the last step: C, the terminal
+        // relay, authors a `system/inbox:receive` at D's declared inbox and D
+        // admits A's request by carried admission. The byte-identity
+        // assertions are restored from before the 2026-10-15 inversion.
+        let got = bound_within(&d, &delivery_path)
+            .await
+            .expect("payload should be present at D's tree after 3-hop relay delivery");
+        assert_eq!(
+            got.content_hash, payload.content_hash,
+            "payload content_hash must match the source byte-for-byte across 2 relay hops"
         );
-        assert_eq!(payload.entity_type, "test/relay-srcr-payload");
+        assert_eq!(got.entity_type, "test/relay-srcr-payload");
 
         d_handle.abort();
         c_handle.abort();

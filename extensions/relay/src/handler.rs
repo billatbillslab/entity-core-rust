@@ -544,6 +544,25 @@ impl RelayHandler {
         // §3.1.1: terminal hop when next resolves to the destination.
         let is_terminal = next_hop == req.destination;
 
+        // ⛔ **v1.6 §3.1.1 / §3.5: on the terminal hop, the destination's
+        // declared `inbox` decides the delivery's SHAPE** — a
+        // `system/inbox:receive` this relay authors there. Read from the
+        // destination's verified declaration; a declaration this peer could not
+        // READ is `500`, never a delivery in the other shape.
+        let carried_inbox = if is_terminal {
+            match self.inbox_relay_resolver.resolve(&req.destination).await {
+                Ok(declared) => declared.and_then(|d| d.inbox),
+                Err(e) => {
+                    return entity_handler::store_refusal_result(
+                        &e,
+                        "relay:forward: the destination's inbox-relay declaration",
+                    )
+                }
+            }
+        } else {
+            None
+        };
+
         let outcome = match &self.forwarder {
             Some(fwd) => {
                 fwd.forward(ForwardCtx {
@@ -563,6 +582,7 @@ impl RelayHandler {
                     // and this is the only place it is in scope. See the
                     // field.
                     handler_grant: ctx.handler_grant.as_ref(),
+                    carried_inbox: carried_inbox.as_deref(),
                 })
                 .await
             }
@@ -794,18 +814,35 @@ impl Handler for RelayHandler {
     /// entry. A wider grant here would be the `system/tree` trap keystone
     /// caught: a serve bound written as authority.
     fn internal_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
-        Some(vec![entity_capability::GrantEntry {
-            readable: true,
-            handlers: entity_capability::PathScope::new(vec!["system/relay".to_string()]),
-            // The hop names no resource (§9 keeps the inner opaque), so
-            // Dimension 3 must admit the absent case; `*` is the explicit
-            // unconstrained spelling, never `None`.
-            resources: entity_capability::PathScope::new(vec!["*".to_string()]),
-            operations: entity_capability::IdScope::new(vec!["forward".to_string()]),
-            peers: None,
-            constraints: None,
-            allowances: None,
-        }])
+        Some(vec![
+            entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::new(vec!["system/relay".to_string()]),
+                // The hop names no resource (§9 keeps the inner opaque), so
+                // Dimension 3 must admit the absent case; `*` is the explicit
+                // unconstrained spelling, never `None`.
+                resources: entity_capability::PathScope::new(vec!["*".to_string()]),
+                operations: entity_capability::IdScope::new(vec!["forward".to_string()]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            },
+            // ⛔ **v1.6 §3.1.1: the terminal hop to a destination that declares
+            // an inbox is a `system/inbox:receive` this relay authors**, an
+            // outbound sub-dispatch through PD-2 like the forward. This entry
+            // answers WHAT (Dimensions 1–3); the grant the destination
+            // delivered on connect answers WHERE (§3.5: `receive` on exactly
+            // the declared path). No resource is gated, as for the forward.
+            entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::new(vec!["system/inbox".to_string()]),
+                resources: entity_capability::PathScope::new(vec!["*".to_string()]),
+                operations: entity_capability::IdScope::new(vec!["receive".to_string()]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            },
+        ])
     }
 
     fn pattern(&self) -> &str {

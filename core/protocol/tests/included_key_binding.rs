@@ -185,10 +185,7 @@ fn an_identity_filed_under_a_foreign_hash_cannot_sign_as_that_identity() {
         &entity_protocol::LocalPeer::new(
             victim_pid.as_str(),
             v_hash,
-            entity_protocol::Issuance::Records {
-                held: &|_| true,
-                marked: &|_| false,
-            },
+            entity_protocol::Issuance::Records,
         ),
     );
     result.expect_err(
@@ -237,16 +234,13 @@ fn a_correctly_filed_delegation_chain_still_verifies() {
     included.insert(parent_sig.content_hash, parent_sig);
     included.insert(leaf_sig.content_hash, leaf_sig);
 
-    verify_capability_chain(
+    let _chain_step_only = verify_capability_chain(
         &leaf_hash,
         &included,
         &entity_protocol::LocalPeer::new(
             victim_pid.as_str(),
             v_hash,
-            entity_protocol::Issuance::Records {
-                held: &|_| true,
-                marked: &|_| false,
-            },
+            entity_protocol::Issuance::Records,
         ),
     )
     .expect(

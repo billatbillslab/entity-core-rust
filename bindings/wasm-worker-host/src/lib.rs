@@ -77,7 +77,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{DedicatedWorkerGlobalScope, MessageEvent, MessagePort};
@@ -2505,6 +2505,14 @@ async fn handle_subscribe(
     // path — avoids the path→hash race where the path may have moved on by
     // the time the callback runs.
 
+    // ⛔ **Every `Change` routed before the `Snapshot` is sent is HELD, then
+    // sent after it, in order** (G-20c-2 F-3). The snapshot now waits for each
+    // body (below), so writes can land while it is read; the proxy drops a
+    // `Change` that arrives before the `Snapshot`, so sending them as they
+    // fire would lose any the snapshot's scan had already passed. Replayed
+    // after it, they end at the latest state.
+    let held: Arc<Mutex<Option<Vec<Event>>>> = Arc::new(Mutex::new(Some(Vec::new())));
+
     // Resolve peer + start the subscribe future. Borrow released before await.
     let (subscribe_future, target_peer_id) = {
         let st = state.borrow();
@@ -2540,8 +2548,19 @@ async fn handle_subscribe(
         };
 
         let global_for_cb = global.clone();
+        let held_for_cb = held.clone();
         let lookup = peer_ctx.store().content_lookup();
         let callback = move |evt: entity_sdk::subscription::L1SubscriptionEvent| {
+            // An `event`-level notification (A-67 §14.1) names no path, so it
+            // is no `Change` a cache can apply; shipping one would read as a
+            // delete. Dropped, and said.
+            let Some(path) = evt.path else {
+                web_sys::console::warn_1(&JsValue::from_str(
+                    "wasm-worker-host: an event-only notification names no path \
+                     (the subscriber holds no tree get over the pattern); not a Change",
+                ));
+                return;
+            };
             let new_entity = evt
                 .new_hash
                 .as_ref()
@@ -2553,14 +2572,19 @@ async fn handle_subscribe(
                 // treat it as a delete, which is wrong but bounded.
                 web_sys::console::warn_1(&JsValue::from_str(&format!(
                     "wasm-worker-host: subscription callback could not resolve new_hash for path '{}'",
-                    evt.path
+                    path
                 )));
             }
             let event = Event::Change {
                 sub_id,
-                path: evt.path,
+                path,
                 new_entity,
             };
+            // Held while the snapshot is read (below); sent after it.
+            if let Some(held) = lock_held(&held_for_cb).as_mut() {
+                held.push(event);
+                return;
+            }
             send_event(&global_for_cb, &event);
         };
 
@@ -2611,15 +2635,31 @@ async fn handle_subscribe(
     state.borrow_mut().subscriptions.insert(sub_id, handle);
 
     // Snapshot uses the L0 store scan over the raw prefix (no /* needed).
-    // No await between here and the Snapshot send below, so no write can
-    // interleave into the gap.
-    let snapshot_entries = build_initial_snapshot(state.clone(), &target_peer_id, &prefix);
+    // It waits for every body; a write landing meanwhile is held (above).
+    let snapshot_entries =
+        match build_initial_snapshot(state.clone(), &target_peer_id, &prefix).await {
+            Ok(entries) => entries,
+            Err(e) => {
+                // A short snapshot is a mirror that answers ABSENT for what it
+                // could not read: refuse the subscribe instead.
+                state.borrow_mut().subscriptions.remove(&sub_id);
+                return Response::Subscribe {
+                    request_id,
+                    result: Some(WireError {
+                        // A store read that failed, as `SdkError::TreeError` maps.
+                        kind: WireErrorKind::TreeError,
+                        message: format!("the snapshot of {prefix} could not be read: {e}"),
+                        detail: None,
+                    }),
+                };
+            }
+        };
 
-    // Ship Snapshot first (invariant #1: snapshot before any Change).
-    // Then ack the Subscribe Request. The proxy unblocks when it sees the
-    // Response, but the demultiplexer will have already routed the
-    // Snapshot Event by then because both messages travel the same
-    // postMessage channel in order.
+    // Ship Snapshot first (invariant #1: snapshot before any Change), then
+    // every Change held while it was read. Then ack the Subscribe Request.
+    // The proxy unblocks when it sees the Response, but the demultiplexer
+    // will have already routed the Snapshot Event by then because both
+    // messages travel the same postMessage channel in order.
     send_event(
         &global,
         &Event::Snapshot {
@@ -2627,6 +2667,10 @@ async fn handle_subscribe(
             entries: snapshot_entries,
         },
     );
+    let held_changes = lock_held(&held).take().unwrap_or_default();
+    for change in &held_changes {
+        send_event(&global, change);
+    }
 
     Response::Subscribe {
         request_id,
@@ -2634,29 +2678,46 @@ async fn handle_subscribe(
     }
 }
 
+/// The `Change` events a subscription holds until its snapshot is sent.
+fn lock_held(held: &Mutex<Option<Vec<Event>>>) -> std::sync::MutexGuard<'_, Option<Vec<Event>>> {
+    held.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Build the initial snapshot for a subscription. Thin wrapper around
-/// `StoreAccess::list_entities` — the SDK owns the "snapshot a subtree"
+/// `StoreAccess::list_entities_async` — the SDK owns the "snapshot a subtree"
 /// primitive (see decision §4.4 in WORKER-MODE-LIVING-DOC.md).
-fn build_initial_snapshot(
+///
+/// ⛔ **The listing that WAITS for each body** (G-20c-2 F-3). The synchronous
+/// `list_entities` answers `None` for a body still being read and dropped the
+/// entry, and after a boot every body is cold: a *seeded* mirror lacked held
+/// entities, and `WorkerProxy::cache_slots` then reported them **absent** — the
+/// default-overwrite AP96 exists to stop. A body that cannot be read is `Err`,
+/// never a shorter snapshot. Gate: `bindings/sdk/tests/snapshot_listing_sites.rs`.
+async fn build_initial_snapshot(
     state: Rc<RefCell<WorkerState>>,
     peer_id: &str,
     prefix: &str,
-) -> Vec<(String, WireEntity)> {
-    let st = state.borrow();
-    let sdk = match st.sdk.as_ref() {
-        Some(s) => s,
-        None => return Vec::new(),
+) -> Result<Vec<(String, WireEntity)>, String> {
+    // Owned, so no `RefCell` borrow is held across the reads below.
+    let peer_ctx = {
+        let st = state.borrow();
+        let Some(sdk) = st.sdk.as_ref() else {
+            return Ok(Vec::new());
+        };
+        match sdk.peer_arc(peer_id) {
+            Some(p) => p,
+            None => return Ok(Vec::new()),
+        }
     };
-    let peer_ctx = match sdk.peer(peer_id) {
-        Some(p) => p,
-        None => return Vec::new(),
-    };
-    peer_ctx
+    let entries = peer_ctx
         .store()
-        .list_entities(prefix)
+        .list_entities_async(prefix)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(entries
         .into_iter()
         .map(|(path, e)| (path, WireEntity::from(e)))
-        .collect()
+        .collect())
 }
 
 fn handle_unsubscribe(

@@ -2680,15 +2680,32 @@ mod tests {
         // *"no route in a single-peer harness"*. It was K-27: `revision`
         // declared no scope, so the outbound `fetch` was refused before any
         // route was looked up, and the row pinned the refusal (entity-browser-
-        // rust, `K-27` §5). Pulling from itself reaches its own `fetch` and
-        // finds nothing — an answer only a decoded `remote` AND a dispatched
-        // `fetch` can produce. The cross-peer arm is the next row.
-        let merged = ctx
+        // rust, `K-27` §5). The cross-peer arm is the next row.
+        //
+        // ⛔ Re-taken, not ported (core -L Amendment 5 item 2; `-C` Amendment
+        // 1): pulling from itself reaches its OWN `fetch` as a handler's
+        // sub-dispatch serving no principal, and a history is readable only to
+        // a principal with `get` on the prefix — so that `fetch` is refused
+        // `403 capability_denied`, and the pull reports it as the remote's
+        // answer. It used to find nothing (`remote_empty`). The answer still
+        // takes a decoded `remote` AND a dispatched `fetch` to produce — the
+        // remote's own code is in it — which is what this arm is for.
+        let refused = ctx
             .revision()
             .pull(prefix, pid, None, None, None)
             .await
-            .expect("pull must get past param decode and dispatch its fetch");
-        assert_eq!(merged.status, "remote_empty", "{merged:?}");
+            .expect_err("a pull from itself reaches its own fetch, which serves no principal");
+        match refused {
+            SdkError::Internal {
+                status: 502,
+                code: Some(code),
+                message,
+            } if code == "remote_fetch_failed" => assert!(
+                message.contains("revision/fetch") && message.contains("403 capability_denied"),
+                "the pull dispatched its fetch and reports that fetch's own answer: {message}"
+            ),
+            other => panic!("expected the dispatched fetch's 403 as a 502: {other:?}"),
+        }
     }
 
     /// ⛔ **`K-27`: a real two-peer `pull`, over an EXPLICIT dial.** The row

@@ -833,6 +833,8 @@ impl IdentityHandler {
             expires_at,
             not_before: None,
             delegation_caveats: None,
+            // -K §3.6: a runtime mint draws its own nonce (Amendments 2–4).
+            nonce: Some(entity_capability::Nonce::fresh()),
         };
         // ⛔ **A cap this peer binds carries no marker, and one cap belongs to
         // one link** (repair set §7.9 rule 4; go `-09-g` §3). `created_at` is

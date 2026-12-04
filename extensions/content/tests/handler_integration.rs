@@ -13,7 +13,38 @@ use entity_handler::{Handler, HandlerContext, HandlerResult, STATUS_BAD_REQUEST,
 use entity_hash::Hash;
 use entity_store::{ContentStore, MemoryContentStore};
 
-const PEER_ID: &str = "test-peer";
+/// A real peer id: the write pipeline the `get` rows bind through refuses a
+/// path whose first segment is not one (§5.4).
+fn peer() -> &'static str {
+    static PEER: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| entity_crypto::Keypair::generate().peer_id().to_string());
+    PEER.as_str()
+}
+
+/// ⛔ **`get` serves only what the namespace BINDS** (core `-L` L3: holding is
+/// never admission; A-67 DRAFT 3's CONTENT §6.2 row). The `get` rows below
+/// were written when `get` served any held hash and seeded the store alone;
+/// they are re-taken to seed as `ingest` does — the entity stored AND bound at
+/// `{namespace}/{hex(H)}` — so they still measure what they were written for
+/// (the partition, the frame budget, the cold body) on content the namespace
+/// actually contains. The unbound case is its own row
+/// (`a_caller_names_a_hash.rs`).
+fn bound_index() -> Arc<entity_store::NotifyingLocationIndex> {
+    Arc::new(entity_store::NotifyingLocationIndex::new(
+        Arc::new(entity_store::MemoryLocationIndex::new()),
+        Arc::new(|_| {}),
+    ))
+}
+
+/// Bind `h` at the namespace leaf `/{peer}/system/content/{hex(H)}`, the
+/// §6.4.2 binding `ingest` writes.
+fn bind(index: &entity_store::NotifyingLocationIndex, h: &Hash) {
+    use entity_store::WritePipeline;
+    let hex: String = h.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    let leaf = format!("/{}/system/content/{hex}", peer());
+    let cascade = block_on(index.set_async(&leaf, *h, entity_store::EmitContext::default()));
+    assert!(cascade.binding_committed, "fixture: the binding landed");
+}
 
 fn block_on<F: std::future::Future>(f: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
@@ -25,7 +56,7 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
 
 fn make_handler() -> (SystemContentHandler, Arc<dyn ContentStore>) {
     let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
-    (SystemContentHandler::new(PEER_ID, store.clone()), store)
+    (SystemContentHandler::new(peer(), store.clone()), store)
 }
 
 fn hash_record(h: &Hash) -> Value {
@@ -41,7 +72,7 @@ fn run(
     with_resource: bool,
 ) -> HandlerResult {
     let mut builder = HandlerContext::builder(params.clone(), params)
-        .pattern(format!("/{}/system/content", PEER_ID))
+        .pattern(format!("/{}/system/content", peer()))
         .operation(op)
         .request_id("test");
     if with_resource {
@@ -80,13 +111,17 @@ fn get_without_resource_returns_path_required() {
 #[test]
 fn get_returns_found_and_missing_partition() {
     let (handler, store) = make_handler();
-    // Stage one entity in the store; ask for that plus one we never put.
+    let index = bound_index();
+    let handler = handler.with_pipeline(index.clone());
+    // Stage one entity as `ingest` does (stored and bound); ask for that plus
+    // one we never put.
     let stored = Entity::new(
         "system/peer",
         entity_ecf::to_ecf(&cbor_map! { "peer_id" => text("p") }),
     )
     .unwrap();
     let stored_hash = store.put(stored.clone()).unwrap();
+    bind(&index, &stored_hash);
     let missing_hash = Hash::new(0, [0xABu8; 32]);
 
     let params = Entity::new(
@@ -309,14 +344,18 @@ fn get_serves_a_cold_large_body_and_does_not_read_one_that_will_not_fit() {
     cold.make_all_cold();
     let store: Arc<dyn ContentStore> = cold.clone();
     let big = 128 * 1024;
-    let handler =
-        SystemContentHandler::new(PEER_ID, store.clone()).with_frame_budget(big as u64 + 1024);
+    let index = bound_index();
+    let handler = SystemContentHandler::new(peer(), store.clone())
+        .with_frame_budget(big as u64 + 1024)
+        .with_pipeline(index.clone());
     let first = store
         .put(Entity::new("system/content/chunk", vec![1u8; big]).unwrap())
         .unwrap();
     let second = store
         .put(Entity::new("system/content/chunk", vec![2u8; big]).unwrap())
         .unwrap();
+    bind(&index, &first);
+    bind(&index, &second);
 
     let params = Entity::new(
         "system/content/get-request",
@@ -352,7 +391,10 @@ fn get_respects_configured_frame_budget() {
     // strict in-request-order subset; the rest land in `missing`
     // regardless of local presence; requester retries with `missing`.
     let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
-    let handler = SystemContentHandler::new(PEER_ID, store.clone()).with_frame_budget(4096);
+    let index = bound_index();
+    let handler = SystemContentHandler::new(peer(), store.clone())
+        .with_frame_budget(4096)
+        .with_pipeline(index.clone());
 
     let payload = vec![0u8; 1024];
     let mut hashes: Vec<Hash> = Vec::with_capacity(6);
@@ -367,6 +409,7 @@ fn get_respects_configured_frame_budget() {
         )
         .unwrap();
         let h = store.put(ent).unwrap();
+        bind(&index, &h);
         hashes.push(h);
     }
 
@@ -418,7 +461,10 @@ fn get_retry_with_missing_hashes_completes_closure() {
     // for the `missing` set with a budget that fits — every entity now
     // delivered; closure complete from the requester's POV.
     let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
-    let handler = SystemContentHandler::new(PEER_ID, store.clone()).with_frame_budget(4096);
+    let index = bound_index();
+    let handler = SystemContentHandler::new(peer(), store.clone())
+        .with_frame_budget(4096)
+        .with_pipeline(index.clone());
 
     let payload = vec![0u8; 1024];
     let mut hashes: Vec<Hash> = Vec::with_capacity(6);
@@ -431,7 +477,9 @@ fn get_retry_with_missing_hashes_completes_closure() {
             }),
         )
         .unwrap();
-        hashes.push(store.put(ent).unwrap());
+        let h = store.put(ent).unwrap();
+        bind(&index, &h);
+        hashes.push(h);
     }
 
     let req1: Vec<Value> = hashes.iter().map(hash_record).collect();

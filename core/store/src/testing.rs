@@ -180,6 +180,11 @@ impl ContentStore for ColdBodiesStore {
         }
     }
 
+    /// A read here keeps nothing: `load`, counted as `load` counts.
+    fn load_uncached<'a>(&'a self, hash: &'a Hash) -> LoadFuture<'a> {
+        self.load(hash)
+    }
+
     fn remove(&self, hash: &Hash) -> bool {
         self.inner.remove(hash)
     }
@@ -286,6 +291,7 @@ pub struct UnreadableUnder {
     inner: crate::MemoryLocationIndex,
     unreadable: String,
     armed: std::sync::atomic::AtomicBool,
+    lookups_wait: std::sync::atomic::AtomicBool,
 }
 
 impl UnreadableUnder {
@@ -294,7 +300,18 @@ impl UnreadableUnder {
             inner: crate::MemoryLocationIndex::new(),
             unreadable: unreadable.into(),
             armed: std::sync::atomic::AtomicBool::new(true),
+            lookups_wait: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// While on, every `lookup` pends once before answering, as a medium that
+    /// is not in memory does — so a caller reading ahead cannot have the
+    /// answer at once, and reads it in the next batch with whatever else the
+    /// pass asked for. The instrument for *"a step never reached reads
+    /// nothing"* (-K Amendment 5), which an index that answers at once cannot
+    /// see.
+    pub fn set_lookups_wait(&self, on: bool) {
+        self.lookups_wait.store(on, Ordering::Relaxed);
     }
 
     /// Refuse (`true`, the default) or answer (`false`) the waiting reads
@@ -336,10 +353,21 @@ impl crate::LocationIndex for UnreadableUnder {
         self.inner.len_prefix(prefix)
     }
     fn lookup<'a>(&'a self, path: &'a str) -> crate::IndexFuture<'a, Option<Hash>> {
-        if self.refuses(path) {
-            return self.refusal();
+        let answer: crate::IndexResult<Option<Hash>> = if self.refuses(path) {
+            Err(StoreError::Internal(format!(
+                "the index under {} could not be read (a test double)",
+                self.unreadable
+            )))
+        } else {
+            Ok(self.inner.get(path))
+        };
+        if self.lookups_wait.load(Ordering::Relaxed) {
+            return Box::pin(WaitOnce {
+                value: Some(answer),
+                pended: false,
+            });
         }
-        self.inner.lookup(path)
+        crate::index_ready(answer)
     }
     fn probe<'a>(&'a self, path: &'a str) -> crate::IndexFuture<'a, bool> {
         if self.refuses(path) {
@@ -485,6 +513,9 @@ impl ContentStore for RefusesCommit {
     }
     fn load_now(&self, hash: &Hash) -> Option<LoadResult> {
         Some(Ok(self.inner.get_now(hash)))
+    }
+    fn load_uncached<'a>(&'a self, hash: &'a Hash) -> LoadFuture<'a> {
+        self.load(hash)
     }
     fn remove(&self, hash: &Hash) -> bool {
         self.inner.remove(hash)

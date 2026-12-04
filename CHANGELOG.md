@@ -38,6 +38,14 @@ Each line links to the area that describes it. Every item there carries **Breaki
   means an empty grant. ([Authorization](#authorization-and-capabilities))
 - **Authority:** revocation is checked at every link of a chain; unknown restriction keys deny; a dead
   policy entry grants nothing. ([Authorization](#authorization-and-capabilities))
+- **Authority:** a stored subscription is re-armed at start only from the capability it names, which must
+  verify and grant `subscribe` over its pattern; `SubscriptionData` gains public fields.
+  ([Authorization](#authorization-and-capabilities), [Upgrade notes](#upgrade-notes))
+- **Wire:** a subscriber without tree `get` over its pattern is told only that something changed: its
+  notifications carry `subscription_id` and `event`, with no `uri` and no hash, and `uri` is optional in
+  the published descriptor. A pattern that covers `system/capability`, `system/runtime` or
+  `system/continuation` (`*`, `/*/*`) needs operator-class authority. `L1SubscriptionEvent.path` is an
+  `Option`. ([Authorization](#authorization-and-capabilities), [SDK](#sdk-and-bindings))
 - **Error enums** (matched exhaustively, so every added or removed variant breaks a `match`):
   `ProtocolError`, `WireError`, `PeerError`, `StoreError`, `CasError`, `TreeError`,
   `entity_content::VerifyError`, `VerifyCertError`, `QuorumError`, `CompareError`, `ForwardOutcome`,
@@ -45,6 +53,8 @@ Each line links to the area that describes it. Every item there carries **Breaki
 - **Storage traits:** `ContentStore::get` is removed and `load`/`header` are required; the write pipeline
   is a separate trait with awaited writes only; the consumer hooks are awaited only.
   ([Storage](#storage-contract-and-backends), [Write pipeline](#write-pipeline-and-write-scopes))
+- **Query indexes:** `SqliteQueryIndexes::new` takes the `SqliteStore` it indexes, so its rows commit in the
+  same transaction as the bindings. ([Storage](#storage-contract-and-backends))
 - **Browser stores:** IndexedDB is on-disk format version 2 and cannot be rolled back; OPFS writes a new
   journal record. ([Upgrade notes](#upgrade-notes), [Storage](#storage-contract-and-backends))
 - **Reads that fail are errors:** across every handler, a stored record that cannot be read is
@@ -52,19 +62,32 @@ Each line links to the area that describes it. Every item there carries **Breaki
   ([Reads](#reads-that-wait-and-fail))
 - **SDK:** the synchronous writes are removed; `put`/`put_cas` return a `WriteOutcome`; several reads and
   `content_remove` are `async`. ([SDK](#sdk-and-bindings))
-- **Compute:** `store` is an awaited pipeline write; `EvalContext` gains public fields.
-  ([Compute](#compute))
+- **Compute:** `store` is an awaited pipeline write; `EvalContext` gains fields and cannot be built with a
+  struct literal; a closure the request names reads only bindings it supplied or may read
+  (`scope_unreachable` otherwise). ([Compute](#compute))
+- **Continuation:** `install` takes its `dispatch_capability` only from the request's `included`; one merely
+  held is `404 dispatch_capability_not_found`. ([Authorization](#authorization-and-capabilities))
 - **Revision:** prefixes are absolute everywhere, and `/` now means every namespace this peer holds.
   ([Revision](#revision-tree-and-history))
 - **Revision:** `checkout`, `merge`, `cherry-pick` and `revert` check the caller's `put` on every path they
   bind, before any write; a caller without it is `403 capability_denied` and nothing moves.
   ([Revision](#revision-tree-and-history))
+- **Revision:** a version, snapshot or base hash the caller names is admitted only from the named prefix's
+  history (its head, branches and tags), read by a caller with tree `get` on the prefix itself; otherwise the
+  answer is the one a hash not held gets. Several `status`/`code` pairs changed (`version_not_found`,
+  `snapshot_not_found`, `base_not_found`, `branch_not_found`; `base_not_a_version` is gone); `fetch`,
+  `fetch-diff` and `log` are `403` without that `get`; `find-ancestor` requires `prefix`; every writing
+  operation that serves no principal is `403`. ([Revision](#revision-tree-and-history))
 - **Identity, quorum, attestation, signatures:** `system/signature` loses `algorithm`; `keep` is the one
   way to store a signature; many identity and quorum answers changed.
   ([Signatures and identity](#signatures-attestation-quorum-and-identity))
 - **Relay:** each hop is gated, and a hop the next relay refuses is `403`, not `200 forwarded`.
   ([Relay](#relay-and-handshake-advertisement))
-- **Published type descriptors:** eight added, three removed, several changed.
+- **Relayed delivery:** a carried request deposited in an inbox is executed by carried admission and
+  answered `202`, where it was filed and answered `200`; the terminal relay hop to a destination that
+  declares an inbox is a `system/inbox:receive` the relay authors. `HandlerContext` gains a field.
+  ([Relay](#relay-and-handshake-advertisement))
+- **Published type descriptors:** ten added, three removed, several changed.
   ([Descriptors](#published-type-descriptors))
 
 ### Upgrade notes
@@ -83,6 +106,13 @@ talks to another together.
 - **Re-minted at build:** the SDK's owner self-capability. A stored one without a record is replaced by a
   new token, which is recorded.
 - A revoked token stays revoked: a record never un-revokes.
+
+**Subscriptions.** A stored subscription is re-armed at start only when it names the capability its
+subscriber presented (`subscriber_capability`). 0.10.0 stored none, so after an in-place upgrade no
+existing subscription is re-armed: each subscriber subscribes again. A subscription made by a dispatch
+that serves no principal is live until the next start and is not re-armed after it. A stored subscription
+must also name its disclosure level (`disclosure`), which earlier builds of this release did not write; such
+a record is not re-armed either.
 
 **IndexedDB: roll forward only.** The IndexedDB store's on-disk format is version 2: one database whose
 headers commit in the same transaction as their entities. A 0.10.0 database is upgraded in place on first
@@ -273,16 +303,38 @@ the peer: `authenticate` and `renew` tokens, the reciprocal grant, `request` tok
 role-derived and controller capabilities, handler grants, and the SDK's owner, chain and delivery
 capabilities. If the record cannot be written, the operation fails and delivers nothing (`500
 storage_error` or `507 storage_full`). A peer that keeps its key and loses its tree honours nothing it
-issued before. A cached handshake token is handed back only while its record is held. A revoked root
-answers `403 capability_revoked` whether or not its record is held: a missing record yields to a
-revocation marker on any link of the chain. A serving peer drops the record of a root expired past
-`expires_at` plus its clock-skew allowance, at start and every ten minutes; a root with no `expires_at`
-keeps its record. API:
+issued before. A cached handshake token is handed back only while its record is held. **The record is
+checked as its own step, immediately after revocation of every link**, so a revoked root answers `403
+capability_revoked`, an expired chain `403 capability_expired` and a request outside the root's scope
+scope's `403 capability_denied`, whether or not the record is held; an unrecorded root that passes every
+earlier step is `403 capability_denied`. A record that cannot be read is `500 storage_error` at that step,
+and is never read for a request an earlier step refuses. A serving peer drops the record of a root expired
+past `expires_at` plus its clock-skew allowance, at start and every ten minutes; a root with no
+`expires_at` keeps its record. API:
 - `entity_protocol::VerifyContext` is `{ local: LocalPeer, author_deadline }`; `local_peer_id` and
   `supports_revocation` are removed. New: `LocalPeer::new(peer_id, identity, Issuance)`, where
-  `Issuance` is `Issuance::Records { held, marked }` (the issuer's record lookup and its revocation
-  marker lookup) or `Issuance::TheFramePeers`. New type alias `entity_protocol::MarkerLookup`.
+  `Issuance` is `Issuance::Records` (a root this peer signed owes its record) or
+  `Issuance::TheFramePeers`.
+- New: `entity_protocol::IssuanceStep` (`#[must_use]`), the record step a verified chain owes, discharged
+  with `IssuanceStep::discharge_record(&view)` after validity and revocation. `verify_capability_chain`
+  and `verify_capability_chain_structure` return `Result<IssuanceStep, ProtocolError>`;
+  `PendingChecks::discharge` returns the `IssuanceStep`; `verify_request_judging` returns
+  `(VerifiedRequest, IssuanceStep)`. `verify_request_with_ctx` runs the record step itself;
+  `verify_request` does not (it is the chain step alone). New provided method
+  `RevocationView::holds_issuance_record`.
 - New variants `ProtocolError::NoIssuanceRecord` (`403 capability_denied`) and `PeerError::Storage`.
+- **Wire: `system/capability/token` gains an optional `nonce`** (`primitive/bytes`), and its published
+  type descriptor changes with it. Every token this peer mints at runtime — a root or a link it delegates
+  itself: handshake and reciprocal tokens, `request` and `delegate` tokens, deliver tokens, role-derived
+  and controller capabilities, `register`'s grant, and the SDK's chain, delivery and handler grants —
+  carries 16 bytes from the operating system's random source, chosen by the minter and never by a
+  request. Two mints with equal fields are now two tokens with two records, and a root minted after a
+  restart never reproduces a revoked one's bytes. Configured authority re-issued at every start (handler
+  self-grants, the SDK's owner capability) carries none. A decoded token keeps the nonce it carried. The
+  handshake's re-mint loop draws a new nonce for a candidate a marker names, instead of stepping
+  `created_at`, and still refuses after eight. API: `CapabilityToken` gains the public field
+  `nonce: Option<Nonce>` (every struct literal must name it); new `entity_capability::Nonce`
+  (`fresh`, `from_wire`, `as_bytes`, `LEN`) and `entity_crypto::random_bytes`.
 - New: `entity_handler::{record_issuance_async, drop_issuance_record_async,
   holds_issuance_record_async, sweep_expired_issuance_records_async, IssuanceSweep}`.
 
@@ -337,6 +389,13 @@ keeps its record. API:
 - A continuation `deliver_to` whose path or operation contains `*` is `403 scope_exceeds_authority` at
   install (`entity_capability::deliver_to_names_a_pattern`). A result deliver token names exactly one
   handler, path and operation.
+- **A continuation `install` accepts its `dispatch_capability` only when the request carries it** in
+  `included` (`EXTENSION-CONTINUATION` §3.2 step 4; core §6.5, *a capability named only by hash is not
+  presented*). A capability this peer merely holds is answered **`404 dispatch_capability_not_found`**,
+  exactly as one it does not hold, before the chain is walked, and nothing is installed. Install used to
+  find it in the store: a writer in its chain installed a continuation under it, and one outside it got
+  `403 embedded_cap_unauthorized`. An unheld `dispatch_capability` was `404 chain_unreachable`. The SDK's
+  `ContinuationOps::install` and `follow` now carry the capability they name.
 
 #### Changed
 
@@ -348,16 +407,77 @@ keeps its record. API:
 
 #### Fixed
 
+- **A capability that is held and does not decode is refused, never passed unjudged.** A subscription's
+  `deliver_token` that does not decode is the `capability_denied` rejection (its expiry check was skipped
+  and the notification delivered), and a handler grant whose `minted_under` link does not decode is `403
+  permission_denied` (its validity check was skipped).
+- **An expired installation grant freezes its compute subgraph.** The check compared `expires_at`
+  (milliseconds) with the clock in seconds, so no installation grant ever expired; it now uses the
+  capability validity predicate.
 - **A subscription pattern matches a subtree only on its segment boundary** (core §5.4, as
   `EXTENSION-SUBSCRIPTION` §4.3 requires). `/P/secret/*` matched `/P/secretive/x` and delivered that entity
   under a grant of `/P/secret/*` only. The subscription engine now uses the capability matcher itself, and so
   do the SDK's watch filter and the Worker proxy's cache coverage, which had the same defect. A `/*/…`
   pattern now matches across peers as a capability pattern does.
+- **A grant exclude spelled with the peer wildcard now excludes the subtree it stands for** (core §5.2
+  `patterns_overlap`, post-0.8.3.33 -M DRAFT 2). Under a grant of `/*/*` excluding `/*/secret/*`, a pattern
+  target or subscription subject `/{P}/secret/*` was admitted — and the reverse spelling too — so a
+  subscription with `include_payload` was delivered the excluded entities' bytes. Overlap now reads `/*/` as
+  matching does, and a concrete operand is compared exactly. The same missing arm is fixed where it refused
+  instead: a deliver token over `/*/system/inbox/*`, and a HISTORY configuration on `/*/project/*`, which
+  recorded nothing. HISTORY's older bare spelling `*/project/*` is read as `/*/project/*`, so it no longer
+  matches the node `/{P}/project` itself.
 - **A CAS `409 hash_mismatch` no longer names the hash bound at the path.** A caller that may only `put`
   learned it from the message; one that may `get` asks for it.
+- **A stored subscription is not authority, so a peer re-decides each one at start** (`EXTENSION-SUBSCRIPTION`
+  §1.1: a direct `tree:put` *"bypasses the subscribe operation's validation"*). The start armed every record
+  under `system/subscription/` that decoded. A caller allowed only to `put` there could store a record with
+  any pattern, `include_payload` and its own delivery address, and after the next restart receive every
+  change on the peer with its body. `subscribe` now stores the hash of the capability the subscriber
+  presented (`subscriber_capability`) and keeps that capability with its chain. At start a record is armed
+  only when it names its own slot, its pattern is absolute, and the capability it names is held, decodes,
+  verifies in this peer's frame and is not revoked or expired. That capability must also be granted to the
+  record's `subscriber_identity` and grant `subscribe` over the pattern. `include_payload` is armed only when
+  the same capability grants tree `get` over the pattern; otherwise the subscription is armed without
+  its payload. A record that fails is skipped and logged by path. The start does not fail on it. A record or
+  capability that cannot be read still fails the start. **Breaking: yes.** `SubscriptionData` gains the
+  public field `subscriber_capability: Option<Hash>`. `Engine::with_identity` is added, and an engine built
+  without it re-arms nothing. `delivery_authority` now names the subscriber capability too.
+  `entity_protocol::stored_capability_verifies` is added: one verifier for a stored capability, used at
+  start and for a local dispatch's standing capability.
+- **A subscriber that may not read the paths it watches is not told what changed there.** A subscriber
+  holding `subscribe` but no tree `get` over its pattern received, for every write under it, the path and
+  the new and previous hashes. A hash names the content, so it confirms a guess about it, and a path under a
+  content namespace or a signature slot ends in one. `subscribe` now decides a disclosure level from the
+  subscriber's capability, with the same check `include_payload` makes (tree `get` over the whole pattern,
+  under the handler's declared `max_scope`). The level is `hashes` when that check passes and `event`
+  otherwise, and partial coverage is `event`. There is no third level. The level is stored on the
+  subscription as `disclosure`. An `event` notification carries `subscription_id` and `event` only, with
+  `uri`, `hash` and `previous_hash` absent. A `hashes` notification is unchanged. Such a subscription is
+  accepted, not refused. At start the level is derived again from the stored capability and the narrower of
+  the stored and derived levels is armed. A record that names no level, or one this build does not know, is
+  not armed. A body (`include_payload`) is bundled only at `hashes`. **Breaking: yes** (wire and API).
+  `SubscriptionData` gains the public field `disclosure: Option<Disclosure>`, and the enum
+  `entity_subscription::engine::Disclosure` is added.
+- **A subscription pattern that covers a sensitive family needs operator-class authority.** The check for
+  `system/capability/*`, `system/runtime/*` and `system/continuation/*` compared path segments, so it
+  caught `system/capability/x` and let through `*`, `/*`, `/*/*` and `/{peer}/*`, although each of those
+  matches every path in those families. It now asks whether the pattern overlaps any of the families, so
+  those patterns are refused with `403 sensitive_path` unless the caller's chain is operator-class. A
+  wildcard grant never is. **Breaking: yes:** a catch-all subscription (`*`) is refused.
+  `entity_capability::patterns_overlap` is now public.
 - **A handshake whose every candidate token is already revoked is refused** with `500 internal_error`
   (`PeerError::NoUnrevokedCandidate`). After eight collisions the responder recorded, signed and delivered
   the last candidate, which a revocation marker named.
+- **`system/content:get` serves a hash only when the namespace binds it and the caller may `get` that
+  leaf.** Before this, any caller with `get` on a namespace received any entity this peer held, whether or not
+  the namespace contained it and whether or not the caller's grant excluded `{namespace}/{hex(H)}`. Each hash
+  is now admitted only when `{namespace}/{hex(H)}` binds it and the caller's capability covers `get` on that
+  leaf, checked in `system/content`'s frame. A hash that fails either test is in `missing`, and the answer is
+  byte-identical to the one for a hash this peer does not hold. A refused leaf is never offered to the
+  substitute-source miss hook. A namespace binding that cannot be read answers `500 storage_error`. Content
+  stored without `ingest` into a namespace is no longer served from it. A caller with no `get` on the
+  namespace is refused as before.
 
 ### Signatures, attestation, quorum and identity
 
@@ -484,6 +604,11 @@ walk_attesting_chain_excluding, StoreReads, read_ahead_attestation, ReadingRecog
 **Breaking: yes.** The `persist` feature (`JournaledContentStore`, `JournaledLocationIndex`) is removed; it
 did not build on its own.
 
+**Breaking: yes. `entity_query::SqliteQueryIndexes::new(&SqliteStore)`** (was the shared
+`Arc<Mutex<Connection>>`). The query rows a dispatch writes are now held with its other writes and committed
+in the same SQLite transaction, so a refused commit leaves no query match for a binding that never landed. The
+on-disk tables are unchanged.
+
 **Breaking: yes. The IndexedDB store** (`entity_store::idb`) is rebuilt as a bounded write-behind store:
 - **On-disk format version 2** (see [Upgrade notes](#upgrade-notes)). New: `IDB_VERSION`,
   `stored_version`, `index_db_name`, `BootReport`, `IdbStore::{open_with, boot_report}`.
@@ -520,7 +645,10 @@ did not build on its own.
   together. A write the database refuses fails the dispatch (`500 storage_error`, `507 storage_full`) and
   nothing it wrote is kept. Change announcements wait for the commit. A compare-and-swap compares against
   another open scope's pending write, so two dispatches cannot both win one path. Writes through
-  `SqliteStore::connection()` (including the SQLite query indexes) are outside every scope.
+  `SqliteStore::connection()` are outside every scope; a table derived from the bindings attaches with
+  `SqliteStore::attach` and commits inside the scope's transaction, as the SQLite query indexes now do.
+- **The in-memory query indexes follow the write scope**: over a store that commits later (IndexedDB, OPFS),
+  a dispatch's index changes apply when its writes are kept and are dropped if the commit is refused.
 - **SQLite: no failure poisons the store.** A failed read with no error channel panics its caller after
   releasing the connection, and every other caller goes on. `SqliteContentStore::load` answers `Err` for a
   failed read or for bytes that do not re-hash. A binding row whose hash does not decode is an error, not an
@@ -529,6 +657,13 @@ did not build on its own.
 #### Added
 
 - `FlushHealth::index_bytes` and `MemoryLocationIndex::index_bytes`: the bytes the index holds.
+- `entity_store::sqlite::SqliteDerived`, `SqliteStore::{attach, enlist}`, and `Clone` for `SqliteStore`: a
+  table derived from the bindings, written inside each write scope's transaction.
+- `entity_query::QueryIndexStore::is_persistent` (defaulted `false`; `true` for `SqliteQueryIndexes`) and
+  `entity_query::rebuild`, which rebuilds an index from every binding and fails on a body it cannot read.
+- `ContentStore::load_uncached`: `load`'s answer, without keeping a body read from disk in the store's
+  cache. Defaulted to `load`; the IndexedDB and OPFS stores override it, and a wrapping store should
+  forward it.
 - `entity_store::test_suite` is public behind the `testing` feature: `run_content_cases` and
   `run_index_cases` are the closed lists every backend must pass. `entity_store::testing::ColdBodiesStore`
   (`make_cold`, `make_all_cold`, `set_loads_wait_once`, `waited`) simulates a store whose bodies are on
@@ -540,6 +675,16 @@ did not build on its own.
   `_` and `%` as wildcards and ignored case).
 - SQLite: `list` and `len_prefix` no longer panic on a prefix ending in a character whose UTF-8 ends in
   `0xBF`.
+- **A query after a browser reload answers what it answered before.** On IndexedDB and OPFS the query
+  index is in memory and started empty at every boot, so `find` and `count` saw nothing written before a
+  reload. A peer whose query index does not persist now rebuilds it from the stored bindings when it is
+  built; a body that cannot be read fails the build (`query index rebuild: …`) rather than leaving it out.
+  The rebuild reads each body without caching it, so a reload does not leave every stored body in memory.
+- SQLite: the query index no longer panics on a failed write, and a row that cannot be decoded stops the
+  read instead of being dropped from the answer.
+- The Web Worker host's subscription snapshot waits for every body, so a held entity whose body was not in
+  memory is in it (it was left out, and the main-thread mirror then reported it absent). Changes that land
+  while the snapshot is read are sent after it, in order. A snapshot that cannot be read fails the subscribe.
 
 ### Write pipeline and write scopes
 
@@ -678,10 +823,19 @@ the published-root head, or the seed policy entry's install-once check.
   exactly once.
 - `store` with no capability is `permission_denied`.
 
+**Breaking: yes. A closure the request names reads only what the request supplied or the evaluation may
+read** (`EXTENSION-COMPUTE` §2.3 N4 as bounded by A-67's COMPUTE row):
+- A closure built by this evaluation keeps reading its captured values directly (N4). Any other closure, such
+  as one carried in the request or stored by an earlier evaluation, resolves each `kind:"entity"` binding only
+  from the request's `included` or through the evaluation's own access model. A binding the store merely
+  holds is `scope_unreachable`, the same answer as one not held. Such closures used to return any held entity.
+- A closure whose environment is not held is `scope_unreachable`. It used to run over an empty scope.
+
 **Breaking: yes. API:**
 - `EvalContext` gains public fields `bodies` (a body resolver, `with_bodies`), `incomplete`
   (`with_incomplete`) and `tree` (`with_tree`, new trait `eval::TreeAccess`). An evaluation built without a
-  `tree` refuses every `store`. Code that builds `EvalContext` with a struct literal must add them.
+  `tree` refuses every `store`. It also gains a crate-private field (the scopes the evaluation created), so it
+  can no longer be built with a struct literal; use `EvalContext::new` and the `with_*` setters.
 - `dispatch_entity_native_async` takes the write pipeline (`Arc<dyn WritePipeline>`) in place of the
   location index.
 - `ComputeEngine::register_subgraph_dependencies` is replaced by `dependency_paths` and
@@ -731,6 +885,45 @@ the published-root head, or the seed policy entry's install-once check.
   as the ceiling, before the first write; one path denied is `403 capability_denied` and nothing is
   written, head included. These writes were not checked at all. A merge that serves no caller and is not
   the peer's own act binds nothing. The revision handler declares `max_scope` (tree `get`/`put` on `/*/*`).
+  The check runs before the head moves too: a refused `checkout`, three-way `merge`, `cherry-pick` or
+  `revert` used to answer `403` with the head already advanced.
+- **A hash the caller names is authority to nothing** (`PROPOSAL-POST-0.8.3.33-L` L1–L3, Amendments 2–5;
+  the REVISION rows of `PROPOSAL-A-BINDING-ADMITS-ONLY-WHAT-ITS-CALLER-SUPPLIED-OR-COULD-ALREADY-READ`
+  DRAFT 3 and its Amendment 2). Under a caller's capability:
+  - A version named at `checkout`, `merge`, `cherry-pick`, `revert`, `branch` (`from`), `tag`
+    (`version`), `diff`, `log` (`start_at`) and `find-ancestor` is admitted only when it is reachable,
+    by parent links, from the prefix's head, a branch or a tag, and the caller may `get` the prefix
+    itself. Anything else — another history's version, a version no reference keeps, a hash not held —
+    is **`404 version_not_found`**, with the same bytes, and nothing is written. These rows used to act
+    on any version the store held (`cherry-pick`/`revert` answered `400` for one it did not; `log`
+    answered `200` with no versions; `find-ancestor` `200` with no ancestor; `branch` and `tag` pointed
+    at any hash, held or not).
+  - **`find-ancestor` requires `prefix`** (`400 invalid_params` without it), and answers no ancestor
+    only for two admitted versions.
+  - **`fetch`, `fetch-diff` and `log` are `403 capability_denied`** for a caller without tree `get` on
+    the prefix itself; `get` under a subtree reads no history.
+  - **`fetch-entities`**: a snapshot that is not the root of a version of the history is **`404
+    snapshot_not_found`** (was `400 snapshot_not_found`, and `404 no_head` for a prefix with none).
+  - **A trie node with any binding the caller may not `get` is withheld** as not held: `missing` at
+    `fetch-entities`, left out of `fetch`'s `included`, not carried by `fetch-diff`. A leaf is served only
+    at a path the caller may `get`.
+  - **`fetch-diff`**: a `base` that is not a version of the history is `404 base_not_found` whether or not
+    it is held; **`400 base_not_a_version` is removed.** A leaf the closure must carry and this peer does
+    not hold is **`502 incomplete_walk`** (`missing_hash`, `declared_by`), never a shorter envelope.
+  - **`resolve`** binds `resolved` only if it is what the conflict's path (or its conflict path) already
+    binds and the caller may `get` that path; otherwise `404 resolved_not_found`. Write new content with
+    `system/tree:put` first.
+  - **`checkout` by a branch that does not exist is `404 branch_not_found`** (was `400 invalid_params`).
+  - **`pull`** fetches a node or value it holds only for someone else instead of skipping it, admits the
+    trie of every version the merge will make reachable, and answers `502 remote_fetch_failed` when the
+    remote does not send a whole trie (it merged over what had arrived).
+  A peer-root dispatch (the owner) is not judged by the rule; its version rows still answer `404
+  version_not_found` for a version not held.
+- **A REVISION operation that writes and serves no principal is `403 capability_denied`** before its first
+  write (KEPT §3f.5, H-13): `commit`, `config`, `merge-config`, `merge`, `cherry-pick`, `revert`,
+  `checkout`, `branch`/`tag` create and delete, `resolve`, `push`, `pull`. `config` and `merge-config`
+  answered `200` and wrote. A history read with no principal and not as the peer's own act reads nothing,
+  so a `pull` from this peer itself is refused at its own `fetch`.
 
 #### Added
 
@@ -750,6 +943,8 @@ the published-root head, or the seed policy entry's install-once check.
   refused releases it.
 - `local/files` unbinds a deleted file only when the root is present and readable and the file is not found.
 
+- **REVISION config CAS conflicts name no current hash.** `config` set and delete (`409 config/concurrent-modification`) and `merge-config` (`409 stale_expected_hash`) answered `expected …, actual <hash>`, disclosing the bound value to a caller that may only write it. The status/code pairs are unchanged; a caller that may `get` the path asks `system/tree:get`.
+
 ### Relay and handshake advertisement
 
 #### Breaking
@@ -761,6 +956,29 @@ the published-root head, or the seed policy entry's install-once check.
   `ForwardCtx` gains `handler_grant`. `system/relay` declares the grant the gate reads.
 - `relay:forward` answers `500 storage_error` when a route or the destination's inbox-relay declaration is
   stored but cannot be read.
+- **Carried admission** (`EXTENSION-INBOX` §3.2a, §9.1). A `system/inbox:receive` whose content is a
+  `system/inbox/carried` — or a relay's inner `system/envelope` with one as its root — now **executes** the
+  carried request: once, at its `audience`, before the deadline its author signed, under the request's own
+  capability and never the depositor's. The depositor is answered `202` with `{admitted: true}`. Until now
+  the inbox filed such a request in its mailbox, answered `200`, and never ran it. The depositor's refusals
+  are `400 invalid_request` (a wrapper or request that does not decode, no `deliver_to`, an `audience`
+  that is not this peer, an `expires_at` beyond the carried horizon), `401 authentication_failed` (the
+  wrapper or the request not signed by the request's `author`), `403 request_expired` (the wrapper's
+  deadline has passed) and `409 duplicate_request_id` (already admitted). A refusal by the request's own
+  verification is delivered once to its `deliver_to` as a `system/inbox/delivery` carrying the refusal's
+  `status` and error. Admission records are kept at `system/inbox/admitted/{hex(hash)}` until
+  `expires_at` plus the skew allowance. The carried horizon defaults to one hour
+  (`entity_inbox::DEFAULT_CARRIED_HORIZON_MS`; `InboxHandler::with_carried_horizon_ms`).
+- **The terminal relay hop** (`EXTENSION-RELAY` v1.6 §3.1.1). When the destination's verified inbox-relay
+  declaration names an `inbox`, the terminal relay delivers the inner envelope, unaltered, as the content
+  of a `system/inbox:receive` it authors there, and answers the destination's refusal of that deposit as
+  the hop's own. With no declared inbox it delivers the inner envelope's bytes as before. `ForwardCtx`
+  gains `carried_inbox`; `InboxRelayData` gains `inbox` and `carried_horizon_ms`; the `system/relay` grant
+  adds `system/inbox` `receive`.
+- `HandlerContext` gains `admit_carried` (`entity_handler::AdmitCarriedFn`), set by the dispatcher on every
+  context it builds, with a builder setter. A struct literal must name it.
+- New: `entity_types::InboxCarriedData`, `TYPE_INBOX_CARRIED`, `INBOX_ADMITTED_PREFIX`;
+  `entity_protocol::carried::carried_admission_structure_refusal`.
 
 #### Changed
 
@@ -787,6 +1005,10 @@ the published-root head, or the seed policy entry's install-once check.
 - **`PeerContext::bundle_cross_peer_chain` is `async`**, and refuses a held link it cannot read.
 - The SDK's owner self-capability revocation check and the subscribe's delivering-engine identity refuse
   an unreadable read instead of treating it as absent.
+- **`L1SubscriptionEvent.path` is `Option<String>`.** It is `None` for a notification at the `event`
+  disclosure level, which names no path. Such notifications used to be dropped. `new_hash` and
+  `previous_hash` are `None` with it. A follow mirror skips them, and so does the Web Worker host, which
+  does not turn them into a `Change`. The Godot binding reports an empty path.
 
 #### Added
 
@@ -827,13 +1049,16 @@ the `409` on a replayed durable request and the `412` are gone, and nothing is p
 **Breaking: yes.** Besides the changes named above, the published descriptor set changed:
 - **Added:** `system/protocol/connect/session-proof`, `system/signature/keep-request`,
   `system/signature/keep-result`, `system/revision/merge-params`, `system/revision/pull-params`,
-  `system/capability/multi-granter-group`, `system/capability/withdrawal`,
-  `system/capability/revoke-result`.
+  `system/revision/ancestor-params` (`prefix` required), `system/capability/multi-granter-group`, `system/capability/withdrawal`,
+  `system/capability/revoke-result`, `system/inbox/carried`.
 - **Removed:** `system/durability-request`, `system/durability-result`,
   `system/durability-advertisement`.
-- **Changed:** `system/signature` (no `algorithm`), `system/quorum/verify-result` (`reason?`), the connect
-  types (session proof `channel` and `declarations` required, `once_max_ms`), and
-  `system/protocol/execute` (`audience`, `expires_at`, `once`; no `durability_request`).
+- **Changed:** `system/peer/inbox-relay` (`inbox?`, `carried_horizon_ms?`), `system/signature` (no
+  `algorithm`), `system/quorum/verify-result` (`reason?`), the connect
+  types (session proof `channel` and `declarations` required, `once_max_ms`),
+  `system/protocol/execute` (`audience`, `expires_at`, `once`; no `durability_request`),
+  `system/subscription` (`subscriber_capability?`, `disclosure?`), and
+  `system/subscription/notification` (`uri` is optional).
 
 No published artifact path moved other than the removed `extensions/durability/` crate.
 

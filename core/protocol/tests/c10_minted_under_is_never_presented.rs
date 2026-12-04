@@ -127,6 +127,7 @@ fn root(local: &Id, holder: &Id, minted_under: Option<Hash>) -> CapabilityToken 
         expires_at: Some(now + 10_000_000),
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     }
 }
 
@@ -144,6 +145,7 @@ fn child(holder: &Id, parent_hash: Hash, minted_under: Option<Hash>) -> Capabili
         expires_at: Some(now + 10_000_000),
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     }
 }
 
@@ -215,10 +217,7 @@ fn verify(local: &Id, env: &Envelope) -> Result<(), ProtocolError> {
     let frame = LocalPeer::new(
         &local.peer_id,
         local.hash,
-        entity_protocol::Issuance::Records {
-            held: &|_| true,
-            marked: &|_| false,
-        },
+        entity_protocol::Issuance::Records,
     );
     let ctx = entity_protocol::VerifyContext::new(frame);
     entity_protocol::verify_request_staged(env, &ctx).map(|_| ())
@@ -351,6 +350,7 @@ fn a_register_minted_grant_presented_back_is_refused_rather_than_read_as_a_root(
         expires_at: Some(now + 10_000_000),
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
 
     // Presented by the peer itself, so `grantee == author` holds and nothing

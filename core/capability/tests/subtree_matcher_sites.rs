@@ -17,31 +17,71 @@
 //! (b) that the scan still finds the shapes it looks for (the positive
 //! control). A new file in the set is not necessarily wrong: it owes a line
 //! here saying why it does not restate §5.4 — or it calls `matches_pattern`.
+//!
+//! ⛔ **The scan is two rules wide, not one** (-M DRAFT 2, G-20c-4). A
+//! hand-rolled matcher can drop the segment boundary (G-20c-1) **or** read
+//! `/*/` as the character `*` — §5.2's own `patterns_overlap` did, and so a
+//! grant exclude `/*/secret/*` was skipped for the target `/{P}/secret/*`. go
+//! found the same missing arm at three more sites, so the shapes below include
+//! every way this tree spells a peer-wildcard test (`/*/` and HISTORY's bare
+//! `*/`) and a bare trailing `*` (the shape `scope_includes` uses, which the
+//! two `/*` shapes could not see). ⚠ A widening can silently narrow: every
+//! file the old two shapes found is still found (`the_scan_still_sees_…`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// The shapes a hand-rolled subtree test starts from.
-const SHAPES: &[&str] = &["strip_suffix(\"/*\")", "ends_with(\"/*\")"];
+/// The shapes a hand-rolled pattern test starts from: a trailing subtree
+/// wildcard (with or without its `/`), and a leading peer wildcard.
+const SHAPES: &[&str] = &[
+    "strip_suffix(\"/*\")",
+    "ends_with(\"/*\")",
+    "strip_suffix('*')",
+    "ends_with('*')",
+    "strip_suffix(\"*\")",
+    "ends_with(\"*\")",
+    "trim_end_matches('*')",
+    "strip_prefix(\"/*/\")",
+    "starts_with(\"/*/\")",
+    "strip_prefix(\"*/\")",
+    "starts_with(\"*/\")",
+];
 
-/// Non-test source files allowed to strip or test a trailing `/*`, and why.
+/// Non-test source files allowed to carry one of [`SHAPES`], and why.
 const SITES: &[(&str, &str)] = &[
     (
         "core/capability/src/lib.rs",
-        "`matches_pattern` itself (§5.4), `matches_id_pattern` (§5.2's id-scope, a literal compare), \
-         and `strip_wildcard` for `patterns_overlap` (-M DRAFT 2 owes it the peer-wildcard arm, G-20c-4)",
+        "`matches_pattern` itself (§5.4), `canonicalize`'s `*/` → NEVER_MATCH arm, \
+         `matches_id_pattern` (§5.2's id-scope, a literal compare), and `patterns_overlap` with \
+         `strip_wildcard` — -M DRAFT 2's peer-wildcard arm and M3's concrete arm, rows `m_rows.rs`",
+    ),
+    (
+        "core/entity/src/lib.rs",
+        "`EntityUri::qualify_path`'s `*/` → NEVER_MATCH arm, `canonicalize`'s twin; matches nothing",
     ),
     (
         "core/peer/src/http_live/scope.rs",
-        "derives a namespace prefix to BUILD a bind path from; matches nothing",
+        "derives a namespace prefix to BUILD a bind path from, and an ancestor prefix for listing \
+         discovery; the decision is `permits_tree_get`. ⚠ Neither reads `/*/` (a fail-closed \
+         functional miss, -M §7's class, not built)",
     ),
     (
         "extensions/history/src/engine.rs",
-        "`matches_history_pattern`: a copy WITH the boundary, owed to the -M sweep (G-20c-4)",
+        "`matches_history_pattern` reads HISTORY's legacy bare `*/rest` as `/*/rest` and then IS \
+         `matches_pattern` (-M sweep, G-20c-4)",
+    ),
+    (
+        "extensions/subscription/src/lib.rs",
+        "`scope_includes`: the deliver-token PRE-check over `handlers`/`operations` id-scopes and \
+         the URI; its `/*/` arm calls `matches_pattern` (-M sweep, G-20c-4). Delivery re-checks",
     ),
     (
         "extensions/query/src/index.rs",
         "a TYPE filter (`system/*`), not a path pattern",
+    ),
+    (
+        "extensions/query/src/pending.rs",
+        "`type_matches`: a scope's pending rows answered by the same TYPE filter, not a path pattern",
     ),
     (
         "extensions/query/src/sqlite_index.rs",
@@ -49,7 +89,8 @@ const SITES: &[(&str, &str)] = &[
     ),
     (
         "extensions/revision/src/engine.rs",
-        "`glob_match`/`valid_exclude_pattern`: §4.4.17's exclude grammar, keeps the `/`",
+        "`glob_match`/`valid_exclude_pattern`/`exclude_covers`: REVISION §4.4.17's closed exclude \
+         grammar over PREFIX-RELATIVE subjects, which have no peer segment for `/*/` to stand for",
     ),
     (
         "extensions/revision/src/merge.rs",
@@ -100,6 +141,10 @@ fn non_test(source: &str) -> &str {
 }
 
 fn found() -> BTreeMap<String, usize> {
+    found_with(SHAPES)
+}
+
+fn found_with(shapes: &[&str]) -> BTreeMap<String, usize> {
     let root = repo_root();
     let mut files = Vec::new();
     for r in ROOTS {
@@ -110,7 +155,7 @@ fn found() -> BTreeMap<String, usize> {
         let Ok(src) = std::fs::read_to_string(&f) else {
             continue;
         };
-        let n: usize = SHAPES
+        let n: usize = shapes
             .iter()
             .map(|s| non_test(&src).matches(s).count())
             .sum();
@@ -135,6 +180,61 @@ fn the_scan_still_sees_the_shapes_it_looks_for() {
         f.contains_key("core/capability/src/lib.rs"),
         "the scan no longer finds `matches_pattern`'s own `strip_suffix(\"/*\")`: {f:?}"
     );
+    // One control per shape FAMILY, each on a file known to carry it — a
+    // family the scan has stopped seeing would otherwise pass vacuously.
+    for (shapes, file, what) in [
+        (
+            &["starts_with(\"/*/\")", "strip_prefix(\"/*/\")"][..],
+            "core/capability/src/lib.rs",
+            "`matches_pattern`'s and `patterns_overlap`'s peer-wildcard arms (-M)",
+        ),
+        (
+            &["strip_prefix(\"*/\")"][..],
+            "extensions/history/src/engine.rs",
+            "HISTORY's legacy bare `*/rest` reading",
+        ),
+        (
+            &["ends_with('*')"][..],
+            "extensions/subscription/src/lib.rs",
+            "`scope_includes`'s bare trailing `*`",
+        ),
+    ] {
+        assert!(
+            found_with(shapes).contains_key(file),
+            "the scan no longer sees {what} in {file}: the {shapes:?} family has gone blind"
+        );
+    }
+}
+
+/// -M's arm is owed by `patterns_overlap` and nothing in the scan can see a
+/// DELETED arm (an absence passes either rule). The behaviour is the rows'
+/// (`m_rows.rs`); this pins that the arm and its helper still exist by name,
+/// so a refactor that drops them fails here with the reason, not only there.
+#[test]
+fn patterns_overlap_still_reads_the_peer_wildcard() {
+    let src =
+        std::fs::read_to_string(repo_root().join("core/capability/src/lib.rs")).expect("read");
+    let body = non_test(&src);
+    let start = body
+        .find("fn patterns_overlap(")
+        .expect("patterns_overlap exists");
+    let end = body[start..]
+        .find("\n}\n")
+        .map(|e| start + e)
+        .expect("its body ends");
+    let f = &body[start..end];
+    for needle in [
+        "if !is_pattern(a)",
+        "if !is_pattern(b)",
+        "starts_with(\"/*/\")",
+        "after_peer(a)",
+    ] {
+        assert!(
+            f.contains(needle),
+            "`patterns_overlap` no longer contains `{needle}` — -M DRAFT 2's M1/M3 arms are owed \
+             (core §5.2); rows M-a…M-j in `m_rows.rs`"
+        );
+    }
 }
 
 #[test]
@@ -145,12 +245,12 @@ fn every_file_that_strips_a_trailing_wildcard_is_named_with_why_it_is_not_a_seco
     let stale: Vec<&String> = named.iter().filter(|n| !found.contains(n)).collect();
     assert!(
         unnamed.is_empty(),
-        "a file hand-strips a trailing `/*` and is not named here: {unnamed:?}. If it matches a \
+        "a file carries a hand-rolled pattern shape (a trailing `*`/`/*`, or a leading `/*/`/`*/`) and is not named here: {unnamed:?}. If it matches a \
          path against a pattern, call `entity_capability::matches_pattern` (core §5.4); otherwise \
-         name it in SITES with the reason it is not a second subtree matcher"
+         name it in SITES with the reason it is not a second matcher (neither §5.4 subtree nor -M peer wildcard)"
     );
     assert!(
         stale.is_empty(),
-        "named in SITES but no longer stripping a trailing `/*` — remove the line: {stale:?}"
+        "named in SITES but no longer carrying any of SHAPES — remove the line: {stale:?}"
     );
 }

@@ -2679,25 +2679,24 @@ pub(crate) async fn build_connection_grant_response(
             expires_at: policy_expiry,
             not_before: None,
             delegation_caveats: None,
+            // -K §3.6: a runtime mint draws its own nonce (Amendments 2–4).
+            nonce: Some(entity_capability::Nonce::fresh()),
         };
         let mut cap_entity = cap_token
             .to_entity_with_format(active_format)
             .map_err(|e| PeerError::ConnectionError(format!("build cap token: {}", e)))?;
-        // ⛔ **A fresh mint in the SAME MILLISECOND as a token since revoked is
-        // byte-identical to it, and so is already revoked** (go's T-2, second
-        // half). The token is a function of its fields alone, and `created_at`
-        // is the only one that moves — so step it until the hash is one no
-        // marker names. Eight attempts is a bound, not a retry loop: a ninth
-        // collision means something other than the clock is wrong.
-        //
-        // ⚠ **`expires_at` moves with `created_at` only when there IS one** —
-        // rev 10 made a named key's token non-expiring, so the step must handle
-        // `None` rather than assuming the field is there (go hit this).
+        // ⛔ **A candidate a marker names is never handed out, and the loop
+        // REDRAWS THE NONCE** (-K Amendments 2–4; go's T-2, G-20c-1 item 4).
+        // Every runtime mint carries a fresh 16-byte nonce, so a collision with
+        // a revoked token is a CSPRNG failure, not a clock coincidence: the
+        // loop draws again rather than stepping `created_at` (a clock that
+        // can be set back was the only thing the old step varied). Eight
+        // attempts is a bound, not a retry loop.
         //
         // ⛔ **And the bound REFUSES** (G-20c-1 item 4, -K Amendment 3): a
-        // candidate still marked after the last attempt is never returned. The
-        // loop this replaced fell out of its eighth attempt and recorded and
-        // signed that candidate, already revoked, whatever it had just read.
+        // candidate still marked after the last attempt is never returned —
+        // `500 internal_error`. The loop this replaced fell out of its eighth
+        // attempt and recorded and signed that candidate, already revoked.
         let mut attempts = 0;
         loop {
             // ⛔ A marker that could not be read is `500`, never *not revoked*:
@@ -2717,8 +2716,7 @@ pub(crate) async fn build_connection_grant_response(
             if attempts > 8 {
                 return Err(PeerError::NoUnrevokedCandidate);
             }
-            cap_token.created_at += 1;
-            cap_token.expires_at = cap_token.expires_at.map(|e| e + 1);
+            cap_token.nonce = Some(entity_capability::Nonce::fresh());
             cap_entity = cap_token
                 .to_entity_with_format(active_format)
                 .map_err(|e| PeerError::ConnectionError(format!("build cap token: {}", e)))?;
@@ -3088,6 +3086,7 @@ pub(crate) async fn dispatch_request_on_session(
         shared,
         session_peer_id,
         session,
+        false,
     ))
     .await;
     match kept {
@@ -3109,12 +3108,36 @@ pub(crate) async fn dispatch_request_on_session(
     }
 }
 
-/// [`dispatch_request_on_session`]'s dispatch, inside its write scope.
+/// ⛔ **Carried admission's dispatch** (`EXTENSION-INBOX` §3.2a step 5): the
+/// carried EXECUTE runs through **this** dispatcher — every step of §5.2's
+/// `verify_request` order, its own `expires_at` and its `once` — as its
+/// author's request, and **never** a second verification written for it
+/// (`AGENTS.md`: one rule, every statement).
+///
+/// What differs from a request on a session is only what §4.2a says differs:
+/// it arrived on no session, so it is **carried** (it runs under its own
+/// `capability`; no session grant exists to lend) and **unprotected** (the
+/// structure step requires its `expires_at`, whoever deposited it), its
+/// `audience` is judged as on a session, and it may not target the connect
+/// path, which is a session's own exchange.
+///
+/// ⚠ **No write scope of its own.** It runs inside the depositing `receive`'s
+/// scope, so the admission record and whatever the dispatch writes
+/// synchronously commit with the receive, before the depositor is answered. A
+/// request naming `deliver_to` (every admitted one does, §3.2a step 1) runs its
+/// handler in a spawned task, which is its own root, exactly as a direct one.
+pub(crate) async fn dispatch_carried(envelope: &Envelope, shared: Arc<PeerShared>) -> Envelope {
+    dispatch_request_unsaved(envelope, shared, None, None, true).await
+}
+
+/// [`dispatch_request_on_session`]'s dispatch, inside its write scope; or,
+/// with `carried`, [`dispatch_carried`]'s, inside its depositor's.
 async fn dispatch_request_unsaved(
     envelope: &Envelope,
     shared: Arc<PeerShared>,
     session_peer_id: Option<&str>,
     session: Option<&AuthenticatedSession>,
+    carried: bool,
 ) -> Envelope {
     // Extract request_id for error responses
     // ⛔ **A REFUSAL THAT READ NO `request_id` CARRIES THE EMPTY STRING
@@ -3274,6 +3297,23 @@ async fn dispatch_request_unsaved(
         let bare_path = EntityUri::extract_handler_path(&fields.uri);
         let handler_path = EntityUri::qualify_path(bare_path, local_pid.as_str());
         if handler_path == format!("/{}/{}", local_pid.as_str(), entity_protocol::CONNECT_PATH) {
+            // ⛔ **A carried request never reaches the connect handler**
+            // (§4.2a: the connect operations are a session's own; a carried
+            // request arrived on none). `400 invalid_request`, ahead of every
+            // connect arm — otherwise a carried `authenticate` would be
+            // answered `409 connection_already_established` about a session
+            // it was never on.
+            if carried {
+                return build_error_response(
+                    &fields.request_id,
+                    STATUS_BAD_REQUEST,
+                    "invalid_request",
+                    "a carried EXECUTE cannot target system/protocol/connect: the connect \
+                     operations are a session's own, and a carried request arrived on none \
+                     (§4.2a; EXTENSION-INBOX §3.2a step 5)",
+                )
+                .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
+            }
             // §4.7's two post-established connect rows. Both are reached only
             // here — `dispatch_request` runs exclusively post-Established, so
             // the state is implied by the call site rather than re-tested.
@@ -3644,7 +3684,13 @@ async fn dispatch_request_unsaved(
         // (and has already returned above), and §4.2a is a rule about what a
         // *session* carries — an http-poll request has no session to be lifted
         // off.
-        if session.is_some()
+        // ⚠ **A carried request is judged here too** (`carried`): it is
+        // the request §4.2a's rule exists for, lifted off its author's session
+        // and presented by someone else. Carried admission's step 1 refuses it
+        // first, answering the depositor; this is the same rule on the road
+        // that executes it, so a caller of `dispatch_carried` that skipped step
+        // 1 still cannot run a request addressed elsewhere.
+        if (session.is_some() || carried)
             && fields.author.is_some()
             && fields.audience.as_deref() != Some(local_pid.as_str())
         {
@@ -3706,20 +3752,31 @@ async fn dispatch_request_unsaved(
         // `author` whose target is not the connect path fails §5.2's signature
         // step, so it is `401 authentication_failed` (B C-14) — unchanged by
         // this replacement.
-        if let Some(author) = fields.author {
-            if let Some((status, code, message)) = entity_protocol::carried::structure_refusal(
-                author,
-                fields.expires_at,
-                session.map(|s| s.facts()).as_ref(),
-            ) {
-                tracing::warn!(
-                    request_id = %fields.request_id,
-                    "inbound authored EXECUTE is unprotected and carries no `expires_at` \
-                     (§4.2a as replaced)"
-                );
-                return build_error_response(&fields.request_id, status, code, &message)
-                    .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
-            }
+        //
+        // ⛔ **A request carried admission dispatches is unprotected by
+        // construction**, whoever deposited it — the depositor's session is
+        // not the request's, so it is never read here
+        // (`carried_admission_structure_refusal`).
+        let structure = if carried {
+            entity_protocol::carried::carried_admission_structure_refusal(fields.expires_at)
+        } else {
+            fields.author.and_then(|author| {
+                entity_protocol::carried::structure_refusal(
+                    author,
+                    fields.expires_at,
+                    session.map(|s| s.facts()).as_ref(),
+                )
+            })
+        };
+        if let Some((status, code, message)) = structure {
+            tracing::warn!(
+                request_id = %fields.request_id,
+                carried,
+                "inbound authored EXECUTE is unprotected and carries no `expires_at` \
+                 (§4.2a as replaced)"
+            );
+            return build_error_response(&fields.request_id, status, code, &message)
+                .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
         }
 
         // ⛔ **§6's structural refusals for `once`, beside §3's** (§4.2b item
@@ -3792,25 +3849,13 @@ async fn dispatch_request_unsaved(
             let h = ra.locate(&entity_hash::invariant_signature_path(&signer_pid, target))?;
             ra.entity(&h)
         };
-        // -K §5.5: root trust reads this peer's issuance records, and a
-        // missing one yields to a held marker (DRAFT 2 §3.3).
-        let holds_record = |root: &entity_hash::Hash| {
-            entity_handler::holds_issuance_record_via(&pid_string, root, |p| ra.locate(p))
-        };
-        let marked = |link: &entity_hash::Hash| {
-            entity_protocol::RevocationView::marker_exists(
-                &crate::revocation::PeerRevocationView::new(&pid_string, ra),
-                link,
-            )
-        };
+        // -K §5.5: a root this peer signed owes its issuance record, read as
+        // its own step after revocation (DRAFT 3; the record step below).
         let verify_ctx = entity_protocol::VerifyContext::new(
             entity_protocol::LocalPeer::new(
                 &pid_string,
                 shared.identity_hash,
-                entity_protocol::Issuance::Records {
-                    held: &holds_record,
-                    marked: &marked,
-                },
+                entity_protocol::Issuance::Records,
             )
             .with_signature_lookup(&signature_from_pointer),
         )
@@ -4510,8 +4555,45 @@ async fn dispatch_request_unsaved(
         )
         .await
     };
-    match discharged {
+    let record_step = match discharged {
         Err(e) => return storage_refusal_response(&request_id, envelope, &e, "revocation"),
+        Ok(Err(e)) => return verification_error_response(envelope, &request_id, e),
+        Ok(Ok(step)) => step,
+    };
+
+    // ⛔ **-K's ISSUANCE RECORD — ITS OWN STEP, IMMEDIATELY AFTER REVOCATION
+    // `[MUST]`** (post-`0.8.3.33` -K DRAFT 3 §3.3, §6.5's pinned order: *"→
+    // revocation of every link → **the issuance record** (`403
+    // capability_denied`)"*; keystone F277/F278/F279).
+    //
+    // DRAFT 2 read the record inside the chain step and pinned *revoked* back
+    // over it. That moved two other answers by record state the caller cannot
+    // see: an expired chain whose root's record was dropped answered
+    // `capability_denied` (F277), and an out-of-scope revoked root answered
+    // `capability_denied` with its record and `capability_revoked` without
+    // (F278). Here no earlier step's code depends on the record.
+    //
+    // ⚠ **Its OWN read-ahead, after the revocation read-ahead answered**
+    // (Amendment 5: *"a step never reached reads nothing, so its store failure
+    // is never seen"*). Folded into the pass above, the record read would be
+    // fetched in the same batch as the markers, and a record read that failed
+    // would answer `500` to a request a marker refuses. A record this peer
+    // could not READ is `500 storage_error`, never *not held*.
+    let recorded = {
+        let empty = HashMap::new();
+        entity_store::read_ahead(
+            shared.content_store.as_ref(),
+            shared.location_index.as_ref(),
+            &empty,
+            |ra| {
+                record_step
+                    .discharge_record(&crate::revocation::PeerRevocationView::new(&pid_string, ra))
+            },
+        )
+        .await
+    };
+    match recorded {
+        Err(e) => return storage_refusal_response(&request_id, envelope, &e, "issuance record"),
         Ok(Err(e)) => return verification_error_response(envelope, &request_id, e),
         Ok(Ok(())) => {}
     }
@@ -4832,6 +4914,12 @@ async fn dispatch_request_unsaved(
         .request_id(verified.request_id.clone())
         .operation(verified.operation.clone())
         .execute_fn(execute_fn.clone())
+        // EXTENSION-INBOX §3.2a step 5 — a `receive` given a carried request
+        // executes it through this dispatcher, on this road and the
+        // in-process one alike.
+        .admit_carried(crate::carried_admission::make_admit_carried_fn(
+            shared.clone(),
+        ))
         .included(included)
         .capability_hash(verified.capability_hash)
         // S-7 case (b) — the handler needs the verdict to choose between a
@@ -4924,79 +5012,18 @@ async fn dispatch_request_unsaved(
         );
 
         // ⛔ **The delivery back to the caller is authorized by the caller's own
-        // `deliver_token` and by nothing else** — granter = the caller (it owns
-        // the inbox), grantee = us (INBOX §4.1; arch ruling 2026-10-13 §2 row 1).
-        // Capture the token with the entities its chain needs (its signature and
-        // the granter identity) so the delivery dispatch can author under it.
-        let delivery_auth: Option<(entity_entity::Entity, HashMap<entity_hash::Hash, _>)> =
-            envelope
-                .included
-                .get(&deliver_token_hash)
-                .cloned()
-                .map(|token| {
-                    let mut bundle: HashMap<entity_hash::Hash, entity_entity::Entity> =
-                        HashMap::new();
-                    if let Ok(fields) = entity_capability::CapabilityToken::from_entity(&token) {
-                        if let entity_capability::Granter::Single(granter) = fields.granter {
-                            if let Some(id) = envelope.included.get(&granter) {
-                                bundle.insert(id.content_hash, id.clone());
-                            }
-                            // ⛔ **EVERY signature over the token by its
-                            // granter travels, not the first one found
-                            // `[MUST]`** (F159, `0.8.3.29`). A carriage site
-                            // rather than a verifying one, and the same
-                            // defect: this took the first signature by
-                            // **target alone**, so a decoy sorting below the
-                            // genuine one was what the bundle carried, and the
-                            // delivery dispatch then refused a `deliver_to`
-                            // the caller had authorized properly. Scoped to
-                            // the granter as well, so a decoy by another
-                            // signer does not ride along at all.
-                            for sig in entity_entity::signatures_by_signer(
-                                envelope.included.values(),
-                                &deliver_token_hash,
-                                &granter,
-                            ) {
-                                bundle.insert(sig.content_hash, sig.clone());
-                            }
-                        }
-                    }
-                    (token, bundle)
-                });
-
-        // ⛔ **The delivery dispatch's §5.2 ceiling is the `deliver_token`, NOT
-        // the serving handler's grant.** `deliver_to` rides on an ordinary
-        // EXECUTE, so *any* handler can be the deliverer — and since revision 14
-        // deleted the default self-grant, `system/tree` (which declares nothing)
-        // holds no grant at all. Routing the delivery through the serving
-        // handler's `execute_fn` therefore hit `DispatchCeiling::Handler(None)`
-        // and refused `capability_denied` after the 202 had already been
-        // answered: go's `convergence.async_delivered_A`. The token is the
-        // tighter and correct ceiling — it covers `system/inbox receive` at
-        // exactly this `deliver_to` URI and nothing else — so this is not a
-        // widening. A token that does not decode falls back to the serving
-        // handler's `execute_fn`, which denies; it never widens.
-        let delivery_execute_fn = match delivery_auth.as_ref().and_then(|(token, bundle)| {
-            entity_capability::CapabilityToken::from_entity(token)
-                .ok()
-                .map(|parsed| (parsed, bundle))
-        }) {
-            Some((token, bundle)) => {
-                let mut chain = delivery_included;
-                chain.extend(bundle.iter().map(|(h, e)| (*h, e.clone())));
-                make_execute_fn(
-                    shared.clone(),
-                    Some(verified.author_hash),
-                    chain,
-                    // A finished result's delivery is its own dispatch: §5.9's
-                    // TTL is not decremented across it.
-                    None,
-                    delivery_attribution,
-                    DispatchCeiling::Handler(Some(Box::new(token))),
-                )
-            }
-            None => execute_fn.clone(),
-        };
+        // `deliver_token` and by nothing else** — see [`delivery_leg`]. A token
+        // that does not decode falls back to the serving handler's
+        // `execute_fn`, which denies; it never widens.
+        let (delivery_auth, delivery_execute_fn) = delivery_leg(
+            envelope,
+            &shared,
+            &deliver_token_hash,
+            Some(verified.author_hash),
+            delivery_attribution,
+            delivery_included,
+        );
+        let delivery_execute_fn = delivery_execute_fn.unwrap_or_else(|| execute_fn.clone());
 
         // Spawn async processing task
         let request_id_owned = verified.request_id.clone();
@@ -5307,6 +5334,41 @@ async fn process_async_delivery(
         }
     };
 
+    deliver_result(
+        status,
+        result_entity,
+        deliver_to,
+        delivery_execute_fn,
+        original_request_id,
+        shared,
+        delivery_auth,
+    )
+    .await;
+}
+
+/// ⭐ **The delivery leg, given the result** — wrap `(status, result)` as a
+/// `system/inbox/delivery` (INBOX §2.1) and deliver it to `deliver_to` under
+/// `delivery_execute_fn` / `delivery_auth` (the caller's `deliver_token`),
+/// locally or over the wire.
+///
+/// ⛔ **One function for a handler's result and for a carried request's
+/// refusal** (`EXTENSION-INBOX` §3.2a step 5, v5.13: *"a refusal is a
+/// response"*, delivered *"as a `system/inbox/delivery` whose `status` is the
+/// refusal's and whose `result` is its `system/protocol/error"`*). Two
+/// constructions of one delivery would drift the first time either changed.
+#[allow(clippy::too_many_arguments)]
+async fn deliver_result(
+    status: u32,
+    result_entity: entity_entity::Entity,
+    deliver_to: &DeliverySpec,
+    delivery_execute_fn: &ExecuteFn,
+    original_request_id: &str,
+    shared: std::sync::Arc<PeerShared>,
+    delivery_auth: Option<(
+        entity_entity::Entity,
+        HashMap<entity_hash::Hash, entity_entity::Entity>,
+    )>,
+) {
     // Build InboxDeliveryData entity (INBOX spec §2.1)
     // The result field carries the handler's result as a full inline entity
     // {content_hash, data, type} — preserving entity identity through the
@@ -5595,6 +5657,169 @@ async fn process_async_delivery(
             }
         }
     }
+}
+
+/// ⛔ **The delivery leg's AUTHORITY: the caller's own `deliver_token`, and
+/// nothing else** — granter = the caller (it owns the inbox), grantee = us
+/// (INBOX §4.1; arch ruling 2026-10-13 §2 row 1). Returns the token with the
+/// entities its chain needs (its signature and the granter identity), so the
+/// delivery dispatch can author under it, and the `execute_fn` whose ceiling it
+/// is — `None` when the token does not decode, which the caller answers by
+/// denying, never by widening.
+///
+/// ⛔ **The delivery dispatch's §5.2 ceiling is the `deliver_token`, NOT the
+/// serving handler's grant.** `deliver_to` rides on an ordinary EXECUTE, so
+/// *any* handler can be the deliverer — and since revision 14 deleted the
+/// default self-grant, `system/tree` (which declares nothing) holds no grant at
+/// all. Routing the delivery through the serving handler's `execute_fn`
+/// therefore hit `DispatchCeiling::Handler(None)` and refused
+/// `capability_denied` after the 202 had already been answered: go's
+/// `convergence.async_delivered_A`. The token is the tighter and correct
+/// ceiling — it covers `system/inbox receive` at exactly this `deliver_to` URI
+/// and nothing else — so this is not a widening.
+///
+/// ⚠ **Two callers, one leg**: a request's handler result (the `deliver_to`
+/// branch of the dispatch) and a carried request's refusal
+/// ([`deliver_carried_refusal`]). The second has no verified capability to
+/// attribute, so `attribution` is `None` there.
+#[allow(clippy::type_complexity)]
+fn delivery_leg(
+    envelope: &Envelope,
+    shared: &Arc<PeerShared>,
+    deliver_token_hash: &entity_hash::Hash,
+    author: Option<entity_hash::Hash>,
+    attribution: Option<entity_capability::CapabilityToken>,
+    delivery_included: HashMap<entity_hash::Hash, entity_entity::Entity>,
+) -> (
+    Option<(
+        entity_entity::Entity,
+        HashMap<entity_hash::Hash, entity_entity::Entity>,
+    )>,
+    Option<ExecuteFn>,
+) {
+    let delivery_auth: Option<(entity_entity::Entity, HashMap<entity_hash::Hash, _>)> = envelope
+        .included
+        .get(deliver_token_hash)
+        .cloned()
+        .map(|token| {
+            let mut bundle: HashMap<entity_hash::Hash, entity_entity::Entity> = HashMap::new();
+            if let Ok(fields) = entity_capability::CapabilityToken::from_entity(&token) {
+                if let entity_capability::Granter::Single(granter) = fields.granter {
+                    if let Some(id) = envelope.included.get(&granter) {
+                        bundle.insert(id.content_hash, id.clone());
+                    }
+                    // ⛔ **EVERY signature over the token by its granter
+                    // travels, not the first one found `[MUST]`** (F159,
+                    // `0.8.3.29`). A carriage site rather than a verifying one,
+                    // and the same defect: this took the first signature by
+                    // **target alone**, so a decoy sorting below the genuine
+                    // one was what the bundle carried, and the delivery
+                    // dispatch then refused a `deliver_to` the caller had
+                    // authorized properly. Scoped to the granter as well, so a
+                    // decoy by another signer does not ride along at all.
+                    for sig in entity_entity::signatures_by_signer(
+                        envelope.included.values(),
+                        deliver_token_hash,
+                        &granter,
+                    ) {
+                        bundle.insert(sig.content_hash, sig.clone());
+                    }
+                }
+            }
+            (token, bundle)
+        });
+    let delivery_execute_fn = delivery_auth.as_ref().and_then(|(token, bundle)| {
+        let parsed = entity_capability::CapabilityToken::from_entity(token).ok()?;
+        let mut chain = delivery_included;
+        chain.extend(bundle.iter().map(|(h, e)| (*h, e.clone())));
+        Some(make_execute_fn(
+            shared.clone(),
+            author,
+            chain,
+            // A finished result's delivery is its own dispatch: §5.9's TTL is
+            // not decremented across it.
+            None,
+            attribution,
+            DispatchCeiling::Handler(Some(Box::new(parsed))),
+        ))
+    });
+    (delivery_auth, delivery_execute_fn)
+}
+
+/// ⛔ **A refusal of a carried request is a RESPONSE `[MUST]`** (`EXTENSION-
+/// INBOX` §3.2a step 5, v5.13): a step of `verify_request` that refuses the
+/// EXECUTE is delivered **once**, by its `deliver_to`, as a
+/// `system/inbox/delivery` whose `status` is the refusal's and whose `result`
+/// is its `system/protocol/error` — the author receives a carried request's
+/// response *"by `deliver_to`"* (core §4.2a), never on the depositor's session.
+///
+/// *Once* is the admission record's: inbox step 3 refuses the same carried
+/// entity again before it reaches here.
+///
+/// ⚠ **Under the EXECUTE's own `deliver_token`, never the depositor's
+/// authority.** One that is absent, not in `included` or undecodable cannot
+/// authorize the delivery, and the refusal is then reported and **not sent
+/// another way** — that is the request's `400 missing_deliver_token`, which
+/// cannot be delivered for the reason it names.
+///
+/// Spawned: a remote `deliver_to` dials, and the depositor's `receive` is not
+/// held on it. A spawned task is its own write root, like
+/// [`process_async_delivery`].
+pub(crate) fn deliver_carried_refusal(
+    envelope: &Envelope,
+    status: u32,
+    error: entity_entity::Entity,
+    shared: Arc<PeerShared>,
+) {
+    let request_id = extract_request_id(envelope).unwrap_or_default();
+    let Some(deliver_to) = extract_deliver_to(&envelope.root) else {
+        // Inbox step 1 refuses a carried EXECUTE with no `deliver_to`.
+        tracing::warn!(request_id = %request_id, status, "carried refusal: no deliver_to, nothing delivered");
+        return;
+    };
+    let token_hash = match extract_deliver_token(&envelope.root) {
+        Some(h) if h != entity_hash::Hash::zero() && envelope.included.contains_key(&h) => h,
+        _ => {
+            tracing::warn!(
+                request_id = %request_id,
+                status,
+                deliver_uri = %deliver_to.uri,
+                "carried refusal NOT delivered: the EXECUTE carries no deliver_token to \
+                 deliver it under (EXTENSION-INBOX §3.2a step 5)"
+            );
+            return;
+        }
+    };
+    let author = entity_protocol::decode_execute_fields(&envelope.root.data)
+        .ok()
+        .and_then(|f| f.author);
+    let included: HashMap<entity_hash::Hash, entity_entity::Entity> = envelope
+        .included
+        .iter()
+        .map(|(h, e)| (*h, e.clone()))
+        .collect();
+    let (delivery_auth, delivery_execute_fn) =
+        delivery_leg(envelope, &shared, &token_hash, author, None, included);
+    let Some(delivery_execute_fn) = delivery_execute_fn else {
+        tracing::warn!(
+            request_id = %request_id,
+            status,
+            "carried refusal NOT delivered: its deliver_token does not decode"
+        );
+        return;
+    };
+    crate::runtime::spawn(async move {
+        deliver_result(
+            status,
+            error,
+            &deliver_to,
+            &delivery_execute_fn,
+            &request_id,
+            shared,
+            delivery_auth,
+        )
+        .await;
+    });
 }
 
 /// Build a 202 Accepted response for async delivery acknowledgement (INBOX spec §4.5).
@@ -5983,111 +6208,18 @@ pub(crate) async fn standing_principal_verifies(
     cap: &entity_entity::Entity,
     included: &HashMap<entity_hash::Hash, entity_entity::Entity>,
 ) -> Result<Result<(), &'static str>, entity_store::StoreError> {
+    // ⛔ ONE statement of the rule, in `core/protocol`, so the subscription
+    // engine's load re-decision (A-67 §14.1) asks the same predicate.
     let pid = shared.keypair.peer_id().as_str().to_string();
-    let empty = HashMap::new();
-    entity_store::read_ahead(
+    entity_protocol::stored_capability_verifies(
+        &pid,
+        shared.identity_hash,
         shared.content_store.as_ref(),
         shared.location_index.as_ref(),
-        &empty,
-        |ra| standing_principal_pass(shared, &pid, cap, included, ra),
+        cap,
+        included,
     )
     .await
-}
-
-/// One pass of [`standing_principal_verifies`] over what has been read ahead.
-/// Free of side effects: it runs once per pass.
-fn standing_principal_pass(
-    shared: &PeerShared,
-    pid: &str,
-    cap: &entity_entity::Entity,
-    included: &HashMap<entity_hash::Hash, entity_entity::Entity>,
-    ra: &entity_store::ReadAhead<'_>,
-) -> Result<(), &'static str> {
-    // `included`, then the store — the order this read had over `get`.
-    let resolve = |h: &entity_hash::Hash| -> Option<entity_entity::Entity> {
-        if *h == cap.content_hash {
-            return Some(cap.clone());
-        }
-        included.get(h).cloned().or_else(|| ra.entity(h))
-    };
-    let Ok(chain) = entity_protocol::collect_authority_chain(&cap.content_hash, resolve) else {
-        return Err("capability_denied");
-    };
-    let mut bundle: std::collections::BTreeMap<entity_hash::Hash, entity_entity::Entity> =
-        included.iter().map(|(h, e)| (*h, e.clone())).collect();
-    for (link, fields) in &chain {
-        bundle.insert(link.content_hash, link.clone());
-        if let Some(g) = fields.granter.as_single() {
-            if let Some(identity) = resolve(g) {
-                // The single-sig path reads a link's signature from the bundle
-                // alone: carry the granter's, from its §3.5 pointer.
-                if let Some(sig) = entity_types::PeerData::from_entity(&identity)
-                    .ok()
-                    .and_then(|p| p.canonical_peer_id())
-                    .and_then(|gpid| {
-                        ra.locate(&entity_hash::invariant_signature_path(
-                            &gpid,
-                            &link.content_hash,
-                        ))
-                    })
-                    .and_then(|h| ra.entity(&h))
-                {
-                    bundle.insert(sig.content_hash, sig);
-                }
-                bundle.insert(*g, identity);
-            }
-        }
-    }
-    let signature_from_pointer =
-        |target: &entity_hash::Hash, signer: &entity_hash::Hash| -> Option<entity_entity::Entity> {
-            let identity = ra.entity(signer)?;
-            let signer_pid = entity_types::PeerData::from_entity(&identity)
-                .ok()?
-                .canonical_peer_id()?;
-            let h = ra.locate(&entity_hash::invariant_signature_path(&signer_pid, target))?;
-            ra.entity(&h)
-        };
-    // -K §5.5: a standing principal rooted here needs this peer's record,
-    // and a missing one yields to a held marker (DRAFT 2 §3.3).
-    let holds_record = |root: &entity_hash::Hash| {
-        entity_handler::holds_issuance_record_via(pid, root, |p| ra.locate(p))
-    };
-    let marked = |link: &entity_hash::Hash| {
-        entity_protocol::RevocationView::marker_exists(
-            &crate::revocation::PeerRevocationView::new(pid, ra),
-            link,
-        )
-    };
-    entity_protocol::verify_capability_chain(
-        &cap.content_hash,
-        &bundle,
-        &entity_protocol::LocalPeer::new(
-            pid,
-            shared.identity_hash,
-            entity_protocol::Issuance::Records {
-                held: &holds_record,
-                marked: &marked,
-            },
-        )
-        .with_signature_lookup(&signature_from_pointer),
-    )
-    .map_err(|e| match e {
-        // The temporal family keeps its own code (as `verify_request`
-        // answers it); every structural failure is the authorization
-        // refusal — never a handshake code like `unresolvable_grantee`,
-        // whose 401 meaning this 403 would contradict.
-        entity_protocol::ProtocolError::CapabilityExpired => "capability_expired",
-        entity_protocol::ProtocolError::CapabilityNotYetValid => "capability_not_yet_valid",
-        entity_protocol::ProtocolError::CapabilityRevoked => "capability_revoked",
-        _ => "capability_denied",
-    })?;
-    let view = crate::revocation::PeerRevocationView::new(pid, ra)
-        .with_included(included)
-        .with_entity(cap.clone());
-    if entity_protocol::is_revoked(&cap.content_hash, &view) {
-        return Err("capability_revoked");
-    }
-    Ok(())
 }
 
 /// A handler's §6.3 serve bound **as the dispatcher computes it** — the
@@ -6414,25 +6546,37 @@ fn judge_local_handler_grant(
                     );
                     return (None, None, GrantRefusal::ParentRevoked);
                 }
-                if let Ok(parent_token) =
+                // ⛔ **A link that is held and does not DECODE refuses; it never
+                // skips the validity check** (go `-20-c` §3 item 4). This was
+                // `if let Ok(..)`, so an undecodable `minted_under` passed the
+                // interval check by not being read: an expired caller's token
+                // could not end the grant it minted if its bytes did not parse.
+                let Ok(parent_token) =
                     entity_capability::CapabilityToken::from_entity(&parent_entity)
-                {
-                    let verdict = entity_capability::capability_validity(
-                        parent_token.created_at,
-                        parent_token.not_before,
-                        parent_token.expires_at,
-                        &clocks,
+                else {
+                    tracing::warn!(
+                        grant_path = %grant_path,
+                        minted_under = %parent_hash,
+                        "handler grant rejected: its `minted_under` does not decode as a \
+                         capability — S-15 rule 3 cannot judge it, so it is unresolvable"
                     );
-                    if !verdict.is_valid() {
-                        tracing::warn!(
-                            grant_path = %grant_path,
-                            minted_under = %parent_hash,
-                            "handler grant rejected: its `minted_under` is outside its \
-                             validity interval — S-15 rule 3 (`capability_expired` under \
-                             K-38)"
-                        );
-                        return (None, None, GrantRefusal::ParentExpired);
-                    }
+                    return (None, None, GrantRefusal::ParentRevoked);
+                };
+                let verdict = entity_capability::capability_validity(
+                    parent_token.created_at,
+                    parent_token.not_before,
+                    parent_token.expires_at,
+                    &clocks,
+                );
+                if !verdict.is_valid() {
+                    tracing::warn!(
+                        grant_path = %grant_path,
+                        minted_under = %parent_hash,
+                        "handler grant rejected: its `minted_under` is outside its \
+                         validity interval — S-15 rule 3 (`capability_expired` under \
+                         K-38)"
+                    );
+                    return (None, None, GrantRefusal::ParentExpired);
                 }
             }
         }
@@ -7930,6 +8074,13 @@ pub fn make_execute_fn(
                     .request_id(request_id.clone())
                     .operation(operation.clone())
                     .execute_fn(child_execute_fn)
+                    // EXTENSION-INBOX §3.2a step 5 on the in-process road: a
+                    // carried request deposited by a local `receive` (a Mode S
+                    // poller passing an entry to its own inbox, RELAY §3.2) is
+                    // executed by the same dispatcher as one from the wire.
+                    .admit_carried(crate::carried_admission::make_admit_carried_fn(
+                        shared.clone(),
+                    ))
                     .included(child_included);
                 if let Some(g) = child_handler_grant {
                     // §6.3 `serve_bound` for the CHILD — its own manifest's
@@ -9345,6 +9496,7 @@ mod reentry_grant_tests {
                 expires_at: None,
                 not_before: None,
                 delegation_caveats: None,
+                nonce: None,
             };
             let entity = token.to_entity_with_format(FMT).unwrap();
             if entity.content_hash < below {
@@ -9634,6 +9786,84 @@ mod marker_injection_tests {
             names, reserved,
             "rejected-marker body drifted from the §3.10.6 registry"
         );
+    }
+}
+
+#[cfg(test)]
+mod handler_grant_link_decode_tests {
+    use super::*;
+
+    /// ⛔ **A handler grant whose `minted_under` link is held and does not
+    /// DECODE is refused, never passed unjudged** (go `-20-c` §3 item 4; S-15
+    /// rule 3). Control: the same grant over a decodable, live link is
+    /// admitted — so the refusal is the link's decode and not the grant.
+    #[test]
+    fn a_minted_under_link_that_does_not_decode_refuses_the_grant() {
+        let kp = entity_crypto::Keypair::from_seed([0x5d; 32]);
+        let pid = kp.peer_id().as_str().to_string();
+        let identity = kp.peer_entity().unwrap().content_hash;
+        let now = entity_capability::wall_clock_ms();
+        let live_link = entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: vec![],
+            granter: entity_capability::Granter::Single(identity),
+            grantee: identity,
+            parent: None,
+            created_at: now - 1_000,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+            nonce: None,
+        }
+        .to_entity()
+        .unwrap();
+        // A map with no `granter`: held, and not a token.
+        let garbled = entity_entity::Entity::new("system/capability/token", vec![0xa0]).unwrap();
+        for (link, admitted) in [(live_link, true), (garbled, false)] {
+            let grant = entity_capability::CapabilityToken {
+                minted_under: Some(link.content_hash),
+                grants: vec![],
+                granter: entity_capability::Granter::Single(identity),
+                grantee: identity,
+                parent: None,
+                created_at: now - 1_000,
+                expires_at: None,
+                not_before: None,
+                delegation_caveats: None,
+                nonce: None,
+            }
+            .to_entity()
+            .unwrap();
+            let sig = entity_types::SignatureData {
+                target: grant.content_hash,
+                signer: identity,
+                signature: kp.sign(&grant.content_hash.to_bytes()).to_vec(),
+            }
+            .to_entity()
+            .unwrap();
+            let reads = GrantReads {
+                cap_hash: Some(grant.content_hash),
+                cap_entity: Some(grant.clone()),
+                sig_hash: Some(sig.content_hash),
+                sig_entity: Some(sig),
+                minted_under: Some(link),
+                minted_under_revoked: Some(false),
+            };
+            let (token, _, refusal) = judge_local_handler_grant(
+                "test/grant",
+                reads,
+                &pid,
+                identity,
+                entity_crypto::KeyType::Ed25519,
+                &kp.public_key_bytes(),
+            );
+            if admitted {
+                assert!(token.is_some(), "control: a live link admits the grant");
+            } else {
+                assert!(token.is_none(), "an undecodable link was passed unjudged");
+                assert!(matches!(refusal, GrantRefusal::ParentRevoked));
+            }
+        }
     }
 }
 

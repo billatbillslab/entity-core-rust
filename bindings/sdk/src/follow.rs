@@ -391,14 +391,14 @@ impl PeerContext {
                 Some(owner_cap),
                 entity_peer::connection::DispatchCeiling::PeerRoot,
             );
-            let install = |path: String, body: Entity| {
+            // ⛔ Each install CARRIES its dispatch_capability: the handler
+            // admits it from `included` only (core §6.5, `-L` L5;
+            // CONTINUATION §3.2 step 4), never from the store.
+            let install = |path: String, body: Entity, dispatch_cap: Entity| {
                 let typecheck = crate::continuation::check_install_body_type(&body);
-                let fut = execute_fn(
-                    "system/continuation".into(),
-                    "install".into(),
-                    body,
-                    crate::continuation::path_resource_opts(path),
-                );
+                let mut opts = crate::continuation::path_resource_opts(path);
+                opts.included.push(dispatch_cap);
+                let fut = execute_fn("system/continuation".into(), "install".into(), body, opts);
                 async move {
                     typecheck?;
                     let result = fut
@@ -410,7 +410,16 @@ impl PeerContext {
 
             // Then build the two continuation entities. The extract's
             // envelope result threads into the merge's `source_envelope`.
-            let cross_cap = mint.await?.content_hash;
+            let cross_cap_entity = mint.await?;
+            let cross_cap = cross_cap_entity.content_hash;
+            let owner_cap_entity = shared
+                .content_store
+                .load(&owner_cap_hash)
+                .await
+                .map_err(|e| SdkError::HandlerError(format!("the owner capability: {e}")))?
+                .ok_or_else(|| {
+                    SdkError::HandlerError("the owner capability is not held".to_string())
+                })?;
             let merge_body = ContinuationSpec::new("system/tree", "merge")
                 .resource(ResourceTarget {
                     targets: vec![prefix.clone()],
@@ -432,8 +441,8 @@ impl PeerContext {
 
             // Install merge first (its inbox must exist before extract delivers
             // to it), then the cross-peer extract, then the trigger subscribe.
-            install(merge_path.clone(), merge_body).await?;
-            install(extract_path.clone(), extract_body).await?;
+            install(merge_path.clone(), merge_body, owner_cap_entity).await?;
+            install(extract_path.clone(), extract_body, cross_cap_entity).await?;
             let raw_sub = subscribe.await?;
 
             // Bootstrap: seed initial state with one synchronous extract(remote)
@@ -586,7 +595,16 @@ impl MirrorWriter {
     }
 
     async fn apply_async(&self, ev: L1SubscriptionEvent) {
-        let path = ev.path;
+        // An `event`-level notification (A-67 §14.1) names no path: there is
+        // nothing to mirror, and catch-up is the road for a reader without
+        // `get`.
+        let Some(path) = ev.path else {
+            tracing::debug!(
+                subscription_id = %ev.subscription_id,
+                "follow mirror: an event-only notification names no path; nothing to mirror"
+            );
+            return;
+        };
 
         // Delete: mirror the removal (a `tree:put` with null-entity remove
         // params — the same op the SDK's `StoreAccess::remove` uses).
@@ -908,7 +926,7 @@ mod tests {
             .apply_async(L1SubscriptionEvent {
                 subscription_id: "sub".into(),
                 event: "created".into(),
-                path: path.clone(),
+                path: Some(path.clone()),
                 new_hash: Some(entity.content_hash),
                 previous_hash: None,
                 included: Some(entity.clone()),
@@ -924,7 +942,7 @@ mod tests {
             .apply_async(L1SubscriptionEvent {
                 subscription_id: "sub".into(),
                 event: "deleted".into(),
-                path: path.clone(),
+                path: Some(path.clone()),
                 new_hash: None,
                 previous_hash: Some(entity.content_hash),
                 included: None,

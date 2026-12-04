@@ -276,6 +276,14 @@ before any test ran — a failure of the worktree, read at first as one of the c
 `Cargo.lock` into a gate worktree before `make`**; every other lane passed on the floated lock, so only the browser
 lane shows it.
 
+⛔ **A `CARGO_TARGET_DIR` shared between worktrees serves you ANOTHER tree's build as `Fresh`** (2026-11-21,
+G-20c-2). Cargo hashes a workspace member's artifact by its path *relative to the workspace root*, so every worktree
+of this repo writes `libentity_query-<same hash>.rlib`; a sibling agent's newer build of its own tree is then
+up-to-date against your older mtimes, and your crate fails with *"cannot find function … in crate"* for code you can
+see — or, worse, a row passes against code that is not yours. `cargo test -v` shows `Fresh entity-query (…your
+path…)`. **`touch` every file you changed before a run you will cite**, and re-run after a mutation restore (the
+`touch` in `TESTING-AND-EVIDENCE.md`'s mtime entry). A private target dir avoids it at the disk cost the shared one exists to save.
+
 ## A function-level clippy allow hides every NEW lock entry; the census is the compiler (2026-11-18, step 5)
 
 K-63 put 42 more items into `disallowed-methods`, and clippy reported **31** new sites. The compiler then found
@@ -326,3 +334,39 @@ ones `podman ps -a` has already forgotten). Then run our lanes **unlabelled**, t
 `make <verb> CAP_CPUS="4 --security-opt label=disable"` — podman neither relabels our volumes (so we stop
 disturbing theirs) nor is blocked by their labels. A local choice for one gate run, not a Makefile default. ⚠ Also check for a HUNG container of our own image from an earlier session (one sat 38 h idle
 in `cargo test`, holding `/work` and both caches): process killing is denied, so name it to the operator.
+
+**Symptom:** a native `cargo` build in a worktree fails with `cannot find function X in crate Y` / `no method named X`
+for a symbol you just added, then passes on a re-run, or a test run "passes" a change you know it cannot.
+**Cause:** several worktrees sharing one `CARGO_TARGET_DIR`. Cargo hashes a workspace member's path relative to the
+workspace root, so every worktree's `entity-protocol` is the SAME artifact, and a sibling seat's build of its own
+source is "fresh" against yours by mtime. **Check/remedy:** `touch` every file you edited (and the crates downstream of
+a changed signature) immediately before each `cargo` invocation, and re-run once before believing an error or a pass.
+A mutation harness has to touch before every mutant, or it measures the other seat's tree. (2026-11-21.)
+
+## ⛔ A CARGO_TARGET_DIR shared between WORKTREES reuses another tree's artifacts (2026-11-21)
+
+**Symptom:** `cargo check` in a worktree fails on code that is not in it — *"missing field `nonce` in
+initializer of `CapabilityToken`"*, *"variant `Issuance::Records` has no field named `held`"*, or a field you
+just added *"does not exist"* — while `grep` shows your source is consistent. **Mechanism:** cargo hashes a
+path dependency by its path **relative to the workspace root**, so every worktree of this repo produces the
+same artifact names, and freshness is by mtime: another seat's newer build of a crate you did not touch is
+"fresh" for you, built from its source. **Rule:** one target directory per worktree
+(`CARGO_TARGET_DIR=<worktree>/target`, or `/target` inside it, which `.gitignore` covers), never the main
+checkout's when another agent may build concurrently. A parent-commit A/B build from `git archive` needs its
+own directory too.
+
+## ⛔ Merging parallel agent branches: a rule one branch MOVED and another EDITED (2026-11-21)
+
+**Symptom:** a merge conflict in the OLD home of a function, where one side is a one-line call into a new shared
+home and the other side is a rewrite of the old body. **What happened:** the subscription branch moved the
+standing-principal verifier from `core/peer` (`standing_principal_pass`) to `core/protocol` (`standing.rs`), so the
+boot re-arm could ask the same predicate. The -K DRAFT 3 branch rewrote the old copy so the issuance record became
+its own step after revocation. Taking either side would have been wrong. "Ours" drops -K's order from the shared
+verifier, so the boot re-arm keeps the DRAFT 2 order. "Theirs" brings back a second statement of the rule.
+**Remedy:** apply the edit in the NEW home, keep the old site as the call, and re-pin every site gate that counts
+the rule's call (`issuance_record_sites.rs` failed on exactly this: `connection.rs 2 → 1, standing.rs 1`). The
+gate failing is how you know the move was recorded. ⚠ The same merges also left **new test literals from one
+branch missing a field another branch added** (`CapabilityToken.nonce` at 6 sites, across three merges): the
+compile catches those, so `cargo check --workspace --tests` in a target dir no worktree shares, after each merge.
+**Merge order that worked:** one branch at a time, the full `make` gate after the first four and again at the end,
+and no merge while a gate runs over the tree.

@@ -284,6 +284,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         F {
             cs: Arc::new(MemoryContentStore::new()),

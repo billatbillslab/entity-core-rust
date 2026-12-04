@@ -82,6 +82,7 @@ fn verdict(grant: &Value) -> (bool, bool) {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let admits = check_permission("get", "system/tree", "local", None, &token, "local");
     (grant_readable(&g), !admits)
@@ -421,6 +422,7 @@ fn an_unreadable_parent_grant_does_not_void_a_readable_sibling() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
 
     let child = token(vec![readable.clone()]);
@@ -462,6 +464,7 @@ fn an_unreadable_child_grant_is_covered_by_no_parent() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let child = token(vec![GrantEntry {
         readable: false,
@@ -512,6 +515,7 @@ fn an_unreadable_grant_is_never_re_encoded() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     assert!(
         token.to_ecf().is_err(),
@@ -610,6 +614,7 @@ fn an_unreadable_grant_is_not_rescued_by_the_peers_relaxation() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
 
     // A grant that is wide open in every dimension the relaxed check still

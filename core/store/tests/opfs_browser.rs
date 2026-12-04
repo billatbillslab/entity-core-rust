@@ -248,6 +248,39 @@ async fn every_body_is_on_disk_not_in_memory() {
     assert_eq!(h.disk_read_errors, 0);
 }
 
+/// ⛔ K-69 on OPFS (the Worker arm's store): **a body read through
+/// `load_uncached` after a restart is not resident afterwards**, under a cache
+/// that would hold it. The query rebuild reads every body that way at boot;
+/// through `load` a reload kept them all. `load` is the control.
+#[wasm_bindgen_test]
+async fn a_read_that_keeps_nothing_leaves_a_restarted_store_cold() {
+    let root = root("uncached-read");
+    let big = large("uncached", 256 * LINE);
+    let bh;
+    {
+        let (cs, li) = open_cached(&root, 32 * 1024 * 1024).await;
+        bh = cs.put(big.clone()).unwrap();
+        close(cs, li).await;
+    }
+    let (cs, _li) = open_cached(&root, 32 * 1024 * 1024).await;
+    assert_eq!(
+        cs.health().store.resident_bytes,
+        0,
+        "a restart reads no body"
+    );
+    assert_eq!(cs.load_uncached(&bh).await.unwrap().unwrap().data, big.data);
+    let h = cs.health().store;
+    assert_eq!(h.disk_reads, 1);
+    assert_eq!(h.resident_bytes, 0, "the read kept the body: {h:?}");
+    assert_eq!(cs.load_uncached(&bh).await.unwrap().unwrap().data, big.data);
+    assert_eq!(cs.health().store.disk_reads, 2, "nothing was kept");
+    assert_eq!(cs.load(&bh).await.unwrap().unwrap().data, big.data);
+    assert!(
+        cs.health().store.resident_bytes >= big.data.len() as u64,
+        "control: `load` keeps it"
+    );
+}
+
 /// §2, *short of memory*, on OPFS: the cache is the one bound on bodies once
 /// they are on disk. What it evicts is read again with the same answer.
 #[wasm_bindgen_test]

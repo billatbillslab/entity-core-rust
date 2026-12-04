@@ -382,6 +382,56 @@ async fn every_body_is_held_on_disk_and_loaded() {
     );
 }
 
+/// ⛔ K-69: **a body read through `load_uncached` after a reopen is not
+/// resident afterwards**, under a cache that would hold it. The query rebuild
+/// reads every body that way at boot; through `load` a reload kept them all
+/// (browser-rust: a ~3.5 MB file, resident 6 157 → 3 534 761). `load` is the
+/// control: the same body, the same store, kept.
+#[wasm_bindgen_test]
+async fn a_read_that_keeps_nothing_leaves_a_reopened_store_cold() {
+    let name = format!("{}-{}", db_name("uncached-read"), js_sys::Math::random());
+    let l = large(9);
+    {
+        let store = open_with(&name, 32 * MIB).await;
+        let cp = store.checkpoint();
+        let (cs, _li) = store.into_parts();
+        cs.put(l.clone()).unwrap();
+        cp.checkpoint().await.expect("checkpoint");
+    }
+    let store = open_with(&name, 32 * MIB).await;
+    let cp = store.checkpoint();
+    let (cs, _li) = store.into_parts();
+    assert_eq!(cp.health().resident_bytes, 0, "a boot reads no body");
+    assert_eq!(
+        cs.load_uncached(&l.content_hash)
+            .await
+            .unwrap()
+            .unwrap()
+            .data,
+        l.data
+    );
+    let h = cp.health();
+    assert_eq!(h.disk_reads, 1);
+    assert_eq!(h.resident_bytes, 0, "the read kept the body: {h:?}");
+    assert_eq!(
+        cs.load_uncached(&l.content_hash)
+            .await
+            .unwrap()
+            .unwrap()
+            .data,
+        l.data
+    );
+    assert_eq!(cp.health().disk_reads, 2, "nothing was kept");
+    assert_eq!(
+        cs.load(&l.content_hash).await.unwrap().unwrap().data,
+        l.data
+    );
+    assert!(
+        cp.health().resident_bytes >= l.data.len() as u64,
+        "control: `load` keeps it"
+    );
+}
+
 /// Until its write is on disk, a body is the only copy, served from memory.
 /// After the checkpoint it leaves memory (cache 0) and `load` reads it — the
 /// small one as the large one.

@@ -81,6 +81,7 @@ fn token(grants: Vec<GrantEntry>) -> CapabilityToken {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     }
 }
 

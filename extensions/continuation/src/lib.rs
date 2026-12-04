@@ -2452,6 +2452,30 @@ impl ContinuationHandler {
             }
         };
 
+        // ⛔ Step 4's resolve: **the dispatch_capability is admitted only as
+        // CARRIED** — an entry of this request's `included` whose hash the
+        // peer computes is the named one. Never the content store (core §6.5
+        // *"a capability that is not carried and is named only by hash is not
+        // presented"*, restated by -L L5; A-67 DRAFT 2 §4 row "CONTINUATION
+        // §1.1, §3.2 step 4", first pass by DRAFT 3 §12.1). The chain walk
+        // resolved it from the store too, so a writer in the chain of a
+        // capability held here for somebody else armed a continuation under
+        // it, and one not in its chain was told `403` where an unheld hash was
+        // `404`. Anything not carried is CONTINUATION §3.2 step 4's `404
+        // dispatch_capability_not_found`, before the walk and identical for a
+        // hash not held, and nothing is bound.
+        if !ctx
+            .included
+            .get(&dispatch_cap)
+            .is_some_and(|e| e.content_hash == dispatch_cap && e.validate().is_ok())
+        {
+            return Ok(error_result(
+                STATUS_NOT_FOUND,
+                "dispatch_capability_not_found",
+                "the dispatch_capability is not carried in this request's included",
+            ));
+        }
+
         // Step 2: §3.1a IN-CHAIN authorization check (CT2) via the unified
         // chain-walk primitive (V7 §5.5 check_creator_authority,
         // PROPOSAL-UNIFIED-CHAIN-WALK-PRIMITIVE). `check_creator_authority`
@@ -2557,6 +2581,7 @@ impl ContinuationHandler {
                 expires_at: presented.expires_at,
                 not_before: None,
                 delegation_caveats: None,
+                nonce: None,
             };
             // The presented capability's granter, from the request or the
             // store — the local `system/peer` is there, so a capability this
@@ -4970,6 +4995,7 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
+            admit_carried: None,
         };
         let result = h.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_NOT_SUPPORTED);
@@ -5018,6 +5044,7 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
+            admit_carried: None,
         };
         let result = h.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_NOT_FOUND);
@@ -5068,6 +5095,7 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
+            admit_carried: None,
         };
         let result = h.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_OK);
@@ -6301,6 +6329,7 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
+            admit_carried: None,
         }
     }
 
@@ -6487,6 +6516,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         });
         let r = h.handle(&ctx).await.unwrap();
         let code = entity_handler::decode_error_entity(&r.result)
@@ -6756,6 +6786,115 @@ mod tests {
         assert!(
             h.content_store.load(&cap_hash).await.unwrap().is_some(),
             "leaf cap should be persisted"
+        );
+    }
+
+    // -------------------------------------------------------------------
+    // core -L L5 / §6.5 and A-67 DRAFT 2 §4 row "CONTINUATION §1.1, §3.2
+    // step 4" (first pass, DRAFT 3 §12.1): install admits the
+    // dispatch_capability only as CARRIED, never as held.
+    // -------------------------------------------------------------------
+
+    /// One install naming `cap` as its dispatch_capability, written by
+    /// `writer`. `held` puts `cap` in the content store first (held for
+    /// somebody else); `carried` puts `included_as` in the request's
+    /// `included` under `cap`'s hash. Returns `(status, result type, result
+    /// bytes, bound)`.
+    async fn install_naming(
+        cap: &Entity,
+        writer: Hash,
+        held: bool,
+        carried: Option<Entity>,
+    ) -> (u32, String, Vec<u8>, bool) {
+        let h = make_handler();
+        if held {
+            h.content_store.put(cap.clone()).unwrap();
+        }
+        let included: HashMap<Hash, Entity> = carried
+            .map(|e| [(cap.content_hash, e)].into())
+            .unwrap_or_default();
+        let path = format!("/{}/system/continuation/suspended/c1", test_peer_id());
+        let params = make_install_params("app/handler", "process", cap.content_hash, None, None);
+        let r = h
+            .handle(&make_install_ctx(writer, &path, params, included))
+            .await
+            .unwrap();
+        (
+            r.status,
+            r.result.entity_type.clone(),
+            r.result.data.clone(),
+            h.location_index.get(&path).is_some(),
+        )
+    }
+
+    fn code_of(data: &[u8]) -> Option<String> {
+        let v: ciborium::Value = ciborium::from_reader(data).ok()?;
+        v.as_map()?
+            .iter()
+            .find(|(k, _)| k.as_text() == Some("code"))
+            .and_then(|(_, v)| v.as_text().map(str::to_string))
+    }
+
+    /// ⛔ **The hole row.** A writer that appears in the chain of a capability
+    /// this peer HOLDS (stored by some other install) names it by hash and
+    /// carries nothing: the install was armed (`200`), so the writer got a
+    /// continuation dispatching under authority it never presented.
+    #[tokio::test]
+    async fn install_refuses_a_dispatch_capability_held_but_not_carried() {
+        let writer = Hash::compute("test", b"writer-in-chain");
+        let cap = make_cap_entity_for_install(writer, writer, None);
+        let (status, _, data, bound) = install_naming(&cap, writer, true, None).await;
+        assert_eq!(
+            (status, code_of(&data).as_deref(), bound),
+            (404, Some("dispatch_capability_not_found"), false),
+            "a capability named only by hash is not presented (core §6.5, -L L5)"
+        );
+        // The positive half: the same capability CARRIED installs.
+        let (status, _, _, bound) = install_naming(&cap, writer, true, Some(cap.clone())).await;
+        assert_eq!((status, bound), (200, true), "control: carried installs");
+    }
+
+    /// ⛔ **L2: held-but-not-carried answers exactly as not-held**, at the
+    /// same step (before the chain walk), for a writer in the chain AND one
+    /// that is not. The second answered `403 embedded_cap_unauthorized`
+    /// where an unheld hash answered `404 chain_unreachable`: the refusal
+    /// said the peer holds it.
+    #[tokio::test]
+    async fn a_dispatch_capability_held_but_not_carried_answers_as_not_held() {
+        let admin = Hash::compute("test", b"admin");
+        let stranger = Hash::compute("test", b"stranger");
+        let admin_cap = make_cap_entity_for_install(admin, admin, None);
+        let unheld = install_naming(&admin_cap, stranger, false, None).await;
+        assert_eq!(
+            (unheld.0, code_of(&unheld.2).as_deref(), unheld.3),
+            (404, Some("dispatch_capability_not_found"), false),
+            "baseline: an unheld dispatch_capability is CONTINUATION §3.2 step 4's 404"
+        );
+        for writer in [stranger, admin] {
+            let held = install_naming(&admin_cap, writer, true, None).await;
+            assert_eq!(
+                (held.0, &held.1, &held.2, held.3),
+                (unheld.0, &unheld.1, &unheld.2, unheld.3),
+                "held-not-carried must be byte-identical to not-held"
+            );
+        }
+    }
+
+    /// *Carried* is keyed by the hash the peer COMPUTES: an `included` entry
+    /// under H(C) whose entity is another capability (one the writer issued)
+    /// presents nothing.
+    #[tokio::test]
+    async fn a_carried_dispatch_capability_is_keyed_by_the_hash_the_peer_computes() {
+        let admin = Hash::compute("test", b"admin");
+        let writer = Hash::compute("test", b"writer");
+        let admin_cap = make_cap_entity_for_install(admin, admin, None);
+        let impostor = make_cap_entity_for_install(writer, writer, None);
+        let (status, _, data, bound) =
+            install_naming(&admin_cap, writer, false, Some(impostor)).await;
+        assert_eq!(
+            (status, code_of(&data).as_deref(), bound),
+            (404, Some("dispatch_capability_not_found"), false),
+            "an included entry whose hash is not its key presents nothing"
         );
     }
 

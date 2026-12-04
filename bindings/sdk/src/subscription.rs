@@ -155,9 +155,13 @@ pub struct L1SubscriptionEvent {
     pub subscription_id: String,
     /// Change type: `"created"`, `"updated"`, or `"deleted"`.
     pub event: String,
-    /// Full qualified path of the changed entity.
-    pub path: String,
-    /// Post-write hash. `None` on delete.
+    /// Full qualified path of the changed entity — `None` when the
+    /// subscription's disclosure level is `event` (A-67 §14.1): a subscriber
+    /// whose capability covers no tree `get` over the pattern is told THAT a
+    /// change happened, never where or to what, and `new_hash` /
+    /// `previous_hash` are `None` with it.
+    pub path: Option<String>,
+    /// Post-write hash. `None` on delete, and at the `event` level.
     pub new_hash: Option<Hash>,
     /// Pre-write hash. `None` for create; `Some` for update/delete.
     pub previous_hash: Option<Hash>,
@@ -1470,7 +1474,9 @@ fn decode_notification(entity: &Entity) -> Option<L1SubscriptionEvent> {
     Some(L1SubscriptionEvent {
         subscription_id: subscription_id?,
         event,
-        path: path?,
+        // ⛔ Absent at the `event` disclosure level (A-67 §14.1): a
+        // notification without a `uri` is a notification, never one to drop.
+        path,
         new_hash,
         previous_hash,
         // Populated by the caller (`build_delivery_body`) from the dispatch
@@ -1619,6 +1625,8 @@ async fn mint_delivery_grant(
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        // -K §3.6: a runtime mint draws its own nonce (Amendments 2–4).
+        nonce: Some(entity_capability::Nonce::fresh()),
     };
 
     let token_entity = token
@@ -1925,7 +1933,7 @@ mod tests {
         assert_eq!(events.len(), 1, "exactly one event delivered");
         let ev = &events[0];
         assert_eq!(ev.event, "created");
-        assert_eq!(ev.path, target);
+        assert_eq!(ev.path.as_deref(), Some(target.as_str()));
         assert!(ev.new_hash.is_some());
         assert!(!handle.subscription_id().is_empty());
         // Default subscribe is hashes-only: no payload bundled.
@@ -1973,7 +1981,7 @@ mod tests {
         assert_eq!(events.len(), 1, "exactly one event delivered");
         let ev = &events[0];
         assert_eq!(ev.event, "created");
-        assert_eq!(ev.path, target);
+        assert_eq!(ev.path.as_deref(), Some(target.as_str()));
         let bundled = ev
             .included
             .as_ref()
@@ -2032,7 +2040,7 @@ mod tests {
             .iter()
             .find(|e| e.event == "deleted")
             .expect("a delete event was delivered");
-        assert_eq!(del.path, target);
+        assert_eq!(del.path.as_deref(), Some(target.as_str()));
         assert!(
             del.new_hash.is_none(),
             "delete must carry new_hash=None (L1 contract); got {:?}",
@@ -2519,7 +2527,7 @@ mod tests {
 
         let events = received.lock().unwrap().clone();
         assert_eq!(events.len(), 1, "local delivery should fire exactly once");
-        assert_eq!(events[0].path, target);
+        assert_eq!(events[0].path.as_deref(), Some(target.as_str()));
 
         // **The control for the phase-1 grantee rule** (§1.4 / 0.8.2.19). On the
         // local path the delivering engine IS this peer, so the deliver_token is
@@ -3048,9 +3056,26 @@ mod tests {
             // namespace (here: another peer's inbox), written to the tree as a
             // remote's subscribe would leave it: not the sweep's to remove.
             let shared = ctx.peer_shared();
+            // A token that decodes: a deliver token that does not is refused at
+            // the notifier (the §4.7 rejection), which is not this row's subject.
             let token = shared
                 .content_store
-                .put(make_entity("test/token", "foreign-token"))
+                .put(
+                    entity_capability::CapabilityToken {
+                        minted_under: None,
+                        grants: vec![],
+                        granter: entity_capability::Granter::Single(shared.identity_hash),
+                        grantee: shared.identity_hash,
+                        parent: None,
+                        created_at: 1,
+                        expires_at: None,
+                        not_before: None,
+                        delegation_caveats: None,
+                        nonce: None,
+                    }
+                    .to_entity()
+                    .unwrap(),
+                )
                 .unwrap();
             let other = Keypair::from_seed([24u8; 32]).peer_id().to_string();
             let text = |t: &str| ciborium::Value::Text(t.to_string());
@@ -3072,6 +3097,18 @@ mod tests {
                     ciborium::Value::Bytes(token.to_bytes()),
                 ),
                 (text("created_at"), ciborium::Value::Integer(1u64.into())),
+                // ⛔ A-67 §14.1: the boot load re-decides a stored record from
+                // the capability it names and arms nothing without one, so a
+                // remote's subscribe leaves the capability it presented. Here,
+                // this peer's own owner self-cap: held, verifying, granted to
+                // `subscriber_identity`, granting `subscribe` over the pattern.
+                (
+                    text("subscriber_capability"),
+                    ciborium::Value::Bytes(ctx.owner_capability_hash().to_bytes()),
+                ),
+                // …and the verdict it reached under that capability (A-67
+                // §14.1's `disclosure`), without which the load arms nothing.
+                (text("disclosure"), text("hashes")),
             ]);
             let mut data = Vec::new();
             ciborium::into_writer(&sub, &mut data).unwrap();

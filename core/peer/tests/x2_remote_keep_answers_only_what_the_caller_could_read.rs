@@ -87,6 +87,7 @@ impl World {
                         expires_at: None,
                         not_before: None,
                         delegation_caveats: None,
+                        nonce: None,
                     },
                 )
             }))))
@@ -134,6 +135,7 @@ impl World {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         let execute = Entity::new(
             "system/protocol/execute",

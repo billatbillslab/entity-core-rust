@@ -704,6 +704,170 @@ fn error_result(status: u32, code: &str, message: &str) -> Result<HandlerResult,
     Ok(HandlerResult::error(status, error_entity(code, message)?))
 }
 
+/// [`error_entity`] carrying further members of `system/protocol/error`.
+fn error_entity_with(
+    code: &str,
+    message: &str,
+    extra: Vec<(entity_ecf::Value, entity_ecf::Value)>,
+) -> Result<Entity, HandlerError> {
+    let mut fields = vec![
+        (entity_ecf::text("code"), entity_ecf::text(code)),
+        (entity_ecf::text("message"), entity_ecf::text(message)),
+    ];
+    fields.extend(extra);
+    let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(fields));
+    Entity::new(entity_types::TYPE_ERROR, data).map_err(|e| HandlerError::Internal(e.to_string()))
+}
+
+/// ⛔ **`502 incomplete_walk`** (EXTENSION-TREE §3.8 R1, R3; Appendix A): a node
+/// or a leaf value the operation needed did not resolve. It carries
+/// `missing_hash` and `declared_by` (the cut point), and its message is a
+/// function of those two and `op` alone — so a node held for someone else and
+/// a node not held answer byte-identically (core -L L2).
+fn incomplete_walk_result(
+    op: &str,
+    w: &trie::IncompleteWalk,
+) -> Result<HandlerResult, HandlerError> {
+    let entity = error_entity_with(
+        "incomplete_walk",
+        &format!(
+            "{op}: {} declared by {} did not resolve",
+            w.missing_hash, w.declared_by
+        ),
+        vec![
+            (
+                entity_ecf::text("missing_hash"),
+                entity_ecf::Value::Bytes(w.missing_hash.to_bytes().to_vec()),
+            ),
+            (
+                entity_ecf::text("declared_by"),
+                entity_ecf::Value::Bytes(w.declared_by.to_bytes().to_vec()),
+            ),
+        ],
+    )?;
+    Ok(HandlerResult::error(
+        entity_handler::STATUS_BAD_GATEWAY,
+        entity,
+    ))
+}
+
+/// ⛔ **Does core -L judge this dispatch?** (`PROPOSAL-POST-0.8.3.33-L` §3,
+/// *"A hash the request names is authority to nothing"*.) Exactly when a
+/// principal's authority is exercised — §6.8 row 1. A peer-root dispatch (row
+/// 3) and a deputy's own-behalf access (row 2) are the peer's own act, which
+/// the rule does not judge; they read what the peer holds.
+fn admission_applies(ctx: &HandlerContext) -> bool {
+    !ctx.peer_root && ctx.principal_capability.is_some()
+}
+
+/// An entity the operation **supplied** (-L §3 arm 1): carried in `map`, under
+/// the hash the peer computes. A mis-stamped or mis-keyed entry supplies
+/// nothing.
+fn supplied_in<'a, M>(map: &'a M, h: &Hash) -> Option<&'a Entity>
+where
+    M: SuppliedMap,
+{
+    map.lookup(h)
+        .filter(|e| e.content_hash == *h && e.validate().is_ok())
+}
+
+/// The two map shapes an operation's carried entities arrive in.
+trait SuppliedMap {
+    fn lookup(&self, h: &Hash) -> Option<&Entity>;
+}
+impl SuppliedMap for HashMap<Hash, Entity> {
+    fn lookup(&self, h: &Hash) -> Option<&Entity> {
+        self.get(h)
+    }
+}
+impl SuppliedMap for BTreeMap<Hash, Entity> {
+    fn lookup(&self, h: &Hash) -> Option<&Entity> {
+        self.get(h)
+    }
+}
+
+/// What a snapshot entity names: a trie root, or (legacy) its bindings flat.
+#[derive(Clone)]
+enum SnapshotShape {
+    Root(Hash),
+    Flat(BTreeMap<String, Hash>),
+}
+
+fn snapshot_shape(data: &[u8]) -> Option<SnapshotShape> {
+    let value = ciborium::from_reader::<ciborium::Value, _>(data).ok()?;
+    let map = value.as_map()?;
+    if let Some((_, root_val)) = map.iter().find(|(k, _)| k.as_text() == Some("root")) {
+        if let Some(root) = root_val.as_bytes().and_then(|b| Hash::from_bytes(b).ok()) {
+            return Some(SnapshotShape::Root(root));
+        }
+    }
+    decode_flat_snapshot_bindings(map).map(SnapshotShape::Flat)
+}
+
+/// Every binding of a snapshot, through `read` (§3.8 R1): the root's miss is
+/// declared by the snapshot entity that named it.
+fn walk_snapshot(
+    read: trie::NodeReader<'_>,
+    shape: &SnapshotShape,
+    snapshot_hash: Hash,
+) -> Result<BTreeMap<String, Hash>, Box<trie::IncompleteWalk>> {
+    match shape {
+        SnapshotShape::Root(root) => trie::collect_all_bindings_through(read, *root, snapshot_hash),
+        SnapshotShape::Flat(b) => Ok(b.clone()),
+    }
+}
+
+/// The trie a principal reads NOW at a prefix (A-67 DRAFT 3 Amendment 1
+/// §13.1): every binding under it the caller may `get`, re-rooted, built in
+/// memory. Its nodes are the *readable* node set of -L Amendment 3 item 5, and
+/// its snapshot is the one `tree:snapshot` of the prefix answers this caller.
+/// Building it persists nothing: an admission question never writes.
+struct CallerTrie {
+    snapshot_hash: Hash,
+    shape: SnapshotShape,
+    nodes: HashMap<Hash, Entity>,
+}
+
+/// A prefix the request names, read as an anchor at most once per operation.
+///
+/// `as_anchor`: a snapshot anchor (`diff.prefix`, `merge.source_prefix`) must
+/// be non-empty, a prefix, and one the caller may `get` under — else it admits
+/// nothing. A merge's TARGET trie (G-20d-5: the placement prefix of
+/// EXTENSION-TREE §5.2) asks no prefix-level check: every binding in it
+/// already passed the caller's `get`.
+struct Anchor {
+    prefix: Option<String>,
+    as_anchor: bool,
+    loaded: Option<Option<CallerTrie>>,
+}
+
+impl Anchor {
+    fn snapshot(prefix: Option<String>) -> Self {
+        Self {
+            prefix,
+            as_anchor: true,
+            loaded: None,
+        }
+    }
+    fn target(prefix: Option<String>) -> Self {
+        Self {
+            prefix,
+            as_anchor: false,
+            loaded: None,
+        }
+    }
+    /// Named, and not yet read.
+    fn pending(&self) -> bool {
+        self.prefix.is_some() && self.loaded.is_none()
+    }
+    fn trie(&self) -> Option<&CallerTrie> {
+        self.loaded.as_ref().and_then(|t| t.as_ref())
+    }
+    fn node(&self, h: &Hash) -> Option<&Entity> {
+        self.trie().and_then(|t| t.nodes.get(h))
+    }
+}
+
 /// ⛔ K-41: a body this peer holds and cannot produce — a read that failed, or
 /// bytes that do not re-hash — is core §3.3's `500 storage_error` (*"a
 /// content-store or tree bind/read failed"*), never a miss.
@@ -966,37 +1130,12 @@ fn not_a_snapshot(which: &str, entity: &Entity) -> Option<Result<HandlerResult, 
     })
 }
 
-/// Decode bindings from a snapshot entity's data.
-///
-/// Supports the trie-based format `{root}` (I3 amendment: prefix removed),
-/// the legacy `{prefix, root}` format, and the legacy flat `{prefix, bindings}` format.
-/// ⛔ **A snapshot is whole or refused** (K-58): `Err` when a trie node could
-/// not be read or is not held, where the skipping walk handed `diff`, `merge`
-/// and `extract` a partial snapshot and they answered `200` over it.
-async fn decode_snapshot_bindings_with_store(
-    data: &[u8],
-    store: &dyn ContentStore,
-) -> Result<Option<BTreeMap<String, Hash>>, trie::TrieWalkError> {
-    let Some(value) = ciborium::from_reader::<ciborium::Value, _>(data).ok() else {
-        return Ok(None);
-    };
-    let Some(map) = value.as_map() else {
-        return Ok(None);
-    };
-
-    // Try trie-based format: {root} (or legacy {prefix, root})
-    let root_entry = map.iter().find(|(k, _)| k.as_text() == Some("root"));
-    if let Some((_, root_val)) = root_entry {
-        if let Some(root_bytes) = root_val.as_bytes() {
-            if let Ok(root_hash) = Hash::from_bytes(root_bytes) {
-                return trie::collect_all_bindings_async(store, root_hash)
-                    .await
-                    .map(Some);
-            }
-        }
-    }
-    Ok(decode_flat_snapshot_bindings(map))
-}
+// `decode_snapshot_bindings_with_store` is gone: a snapshot's walk is
+// `walk_snapshot` over a reader the CALLER chooses (`snapshot_shape` decodes
+// the `{root}` / legacy `{prefix, root}` / legacy flat `{prefix, bindings}`
+// forms), because under a principal the reader is what the operation ADMITS,
+// never the store (core -L L3). ⛔ A snapshot is still whole or refused (K-58),
+// and a node not resolved is now `502 incomplete_walk` (§3.8 R1), not `400`.
 
 /// The legacy flat format `{prefix, bindings}`.
 fn decode_flat_snapshot_bindings(
@@ -1864,6 +2003,143 @@ impl TreeHandler {
         })
     }
 
+    /// Read `anchor` once (see [`Anchor`]): `Err` is a refusal to answer
+    /// verbatim (the listing failed), never *admits nothing*.
+    async fn load_anchor(
+        &self,
+        ctx: &HandlerContext,
+        anchor: &mut Anchor,
+    ) -> Result<(), HandlerResult> {
+        if !anchor.pending() {
+            return Ok(());
+        }
+        let prefix = anchor.prefix.clone().unwrap_or_default();
+        if anchor.as_anchor
+            && (prefix.is_empty()
+                || !validate_prefix(&prefix)
+                || !self.path_allowed(ctx, "get", &prefix))
+        {
+            anchor.loaded = Some(None);
+            return Ok(());
+        }
+        let entries = entity_store::scan_all(self.location_index.as_ref(), &prefix)
+            .await
+            .map_err(|e| {
+                entity_handler::store_refusal_result(&e, &format!("the trie at {prefix}"))
+            })?;
+        let mut bindings = BTreeMap::new();
+        for entry in &entries {
+            if !self.path_allowed(ctx, "get", &entry.path) {
+                continue;
+            }
+            let rel = entry.path.strip_prefix(&prefix).unwrap_or(&entry.path);
+            bindings.insert(rel.to_string(), entry.hash);
+        }
+        let built = trie::build_trie_edit(&bindings).map_err(|e| {
+            HandlerResult::error(
+                entity_handler::STATUS_INTERNAL_ERROR,
+                entity_handler::error_entity("internal_error", &format!("trie build: {e}")),
+            )
+        })?;
+        let snap_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
+            entity_ecf::text("root"),
+            entity_ecf::Value::Bytes(built.root.to_bytes().to_vec()),
+        )]));
+        let snapshot = Entity::new(entity_types::TYPE_TREE_SNAPSHOT, snap_data).map_err(|e| {
+            HandlerResult::error(
+                entity_handler::STATUS_INTERNAL_ERROR,
+                entity_handler::error_entity("internal_error", &e.to_string()),
+            )
+        })?;
+        anchor.loaded = Some(Some(CallerTrie {
+            snapshot_hash: snapshot.content_hash,
+            shape: SnapshotShape::Root(built.root),
+            nodes: built
+                .nodes
+                .into_iter()
+                .map(|n| (n.content_hash, n))
+                .collect(),
+        }));
+        Ok(())
+    }
+
+    /// `diff` under a principal (A-67 DRAFT 3 Amendment 1 §13.1, core -L
+    /// L1–L3 and Amendment 3 item 5). Each snapshot is admitted by
+    /// **supplied** — its entity carried in this request — or as the
+    /// **current** snapshot of `prefix`, which the caller may `get` under.
+    /// Nothing else, and never the store: a snapshot held and not admitted is
+    /// `404 snapshot_not_found` with the bytes a snapshot not held gets. Every
+    /// node the walk reads is admitted like a leaf — carried, or a node of the
+    /// trie the caller reads at `prefix` — so a node that is neither misses
+    /// at the same step a node not held does: `502 incomplete_walk` (§3.8 R1).
+    #[allow(clippy::type_complexity)]
+    async fn diff_admitted(
+        &self,
+        ctx: &HandlerContext,
+        prefix: Option<String>,
+        base: Hash,
+        target: Hash,
+    ) -> Result<Result<(BTreeMap<String, Hash>, BTreeMap<String, Hash>), HandlerResult>, HandlerError>
+    {
+        let mut anchor = Anchor::snapshot(prefix);
+        let mut shapes = Vec::with_capacity(2);
+        for (which, named) in [("base", base), ("target", target)] {
+            let shape = if let Some(e) = supplied_in(&ctx.included, &named) {
+                if let Some(refusal) = not_a_snapshot(which, e) {
+                    return refusal.map(Err);
+                }
+                snapshot_shape(&e.data).ok_or_else(|| {
+                    HandlerError::InvalidParams(format!(
+                        "failed to decode {which} snapshot bindings"
+                    ))
+                })?
+            } else {
+                if let Err(refusal) = self.load_anchor(ctx, &mut anchor).await {
+                    return Ok(Err(refusal));
+                }
+                match anchor.trie() {
+                    Some(t) if t.snapshot_hash == named => t.shape.clone(),
+                    _ => {
+                        return error_result(
+                            STATUS_NOT_FOUND,
+                            "snapshot_not_found",
+                            &format!("{which} snapshot not found"),
+                        )
+                        .map(Err)
+                    }
+                }
+            };
+            shapes.push((named, shape));
+        }
+        loop {
+            let walked = {
+                let read = |h: &Hash| {
+                    supplied_in(&ctx.included, h)
+                        .or_else(|| anchor.node(h))
+                        .cloned()
+                };
+                shapes
+                    .iter()
+                    .map(|(named, shape)| walk_snapshot(&read, shape, *named))
+                    .collect::<Result<Vec<_>, _>>()
+            };
+            match walked {
+                Ok(mut pair) => {
+                    let target = pair.pop().unwrap_or_default();
+                    let base = pair.pop().unwrap_or_default();
+                    return Ok(Ok((base, target)));
+                }
+                // A node not carried may be one of the anchor's: read it once.
+                Err(_) if anchor.pending() => {
+                    if let Err(refusal) = self.load_anchor(ctx, &mut anchor).await {
+                        return Ok(Err(refusal));
+                    }
+                }
+                Err(w) => return incomplete_walk_result("diff", &w).map(Err),
+            }
+        }
+    }
+
     async fn handle_diff(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         let params = decode_params(ctx)
             .ok_or_else(|| HandlerError::InvalidParams("params required for diff".into()))?;
@@ -1881,75 +2157,77 @@ impl TreeHandler {
         let target_hash = Hash::from_bytes(target_bytes)
             .map_err(|e| HandlerError::InvalidParams(e.to_string()))?;
 
-        // Resolve snapshots (content store first, then included)
-        let base_entity = match self.load_snapshot(ctx, &base_hash).await {
-            Err(e) => return storage_error(&base_hash, &e),
-            Ok(Some(e)) => e,
-            Ok(None) => {
-                return error_result(
-                    STATUS_NOT_FOUND,
-                    "snapshot_not_found",
-                    "base snapshot not found",
-                )
-            }
-        };
-        let target_entity = match self.load_snapshot(ctx, &target_hash).await {
-            Err(e) => return storage_error(&target_hash, &e),
-            Ok(Some(e)) => e,
-            Ok(None) => {
-                return error_result(
-                    STATUS_NOT_FOUND,
-                    "snapshot_not_found",
-                    "target snapshot not found",
-                )
-            }
-        };
+        // ⛔ **`prefix` is the anchor, and the only road to a snapshot the
+        // caller did not supply** (A-67 DRAFT 3 §12.3; Amendment 1 §13.1, which
+        // replaces it). §4.2's *"no path-level authorization"* and §11's `diff`
+        // row are withdrawn as exemptions: a snapshot is `{root}`, so anyone who
+        // knows a root can build one, and a diff from the empty trie lists
+        // every path and hash under it (`tree_diff_leaked_root`).
+        let prefix = map_get_text(params_map, "prefix")
+            .filter(|p| !p.is_empty())
+            .map(|raw| entity_entity::EntityUri::qualify_path(&raw, &self.local_peer_id));
 
-        for (which, e) in [("base", &base_entity), ("target", &target_entity)] {
-            if let Some(refusal) = not_a_snapshot(which, e) {
-                return refusal;
+        let (base_bindings, target_bindings) = if admission_applies(ctx) {
+            match self
+                .diff_admitted(ctx, prefix, base_hash, target_hash)
+                .await?
+            {
+                Ok(pair) => pair,
+                Err(refusal) => return Ok(refusal),
             }
-        }
-        let base_bindings = match decode_snapshot_bindings_with_store(
-            &base_entity.data,
-            self.content_store.as_ref(),
-        )
-        .await
-        {
-            Err(trie::TrieWalkError::Unreadable(e)) => {
-                return Ok(entity_handler::store_refusal_result(
-                    &e,
-                    "base snapshot: a trie node",
-                ))
+        } else {
+            // The peer's own act (§6.8 rows 2 and 3): what it holds, then what
+            // the request carried.
+            let mut walked = Vec::with_capacity(2);
+            for (which, named) in [("base", base_hash), ("target", target_hash)] {
+                let entity = match self.load_snapshot(ctx, &named).await {
+                    Err(e) => return storage_error(&named, &e),
+                    Ok(Some(e)) => e,
+                    Ok(None) => {
+                        return error_result(
+                            STATUS_NOT_FOUND,
+                            "snapshot_not_found",
+                            &format!("{which} snapshot not found"),
+                        )
+                    }
+                };
+                if let Some(refusal) = not_a_snapshot(which, &entity) {
+                    return refusal;
+                }
+                let shape = snapshot_shape(&entity.data).ok_or_else(|| {
+                    HandlerError::InvalidParams(format!(
+                        "failed to decode {which} snapshot bindings"
+                    ))
+                })?;
+                walked.push((named, shape));
             }
-            Err(not_held) => Err(HandlerError::InvalidParams(format!(
-                "base snapshot: {not_held}"
-            ))),
-            Ok(decoded) => Ok(decoded),
-        }?
-        .ok_or_else(|| {
-            HandlerError::InvalidParams("failed to decode base snapshot bindings".into())
-        })?;
-        let target_bindings = match decode_snapshot_bindings_with_store(
-            &target_entity.data,
-            self.content_store.as_ref(),
-        )
-        .await
-        {
-            Err(trie::TrieWalkError::Unreadable(e)) => {
-                return Ok(entity_handler::store_refusal_result(
-                    &e,
-                    "target snapshot: a trie node",
-                ))
+            let read = entity_store::load_for_sync_walk(
+                self.content_store.as_ref(),
+                &ctx.included,
+                |read| {
+                    walked
+                        .iter()
+                        .map(|(named, shape)| walk_snapshot(read, shape, *named))
+                        .collect::<Result<Vec<_>, _>>()
+                },
+            )
+            .await;
+            match read {
+                Err(e) => {
+                    return Ok(entity_handler::store_refusal_result(
+                        &e,
+                        "diff: a trie node",
+                    ))
+                }
+                // §3.8 R1: a node the walk needed and could not resolve.
+                Ok(Err(w)) => return incomplete_walk_result("diff", &w),
+                Ok(Ok(mut pair)) => {
+                    let target = pair.pop().unwrap_or_default();
+                    let base = pair.pop().unwrap_or_default();
+                    (base, target)
+                }
             }
-            Err(not_held) => Err(HandlerError::InvalidParams(format!(
-                "target snapshot: {not_held}"
-            ))),
-            Ok(decoded) => Ok(decoded),
-        }?
-        .ok_or_else(|| {
-            HandlerError::InvalidParams("failed to decode target snapshot bindings".into())
-        })?;
+        };
 
         // Compare
         let mut added: BTreeMap<String, Hash> = BTreeMap::new();
@@ -2265,12 +2543,17 @@ impl TreeHandler {
         // and nothing ever kept it, so a synced cert or quorum update never
         // verified at the receiving side with nothing carried.
         let mut carried: HashMap<Hash, Entity> = ctx.included.clone();
+        // What the source envelope SUPPLIED (-L §3 arm 1), apart from the
+        // request's own `included`: its entries and its root.
+        let mut env_supplied: BTreeMap<Hash, Entity> = BTreeMap::new();
+        let from_envelope = source_hash.is_none();
         let source_hash = if let Some(h) = source_hash {
             h
         } else if cbor_map_get(params_map, "source_envelope").is_some() {
             match self.ingest_source_envelope(ctx)? {
                 Ok((h, envelope_included)) => {
-                    carried.extend(envelope_included);
+                    carried.extend(envelope_included.clone());
+                    env_supplied = envelope_included;
                     h
                 }
                 Err(refusal) => return Ok(refusal),
@@ -2308,41 +2591,6 @@ impl TreeHandler {
         let namespace = pattern_path.split('/').next().unwrap_or("");
         let namespace_is_peer_id = entity_entity::EntityUri::is_peer_id(namespace);
 
-        // Resolve source snapshot (content store — already ingested above if from envelope)
-        let source_entity = match self.load_snapshot(ctx, &source_hash).await {
-            Err(e) => return storage_error(&source_hash, &e),
-            Ok(Some(e)) => e,
-            Ok(None) => {
-                return error_result(
-                    STATUS_NOT_FOUND,
-                    "snapshot_not_found",
-                    "source snapshot not found",
-                )
-            }
-        };
-
-        if let Some(refusal) = not_a_snapshot("source", &source_entity) {
-            return refusal;
-        }
-        let source_bindings = match decode_snapshot_bindings_with_store(
-            &source_entity.data,
-            self.content_store.as_ref(),
-        )
-        .await
-        {
-            Err(trie::TrieWalkError::Unreadable(e)) => {
-                return Ok(entity_handler::store_refusal_result(
-                    &e,
-                    "source snapshot: a trie node",
-                ))
-            }
-            Err(not_held) => Err(HandlerError::InvalidParams(format!(
-                "source snapshot: {not_held}"
-            ))),
-            Ok(decoded) => Ok(decoded),
-        }?
-        .ok_or_else(|| HandlerError::InvalidParams("failed to decode source snapshot".into()))?;
-
         // I3 amendment: prefix removed from snapshot entity.
         // Use source_prefix/target_prefix from merge params to compute target path.
         // Qualify bare prefixes with the local peer namespace when the handler is
@@ -2372,6 +2620,124 @@ impl TreeHandler {
             // prefix, so an extract of `src/` lands at `/{peer}/a`, not at
             // `/{peer}/src/a`.
             String::new()
+        };
+
+        // ⛔ **A hash the request names admits nothing by itself** (core -L
+        // L1–L3; A-67 DRAFT 3 §1, Amendment 1 §13.1, Amendment 2 §14.1). Under
+        // a principal:
+        // - `source` by hash is admitted only if SUPPLIED (carried in this
+        //   request's `included`) or as the CURRENT snapshot of
+        //   `source_prefix`, which the caller may `get` under. Otherwise `404
+        //   snapshot_not_found`, the bytes a snapshot not held gets. The store
+        //   is never asked: holding is not admission (L3).
+        // - every trie node the walk reads is SUPPLIED (the request's or the
+        //   envelope's `included`), a node of the admitted source anchor, or a
+        //   node of the trie the caller reads at the PLACEMENT prefix of §5.2
+        //   (G-20d-5: `target_prefix`, then `source_prefix`, then
+        //   peer-relative). A node that is neither is `502 incomplete_walk`,
+        //   the answer a node not held gets (Amendment 3 item 5).
+        // - each LEAF is admitted below, after the `put` pre-pass.
+        let admit = admission_applies(ctx);
+        let mut source_anchor =
+            Anchor::snapshot((!source_prefix.is_empty()).then(|| qualify(&source_prefix)));
+        let mut via_source_anchor = false;
+        let source_shape = if admit && !from_envelope {
+            if let Some(e) = supplied_in(&ctx.included, &source_hash) {
+                if let Some(refusal) = not_a_snapshot("source", e) {
+                    return refusal;
+                }
+                snapshot_shape(&e.data).ok_or_else(|| {
+                    HandlerError::InvalidParams("failed to decode source snapshot".into())
+                })?
+            } else {
+                if let Err(refusal) = self.load_anchor(ctx, &mut source_anchor).await {
+                    return Ok(refusal);
+                }
+                match source_anchor.trie() {
+                    Some(t) if t.snapshot_hash == source_hash => {
+                        via_source_anchor = true;
+                        t.shape.clone()
+                    }
+                    _ => {
+                        return error_result(
+                            STATUS_NOT_FOUND,
+                            "snapshot_not_found",
+                            "source snapshot not found",
+                        )
+                    }
+                }
+            }
+        } else {
+            // The peer's own act, or a source the envelope supplied (and the
+            // ingest above stored): the store, then the request.
+            let source_entity = match self.load_snapshot(ctx, &source_hash).await {
+                Err(e) => return storage_error(&source_hash, &e),
+                Ok(Some(e)) => e,
+                Ok(None) => {
+                    return error_result(
+                        STATUS_NOT_FOUND,
+                        "snapshot_not_found",
+                        "source snapshot not found",
+                    )
+                }
+            };
+            if let Some(refusal) = not_a_snapshot("source", &source_entity) {
+                return refusal;
+            }
+            snapshot_shape(&source_entity.data).ok_or_else(|| {
+                HandlerError::InvalidParams("failed to decode source snapshot".into())
+            })?
+        };
+
+        let source_bindings = if admit {
+            let placement = if !apply_prefix.is_empty() {
+                apply_prefix.clone()
+            } else if namespace_is_peer_id {
+                format!("/{namespace}/")
+            } else {
+                String::new()
+            };
+            let mut target_trie = Anchor::target(Some(placement));
+            loop {
+                let walked = {
+                    let read = |h: &Hash| {
+                        supplied_in(&ctx.included, h)
+                            .or_else(|| supplied_in(&env_supplied, h))
+                            .or_else(|| source_anchor.node(h))
+                            .or_else(|| target_trie.node(h))
+                            .cloned()
+                    };
+                    walk_snapshot(&read, &source_shape, source_hash)
+                };
+                match walked {
+                    Ok(bindings) => break bindings,
+                    // Nodes an envelope omits as unchanged are the target's.
+                    Err(_) if target_trie.pending() => {
+                        if let Err(refusal) = self.load_anchor(ctx, &mut target_trie).await {
+                            return Ok(refusal);
+                        }
+                    }
+                    Err(w) => return incomplete_walk_result("merge", &w),
+                }
+            }
+        } else {
+            match entity_store::load_for_sync_walk(
+                self.content_store.as_ref(),
+                &ctx.included,
+                |read| walk_snapshot(read, &source_shape, source_hash),
+            )
+            .await
+            {
+                Err(e) => {
+                    return Ok(entity_handler::store_refusal_result(
+                        &e,
+                        "source snapshot: a trie node",
+                    ))
+                }
+                // §3.8 R1: a node the walk needed and could not resolve.
+                Ok(Err(w)) => return incomplete_walk_result("merge", &w),
+                Ok(Ok(bindings)) => bindings,
+            }
         };
 
         // EXTENSION-TREE §11 + §12.1 — **authorize every path before applying
@@ -2456,6 +2822,68 @@ impl TreeHandler {
                     "tree merge: refused before any write (§11 / §12.1 atomic 403)"
                 );
                 return Ok(e);
+            }
+        }
+
+        // ⛔ **Each LEAF is admitted before anything binds** (A-67 DRAFT 3 §1,
+        // `source_envelope` row; go's `tree_merge_unsupplied_leaf`): only if
+        // SUPPLIED (its entity carried, under the hash the peer computes),
+        // already bound at its target, or READABLE — bound at `source_prefix` +
+        // its relative path, which the caller may `get`. A trie naming a hash
+        // the caller was never given and cannot read would otherwise bind it
+        // where the caller CAN read it. `403 capability_denied`, atomic:
+        // decided from the caller's request and the index alone, never from
+        // whether the store holds the hash, so it confirms nothing.
+        if admit && !via_source_anchor {
+            let readable_root = (!source_prefix.is_empty()).then(|| qualify(&source_prefix));
+            for (rel_path, leaf) in &source_bindings {
+                if supplied_in(&ctx.included, leaf).is_some()
+                    || supplied_in(&env_supplied, leaf).is_some()
+                {
+                    continue;
+                }
+                let target_path = target_of(rel_path);
+                let lookup =
+                    |p: String| async move { self.location_index.lookup(&p).await.map(|h| (p, h)) };
+                let (_, at_target) = match lookup(target_path.clone()).await {
+                    Ok(found) => found,
+                    Err(e) => {
+                        return Ok(entity_handler::store_refusal_result(
+                            &e,
+                            &format!("merge: the binding at {target_path} could not be read"),
+                        ))
+                    }
+                };
+                if at_target == Some(*leaf) {
+                    continue;
+                }
+                if let Some(root) = &readable_root {
+                    let source_path = format!("{root}{rel_path}");
+                    match lookup(source_path).await {
+                        Ok((p, Some(bound)))
+                            if bound == *leaf && self.path_allowed(ctx, "get", &p) =>
+                        {
+                            continue
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            return Ok(entity_handler::store_refusal_result(
+                                &e,
+                                "merge: a source binding could not be read",
+                            ))
+                        }
+                    }
+                }
+                tracing::warn!(
+                    request_id = %ctx.request_id,
+                    path = %target_path,
+                    "tree merge: a leaf neither supplied nor readable (-L L1); refused before any write"
+                );
+                return error_result(
+                    STATUS_FORBIDDEN,
+                    "capability_denied",
+                    &format!("merge: the leaf for {target_path} was neither supplied nor readable"),
+                );
             }
         }
 
@@ -2592,23 +3020,29 @@ impl TreeHandler {
         }
 
         // Build merge result
+        // ⛔ **A conflict's `existing_hash` is an answer about a hash, so it
+        // goes only to a caller that may `get` the target** (A-67 DRAFT 3 §3,
+        // the TREE §5.1/§5.4 row; go's `tree_merge_conflict_names_existing`).
+        // A put-only caller — and a `dry_run` writes nothing — gets
+        // `incoming_hash` and `resolution` only: one value, one encoding, so
+        // the member is ABSENT, never null or zero.
         let conflict_pairs: Vec<(entity_ecf::Value, entity_ecf::Value)> = conflicts
             .iter()
             .map(|(path, (existing_h, incoming_h, resolution))| {
-                (
-                    entity_ecf::text(path),
-                    entity_ecf::Value::Map(vec![
-                        (
-                            entity_ecf::text("existing_hash"),
-                            entity_ecf::Value::Bytes(existing_h.to_bytes().to_vec()),
-                        ),
-                        (
-                            entity_ecf::text("incoming_hash"),
-                            entity_ecf::Value::Bytes(incoming_h.to_bytes().to_vec()),
-                        ),
-                        (entity_ecf::text("resolution"), entity_ecf::text(resolution)),
-                    ]),
-                )
+                let mut fields = vec![
+                    (
+                        entity_ecf::text("incoming_hash"),
+                        entity_ecf::Value::Bytes(incoming_h.to_bytes().to_vec()),
+                    ),
+                    (entity_ecf::text("resolution"), entity_ecf::text(resolution)),
+                ];
+                if !admit || self.path_allowed(ctx, "get", path) {
+                    fields.push((
+                        entity_ecf::text("existing_hash"),
+                        entity_ecf::Value::Bytes(existing_h.to_bytes().to_vec()),
+                    ));
+                }
+                (entity_ecf::text(path), entity_ecf::Value::Map(fields))
             })
             .collect();
 
@@ -2847,6 +3281,36 @@ impl TreeHandler {
         // receiver's `ContentStore::put` round-trip wants it addressable.
         envelope.include(snapshot.clone());
 
+        // ⛔ **A bound leaf this peer does not hold is `502 incomplete_walk`,
+        // never left out** (G-20d-8; A-67 DRAFT 3 Amendment 2 §14.1, the TREE
+        // §6.2 row: *"R1 reaches a leaf value exactly when the operation's
+        // result carries or depends on its bytes: extract's `included` …"*).
+        // §6.2's *"`included` contains what is locally available … Receivers
+        // can request missing entities separately"* is removed: it contradicted
+        // §6.2's own MUST that walking the returned root never reaches an
+        // entity outside `included`. This was `Ok(None) => {}` — a correct,
+        // complete-looking, shorter envelope that verifies (§3.8's whole
+        // defect). `declared_by` is the bucket node that binds it (R3). Read
+        // before anything is assembled, so the refusal is the whole answer.
+        let mut leaves: Vec<Entity> = Vec::with_capacity(bindings.len());
+        for (rel_path, hash) in &bindings {
+            match self.content_store.load(hash).await {
+                Ok(Some(entity)) => leaves.push(entity),
+                Ok(None) => {
+                    let declared_by = trie::bucket_node_declaring(&built.nodes, rel_path, hash)
+                        .unwrap_or(root_hash);
+                    return incomplete_walk_result(
+                        "extract",
+                        &trie::IncompleteWalk {
+                            missing_hash: *hash,
+                            declared_by,
+                        },
+                    );
+                }
+                Err(e) => return storage_error(hash, &e),
+            }
+        }
+
         // All trie node entities (per TREE §6.2 — MUST include all reachable
         // nodes): every one the build made, which is every one the root reaches.
         for node in built.nodes {
@@ -2858,13 +3322,9 @@ impl TreeHandler {
             envelope.include(node);
         }
 
-        // Data entities referenced by bindings (`load`: one may be large and cold)
-        for hash in bindings.values() {
-            match self.content_store.load(hash).await {
-                Ok(Some(entity)) => envelope.include(entity),
-                Ok(None) => {}
-                Err(e) => return storage_error(hash, &e),
-            }
+        // Data entities referenced by bindings, every one held (above).
+        for entity in leaves {
+            envelope.include(entity);
         }
 
         let envelope_data = entity_wire::encode_envelope(&envelope);
@@ -3039,6 +3499,7 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
+            admit_carried: None,
         }
     }
 
@@ -3066,6 +3527,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         ctx.peer_root = false;
         ctx.is_external = true;
@@ -3517,6 +3979,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         let mut ctx = make_handler_context(
             "put",
@@ -4006,6 +4469,7 @@ mod tests {
                 expires_at: None,
                 not_before: None,
                 delegation_caveats: None,
+                nonce: None,
             };
             let answer = |resource: &str| {
                 let mut ctx =
@@ -4527,6 +4991,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         for path in [bound.clone(), qp("locked/unbound")] {
             for expected in [None, Some(Hash::zero()), Some(e.content_hash)] {
@@ -4690,6 +5155,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
 
         // Sanity: dispatch-layer check would PASS for allowed, FAIL for
@@ -4782,6 +5248,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         let params_val = entity_ecf::Value::Map(vec![(
             entity_ecf::text("prefix"),
@@ -4834,6 +5301,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         }
     }
 
@@ -4918,6 +5386,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
 
         let tree = make_tree();
@@ -5119,6 +5588,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
 
         // ... and a handler that declared `max_scope: app/*`. The bound is a
@@ -5229,6 +5699,34 @@ mod tests {
     /// composing two operations to surface: the disclosure is one dereference
     /// away from the response, and an assertion that stops at the response
     /// cannot see it.
+    /// Carry `snapshot`, every trie node it reaches and (when `leaves`) every
+    /// leaf entity in `ctx.included` — what a caller SUPPLIES (core -L §3 arm
+    /// 1). Read from the tree's store, where the owner's snapshot put them.
+    async fn carry_snapshot(
+        tree: &TreeHandler,
+        ctx: &mut HandlerContext,
+        snapshot: &Entity,
+        leaves: bool,
+    ) {
+        let val = decode_cbor(&snapshot.data);
+        let map = val.as_map().expect("snapshot is a map");
+        let root = Hash::from_bytes(cbor_map_get(map, "root").as_bytes().unwrap()).unwrap();
+        let all = trie::collect_trie_entities_except_async(
+            tree.content_store.as_ref(),
+            root,
+            &HashSet::new(),
+        )
+        .await
+        .unwrap();
+        for (h, e) in all {
+            let is_node = e.entity_type == entity_types::TYPE_TREE_SNAPSHOT_NODE;
+            if is_node || leaves {
+                ctx.included.insert(h, e);
+            }
+        }
+        ctx.included.insert(snapshot.content_hash, snapshot.clone());
+    }
+
     async fn snapshot_bindings(
         tree: &TreeHandler,
         result: &HandlerResult,
@@ -5493,6 +5991,7 @@ mod tests {
                 expires_at: None,
                 not_before: None,
                 delegation_caveats: None,
+                nonce: None,
             };
 
         // The cap that separates the two readings: every operation EXCEPT the
@@ -5622,6 +6121,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
 
         let ctx = external_ctx("extract", None, Some(vec![qp("app/")]), cap);
@@ -5656,7 +6156,7 @@ mod tests {
             .unwrap();
         let snap_ctx = make_handler_context("snapshot", None, Some(vec![qp("src/")]));
         let snap = tree.handle(&snap_ctx).await.unwrap();
-        let snap_hash = tree.content_store.put(snap.result).unwrap();
+        let snap_hash = tree.content_store.put(snap.result.clone()).unwrap();
 
         let params = entity_ecf::Value::Map(vec![
             (
@@ -5666,12 +6166,17 @@ mod tests {
             (entity_ecf::text("source_prefix"), entity_ecf::text("src/")),
             (entity_ecf::text("target_prefix"), entity_ecf::text("app/")),
         ]);
-        let ctx = external_ctx(
+        let mut ctx = external_ctx(
             "merge",
             Some(params),
             None,
             prefix_cap_excluding_secret(&peer),
         );
+        // ⛔ RE-TAKEN under core -L: the caller holds nothing at `src/`, so a
+        // source named by hash alone is `404 snapshot_not_found` before §11 is
+        // reached. This row measures §11, so the caller SUPPLIES the snapshot,
+        // its nodes and its leaves.
+        carry_snapshot(&tree, &mut ctx, &snap.result, true).await;
         let result = tree.handle(&ctx).await.unwrap();
         assert_eq!(
             result.status, STATUS_FORBIDDEN,
@@ -5699,7 +6204,7 @@ mod tests {
             .unwrap();
         let snap_ctx = make_handler_context("snapshot", None, Some(vec![qp("src/")]));
         let snap = tree.handle(&snap_ctx).await.unwrap();
-        let snap_hash = tree.content_store.put(snap.result).unwrap();
+        let snap_hash = tree.content_store.put(snap.result.clone()).unwrap();
 
         let params = entity_ecf::Value::Map(vec![
             (
@@ -5709,12 +6214,14 @@ mod tests {
             (entity_ecf::text("source_prefix"), entity_ecf::text("src/")),
             (entity_ecf::text("target_prefix"), entity_ecf::text("app/")),
         ]);
-        let ctx = external_ctx(
+        let mut ctx = external_ctx(
             "merge",
             Some(params),
             None,
             prefix_cap_excluding_secret(&peer),
         );
+        // RE-TAKEN with the row above: the source is supplied (core -L).
+        carry_snapshot(&tree, &mut ctx, &snap.result, true).await;
         let result = tree.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_OK);
         assert!(tree.location_index.probe(&qp("app/public")).await.unwrap());
@@ -6132,7 +6639,8 @@ mod tests {
     /// ⛔ **K-58: a snapshot whose interior TRIE NODE cannot be read is refused,
     /// never diffed over the part that read.** The skipping walk dropped the
     /// node's whole subtree and `diff` answered `200` over it. Unreadable is the
-    /// store's pair; not held is the snapshot's own incompleteness (`400`).
+    /// store's pair; not held is the walk's incompleteness (`502
+    /// incomplete_walk`, §3.8 R1).
     #[tokio::test]
     async fn a_snapshot_with_an_unreadable_interior_trie_node_is_refused_not_partial() {
         async fn snapshot_over_a_split_trie() -> (
@@ -6225,12 +6733,16 @@ mod tests {
             (500, Some("storage_error".to_string()))
         );
 
+        // ⛔ RE-TAKEN (EXTENSION-TREE §3.8 R1, Appendix A): a node not held is
+        // `502 incomplete_walk`, the origin failing to produce what its own
+        // root declares. This row asserted `400 invalid_params` — a caller's
+        // defect — which no text defines for the case.
         let (tree, store, snap, interior) = snapshot_over_a_split_trie().await;
         store.remove(&interior);
         assert_eq!(
             diff_pair(&tree, snap).await,
-            (400, Some("invalid_params".to_string())),
-            "not held: the snapshot is incomplete"
+            (502, Some("incomplete_walk".to_string())),
+            "not held: the walk is incomplete (§3.8 R1)"
         );
     }
 
@@ -8327,5 +8839,793 @@ mod tests {
             refused,
             "snapshot: a tracked root that could not be read was answered as untracked"
         );
+    }
+
+    /// ⛔ **core -L (A HASH THE CALLER NAMES IS AUTHORITY TO NOTHING), the TREE
+    /// half of its first pass, and G-20d-8.** Texts:
+    /// `PROPOSAL-POST-0.8.3.33-L-…` (Amendments 1–5) and A-67 DRAFT 3 with
+    /// Amendments 1 and 2 (§1, §3, §12.3, §13.1, §14.1); EXTENSION-TREE §3.8.
+    ///
+    /// The rig is A-67 §7's: principal C holds tree rights on `/{P}/c/*` only,
+    /// and the peer binds X (bytes C never received) at `/{P}/other/x`.
+    /// **Every refusal is checked byte-identical against the same request at
+    /// a peer that does not hold the hash** (L2) — the same request at a
+    /// second peer, so the comparison is between *held, not admitted* and *not
+    /// held*, and nothing else differs. Every row drives `handle`.
+    mod l_admission {
+        use super::*;
+
+        fn c_cap(ops: &[&str]) -> entity_capability::CapabilityToken {
+            let peer = test_peer_id();
+            entity_capability::CapabilityToken {
+                minted_under: None,
+                grants: vec![entity_capability::GrantEntry {
+                    readable: true,
+                    handlers: entity_capability::PathScope::new(vec![format!(
+                        "/{peer}/system/tree"
+                    )]),
+                    resources: entity_capability::PathScope::new(vec![format!("/{peer}/c/*")]),
+                    operations: entity_capability::IdScope::new(
+                        ops.iter().map(|o| o.to_string()).collect(),
+                    ),
+                    peers: None,
+                    constraints: None,
+                    allowances: None,
+                }],
+                granter: entity_capability::Granter::Single(Hash::zero()),
+                grantee: Hash::zero(),
+                parent: None,
+                created_at: 0,
+                expires_at: None,
+                not_before: None,
+                delegation_caveats: None,
+                nonce: None,
+            }
+        }
+
+        /// Arm `ctx` as C's wire request, as `external_ctx` does.
+        fn arm(mut ctx: HandlerContext, cap: entity_capability::CapabilityToken) -> HandlerContext {
+            let (granter_hash, granter_entity) = test_peer_entity();
+            let mut cap = cap;
+            cap.granter = entity_capability::Granter::Single(granter_hash);
+            ctx.included.insert(granter_hash, granter_entity);
+            arm_as_wire_caller(&mut ctx, cap);
+            ctx
+        }
+
+        fn pair(r: &HandlerResult) -> (u32, Option<String>) {
+            (
+                r.status,
+                entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c),
+            )
+        }
+
+        /// The answer, as bytes: status and the result entity's address.
+        fn answer(r: &HandlerResult) -> (u32, Hash) {
+            (r.status, r.result.content_hash)
+        }
+
+        fn error_hash(r: &HandlerResult, field: &str) -> Option<Hash> {
+            let v = decode_cbor(&r.result.data);
+            let m = v.as_map()?;
+            m.iter()
+                .find(|(k, _)| k.as_text() == Some(field))
+                .and_then(|(_, v)| v.as_bytes())
+                .map(|b| Hash::from_bytes(b).unwrap())
+        }
+
+        fn snapshot_of(root: Hash) -> Entity {
+            Entity::new(
+                entity_types::TYPE_TREE_SNAPSHOT,
+                entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
+                    entity_ecf::text("root"),
+                    entity_ecf::Value::Bytes(root.to_bytes().to_vec()),
+                )])),
+            )
+            .unwrap()
+        }
+
+        /// A trie built client-side, never stored: its snapshot and nodes.
+        fn client_trie(bindings: &BTreeMap<String, Hash>) -> (Entity, trie::TrieEdit) {
+            let built = trie::build_trie_edit(bindings).unwrap();
+            (snapshot_of(built.root), built)
+        }
+
+        /// `merge` params carrying `envelope` as `source_envelope`, raw.
+        fn merge_env_params(envelope: &Entity, extra: Vec<(&str, entity_ecf::Value)>) -> Vec<u8> {
+            let wrapper = entity_wire::cbor_map_set_raw(
+                &entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
+                    entity_ecf::text("type"),
+                    entity_ecf::text(&envelope.entity_type),
+                )])),
+                "data",
+                &envelope.data,
+            )
+            .unwrap();
+            entity_wire::cbor_map_set_raw(
+                &entity_ecf::to_ecf(&entity_ecf::Value::Map(
+                    extra
+                        .into_iter()
+                        .map(|(k, v)| (entity_ecf::text(k), v))
+                        .collect(),
+                )),
+                "source_envelope",
+                &wrapper,
+            )
+            .unwrap()
+        }
+
+        fn envelope_of(snapshot: &Entity, carried: impl IntoIterator<Item = Entity>) -> Entity {
+            let mut env = Envelope::new(snapshot.clone());
+            env.include(snapshot.clone());
+            for e in carried {
+                env.include(e);
+            }
+            Entity::new(
+                entity_types::TYPE_ENVELOPE,
+                entity_wire::encode_envelope(&env),
+            )
+            .unwrap()
+        }
+
+        fn merge_ctx(params: Vec<u8>, cap: entity_capability::CapabilityToken) -> HandlerContext {
+            arm(make_handler_context_raw_params("merge", params), cap)
+        }
+
+        /// A tree whose peer binds X at `other/x` — bytes C never received.
+        async fn rig() -> (TreeHandler, Entity) {
+            let tree = make_tree();
+            let x = make_entity("secret", "the private note");
+            tree.put_async(&qp("other/x"), x.clone()).await.unwrap();
+            (tree, x)
+        }
+
+        fn text(s: &str) -> entity_ecf::Value {
+            entity_ecf::text(s)
+        }
+
+        // --- merge: each leaf -------------------------------------------------
+
+        /// **`tree_merge_unsupplied_leaf`** (A-67 §1's `source_envelope` row;
+        /// §7 *"merge, envelope: trie `{x: H(X)}` without X → `403`; nothing
+        /// bound. With X included: `200`"*). The pair is `(403,
+        /// capability_denied)` and byte-identical at a peer not holding X.
+        #[tokio::test]
+        async fn a_merged_leaf_is_admitted_only_if_supplied_bound_at_its_target_or_readable() {
+            let (tree, x) = rig().await;
+            let cap = c_cap(&["get", "put", "merge"]);
+            let (snap, built) =
+                client_trie(&BTreeMap::from([("stolen".to_string(), x.content_hash)]));
+            let params = |with_x: bool| {
+                let mut carried = built.nodes.clone();
+                if with_x {
+                    carried.push(x.clone());
+                }
+                merge_env_params(
+                    &envelope_of(&snap, carried),
+                    vec![
+                        ("target_prefix", text("c/")),
+                        ("strategy", text("source-wins")),
+                    ],
+                )
+            };
+
+            let refused = tree
+                .handle(&merge_ctx(params(false), cap.clone()))
+                .await
+                .unwrap();
+            assert_eq!(
+                pair(&refused),
+                (STATUS_FORBIDDEN, Some("capability_denied".into())),
+                "a leaf neither supplied nor readable must not be bound"
+            );
+            assert!(
+                !tree.location_index.probe(&qp("c/stolen")).await.unwrap(),
+                "atomic: nothing bound"
+            );
+            let elsewhere = make_tree();
+            let not_held = elsewhere
+                .handle(&merge_ctx(params(false), cap.clone()))
+                .await
+                .unwrap();
+            assert_eq!(
+                answer(&refused),
+                answer(&not_held),
+                "L2: held-not-admitted answers byte-identically to not held"
+            );
+
+            // Control: supplied, it binds.
+            let ok = tree
+                .handle(&merge_ctx(params(true), cap.clone()))
+                .await
+                .unwrap();
+            assert_eq!(ok.status, STATUS_OK, "control: a supplied leaf is admitted");
+            assert_eq!(
+                tree.location_index.get(&qp("c/stolen")),
+                Some(x.content_hash)
+            );
+
+            // Readable: bound at `source_prefix` + rel, which C may `get`.
+            let y = make_entity("mine", "y");
+            tree.put_async(&qp("c/src/y"), y.clone()).await.unwrap();
+            let (ysnap, ybuilt) = client_trie(&BTreeMap::from([("y".to_string(), y.content_hash)]));
+            let readable = merge_env_params(
+                &envelope_of(&ysnap, ybuilt.nodes.clone()),
+                vec![
+                    ("source_prefix", text("c/src/")),
+                    ("target_prefix", text("c/dst/")),
+                ],
+            );
+            let r = tree
+                .handle(&merge_ctx(readable, cap.clone()))
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status, STATUS_OK,
+                "a leaf readable at source_prefix is admitted"
+            );
+            assert_eq!(
+                tree.location_index.get(&qp("c/dst/y")),
+                Some(y.content_hash)
+            );
+
+            // …and `source_prefix` naming a place C may not read admits nothing.
+            let (xsnap, xbuilt) = client_trie(&BTreeMap::from([("x".to_string(), x.content_hash)]));
+            let unreadable = merge_env_params(
+                &envelope_of(&xsnap, xbuilt.nodes.clone()),
+                vec![
+                    ("source_prefix", text("other/")),
+                    ("target_prefix", text("c/dst/")),
+                ],
+            );
+            assert_eq!(
+                pair(&tree.handle(&merge_ctx(unreadable, cap)).await.unwrap()),
+                (STATUS_FORBIDDEN, Some("capability_denied".into())),
+            );
+            assert!(!tree.location_index.probe(&qp("c/dst/x")).await.unwrap());
+        }
+
+        // --- merge: `source` by hash ------------------------------------------
+
+        /// A-67 §1's `source` row, as Amendment 1 §13.1 narrows it: *"the
+        /// snapshot is admitted … `source_prefix`'s current snapshot, or
+        /// supplied"*, else `404 snapshot_not_found`, identical for one not
+        /// held (§7: *"a held snapshot naming H(X); then one not held"*).
+        #[tokio::test]
+        async fn a_merge_source_by_hash_is_admitted_only_as_supplied_or_the_current_anchor() {
+            let (tree, _x) = rig().await;
+            let cap = c_cap(&["get", "put", "merge", "snapshot"]);
+            // The owner's snapshot of `other/`: held here, and naming H(X).
+            let owner = tree
+                .handle(&make_handler_context(
+                    "snapshot",
+                    None,
+                    Some(vec![qp("other/")]),
+                ))
+                .await
+                .unwrap();
+            let held = tree.content_store.put(owner.result.clone()).unwrap();
+            let by_source = |h: Hash, extra: Vec<(&str, &str)>| {
+                let mut m = vec![(
+                    entity_ecf::text("source"),
+                    entity_ecf::Value::Bytes(h.to_bytes().to_vec()),
+                )];
+                for (k, v) in extra {
+                    m.push((entity_ecf::text(k), entity_ecf::text(v)));
+                }
+                entity_ecf::Value::Map(m)
+            };
+            for extra in [
+                vec![("target_prefix", "c/")],
+                vec![("source_prefix", "other/"), ("target_prefix", "c/")],
+            ] {
+                let ctx = external_ctx(
+                    "merge",
+                    Some(by_source(held, extra.clone())),
+                    None,
+                    cap.clone(),
+                );
+                let refused = tree.handle(&ctx).await.unwrap();
+                assert_eq!(
+                    pair(&refused),
+                    (STATUS_NOT_FOUND, Some("snapshot_not_found".into())),
+                    "a held snapshot the caller did not supply and cannot read ({extra:?})"
+                );
+                let not_held = make_tree().handle(&ctx).await.unwrap();
+                assert_eq!(answer(&refused), answer(&not_held), "L2 ({extra:?})");
+            }
+            assert!(!tree.location_index.probe(&qp("c/x")).await.unwrap());
+
+            // Control: C's own current snapshot of `c/src/`, anchored there.
+            tree.put_async(&qp("c/src/y"), make_entity("mine", "y"))
+                .await
+                .unwrap();
+            let mine = tree
+                .handle(&external_ctx(
+                    "snapshot",
+                    None,
+                    Some(vec![qp("c/src/")]),
+                    cap.clone(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(mine.status, STATUS_OK);
+            let current = mine.result.content_hash;
+            let anchored = external_ctx(
+                "merge",
+                Some(by_source(
+                    current,
+                    vec![("source_prefix", "c/src/"), ("target_prefix", "c/dst/")],
+                )),
+                None,
+                cap.clone(),
+            );
+            assert_eq!(tree.handle(&anchored).await.unwrap().status, STATUS_OK);
+            assert!(tree.location_index.probe(&qp("c/dst/y")).await.unwrap());
+            // No anchor named: supplied only.
+            let unanchored = external_ctx(
+                "merge",
+                Some(by_source(current, vec![("target_prefix", "c/dst2/")])),
+                None,
+                cap.clone(),
+            );
+            assert_eq!(
+                pair(&tree.handle(&unanchored).await.unwrap()),
+                (STATUS_NOT_FOUND, Some("snapshot_not_found".into()))
+            );
+            // A non-current state of the anchor is not admitted (§13.1).
+            tree.put_async(&qp("c/src/z"), make_entity("mine", "z"))
+                .await
+                .unwrap();
+            assert_eq!(
+                pair(&tree.handle(&anchored).await.unwrap()),
+                (STATUS_NOT_FOUND, Some("snapshot_not_found".into())),
+                "an earlier snapshot of the anchor is not its current one"
+            );
+        }
+
+        // --- merge: interior nodes --------------------------------------------
+
+        /// Core -L Amendment 3 item 5, A-67 §13.1 *"an interior node held for
+        /// another principal and not supplied, against one not held: identical
+        /// answers"* — `502 incomplete_walk` naming the node and its parent.
+        #[tokio::test]
+        async fn a_merge_interior_node_not_supplied_answers_as_not_held() {
+            let cap = c_cap(&["get", "put", "merge"]);
+            let leaves: Vec<Entity> = (0..120)
+                .map(|i| make_entity("leaf", &format!("v{i}")))
+                .collect();
+            let bindings: BTreeMap<String, Hash> = leaves
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (format!("k{i:03}"), e.content_hash))
+                .collect();
+            let (snap, built) = client_trie(&bindings);
+            let root_node = trie::SnapshotNodeData::from_cbor(
+                &built
+                    .nodes
+                    .iter()
+                    .find(|n| n.content_hash == built.root)
+                    .unwrap()
+                    .data,
+            )
+            .unwrap();
+            let withheld = root_node
+                .data
+                .iter()
+                .find_map(|e| match e {
+                    trie::Entry::Link(h) => Some(*h),
+                    trie::Entry::Bucket(_) => None,
+                })
+                .expect("120 bindings split");
+            let params = |all: bool| {
+                let carried: Vec<Entity> = built
+                    .nodes
+                    .iter()
+                    .filter(|n| all || n.content_hash != withheld)
+                    .cloned()
+                    .chain(leaves.iter().cloned())
+                    .collect();
+                merge_env_params(
+                    &envelope_of(&snap, carried),
+                    vec![("target_prefix", text("c/"))],
+                )
+            };
+
+            let holds = make_tree();
+            holds
+                .content_store
+                .put(
+                    built
+                        .nodes
+                        .iter()
+                        .find(|n| n.content_hash == withheld)
+                        .unwrap()
+                        .clone(),
+                )
+                .unwrap();
+            let held = holds
+                .handle(&merge_ctx(params(false), cap.clone()))
+                .await
+                .unwrap();
+            let not_held = make_tree()
+                .handle(&merge_ctx(params(false), cap.clone()))
+                .await
+                .unwrap();
+            assert_eq!(pair(&held), (502, Some("incomplete_walk".into())));
+            assert_eq!(error_hash(&held, "missing_hash"), Some(withheld));
+            assert_eq!(
+                error_hash(&held, "declared_by"),
+                Some(built.root),
+                "R3: the cut point"
+            );
+            assert_eq!(answer(&held), answer(&not_held), "L2: one answer for both");
+            assert!(!holds.location_index.probe(&qp("c/k000")).await.unwrap());
+            // Control: every node carried.
+            assert_eq!(
+                holds
+                    .handle(&merge_ctx(params(true), cap.clone()))
+                    .await
+                    .unwrap()
+                    .status,
+                STATUS_OK
+            );
+
+            // ⭐ Nodes an envelope omits as unchanged are the TARGET's (A-67
+            // §13.1; G-20d-5: the placement prefix of §5.2, the trie as the
+            // caller reads it there). Re-merging what is already at `c/`,
+            // carrying nothing but the snapshot, is admitted — and the same
+            // envelope placed where C reads nothing is not.
+            let same =
+                merge_env_params(&envelope_of(&snap, []), vec![("target_prefix", text("c/"))]);
+            let r = holds.handle(&merge_ctx(same, cap.clone())).await.unwrap();
+            assert_eq!(
+                r.status,
+                STATUS_OK,
+                "omitted nodes of the target: {:?}",
+                pair(&r)
+            );
+            let elsewhere = merge_env_params(
+                &envelope_of(&snap, []),
+                vec![("target_prefix", text("c/new/"))],
+            );
+            assert_eq!(
+                pair(&holds.handle(&merge_ctx(elsewhere, cap)).await.unwrap()),
+                (502, Some("incomplete_walk".into()))
+            );
+        }
+
+        // --- merge: a conflict's `existing_hash` --------------------------------
+
+        /// **`tree_merge_conflict_names_existing`** (A-67 §3, the TREE §5.1/§5.4
+        /// row): a put-only caller's conflict carries `incoming_hash` and
+        /// `resolution` only, under `dry_run` too.
+        #[tokio::test]
+        async fn a_conflicts_existing_hash_goes_only_to_a_caller_that_may_get_the_target() {
+            let tree = make_tree();
+            let cur = make_entity("current", "the bound one");
+            tree.put_async(&qp("c/slot"), cur.clone()).await.unwrap();
+            let incoming = make_entity("incoming", "theirs");
+            let (snap, built) = client_trie(&BTreeMap::from([(
+                "slot".to_string(),
+                incoming.content_hash,
+            )]));
+            let mut carried = built.nodes.clone();
+            carried.push(incoming.clone());
+            let params = merge_env_params(
+                &envelope_of(&snap, carried),
+                vec![
+                    ("target_prefix", text("c/")),
+                    ("dry_run", entity_ecf::Value::Bool(true)),
+                ],
+            );
+            let conflict = |r: &HandlerResult| -> Vec<String> {
+                let v = decode_cbor(&r.result.data);
+                let c = cbor_map_get(v.as_map().unwrap(), "conflicts").clone();
+                let entry = c.as_map().unwrap()[0].1.clone();
+                let mut keys: Vec<String> = entry
+                    .as_map()
+                    .unwrap()
+                    .iter()
+                    .map(|(k, _)| k.as_text().unwrap().to_string())
+                    .collect();
+                keys.sort();
+                keys
+            };
+
+            let put_only = tree
+                .handle(&merge_ctx(params.clone(), c_cap(&["put", "merge"])))
+                .await
+                .unwrap();
+            assert_eq!(put_only.status, STATUS_OK);
+            assert_eq!(conflict(&put_only), vec!["incoming_hash", "resolution"]);
+            assert!(
+                !contains_subslice(&put_only.result.data, &cur.content_hash.to_bytes()),
+                "the put-only caller learned the bound hash"
+            );
+            // Control: a caller that may `get` the target is told.
+            let reader = tree
+                .handle(&merge_ctx(params, c_cap(&["get", "put", "merge"])))
+                .await
+                .unwrap();
+            assert_eq!(
+                conflict(&reader),
+                vec!["existing_hash", "incoming_hash", "resolution"]
+            );
+            assert!(contains_subslice(
+                &reader.result.data,
+                &cur.content_hash.to_bytes()
+            ));
+        }
+
+        // --- diff -------------------------------------------------------------
+
+        fn diff_params(base: Hash, target: Hash, prefix: Option<&str>) -> entity_ecf::Value {
+            let mut m = vec![
+                (
+                    entity_ecf::text("base"),
+                    entity_ecf::Value::Bytes(base.to_bytes().to_vec()),
+                ),
+                (
+                    entity_ecf::text("target"),
+                    entity_ecf::Value::Bytes(target.to_bytes().to_vec()),
+                ),
+            ];
+            if let Some(p) = prefix {
+                m.push((entity_ecf::text("prefix"), entity_ecf::text(p)));
+            }
+            entity_ecf::Value::Map(m)
+        }
+
+        fn diff_added(r: &HandlerResult) -> BTreeMap<String, Hash> {
+            let v = decode_cbor(&r.result.data);
+            let added = cbor_map_get(v.as_map().unwrap(), "added").clone();
+            added
+                .as_map()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.as_text().unwrap().to_string(),
+                        Hash::from_bytes(v.as_bytes().unwrap()).unwrap(),
+                    )
+                })
+                .collect()
+        }
+
+        /// **`tree_diff_leaked_root`** (A-67 §12.3 / §13.1, the TREE §4.2 row):
+        /// a caller that rebuilds a snapshot from a leaked root and carries
+        /// only the two snapshot entities lists nothing — the walk reads what
+        /// the request supplied, never the store.
+        #[tokio::test]
+        async fn a_diff_of_a_rebuilt_snapshot_lists_nothing_the_caller_did_not_supply() {
+            let (tree, x) = rig().await;
+            let owner = tree
+                .handle(&make_handler_context(
+                    "snapshot",
+                    None,
+                    Some(vec![qp("other/")]),
+                ))
+                .await
+                .unwrap();
+            let private = owner.result.clone();
+            let (empty, empty_built) = client_trie(&BTreeMap::new());
+            let mut ctx = external_ctx(
+                "diff",
+                Some(diff_params(empty.content_hash, private.content_hash, None)),
+                None,
+                c_cap(&["get", "diff"]),
+            );
+            // The baseline is carried WHOLE (snapshot and node), so the only
+            // thing standing between C and the listing is the private trie's
+            // admission — without it, the row passes on the baseline's miss.
+            ctx.included.insert(empty.content_hash, empty.clone());
+            for n in empty_built.nodes {
+                ctx.included.insert(n.content_hash, n);
+            }
+            ctx.included.insert(private.content_hash, private.clone());
+            let r = tree.handle(&ctx).await.unwrap();
+            assert!(
+                !contains_subslice(&r.result.data, &x.content_hash.to_bytes()),
+                "the diff listed the private binding"
+            );
+            assert_eq!(pair(&r), (502, Some("incomplete_walk".into())));
+            assert_eq!(
+                answer(&r),
+                answer(&make_tree().handle(&ctx).await.unwrap()),
+                "L2"
+            );
+        }
+
+        /// A-67 §13.1 / §12.5: with `prefix`, a snapshot not supplied is
+        /// admitted only as that prefix's CURRENT snapshot, for a caller that
+        /// may `get` under it; an earlier one, another prefix's, and any
+        /// snapshot with no prefix named are `404 snapshot_not_found`,
+        /// identical to one not held.
+        #[tokio::test]
+        async fn a_diff_admits_an_unsupplied_snapshot_only_as_the_prefixs_current_one() {
+            let (tree, _x) = rig().await;
+            let cap = c_cap(&["get", "diff", "snapshot"]);
+            let snap_ctx = || external_ctx("snapshot", None, Some(vec![qp("c/")]), cap.clone());
+            tree.put_async(&qp("c/a"), make_entity("mine", "a"))
+                .await
+                .unwrap();
+            let earlier = tree.handle(&snap_ctx()).await.unwrap().result.content_hash;
+            tree.put_async(&qp("c/b"), make_entity("mine", "b"))
+                .await
+                .unwrap();
+            let current = tree.handle(&snap_ctx()).await.unwrap().result.content_hash;
+            let other = tree
+                .handle(&make_handler_context(
+                    "snapshot",
+                    None,
+                    Some(vec![qp("other/")]),
+                ))
+                .await
+                .unwrap()
+                .result;
+            tree.content_store.put(other.clone()).unwrap();
+
+            let drive = |base: Hash, target: Hash, prefix: Option<&str>| {
+                external_ctx(
+                    "diff",
+                    Some(diff_params(base, target, prefix)),
+                    None,
+                    cap.clone(),
+                )
+            };
+            let ok = tree
+                .handle(&drive(current, current, Some("c/")))
+                .await
+                .unwrap();
+            assert_eq!(
+                ok.status, STATUS_OK,
+                "control: the current snapshot is admitted"
+            );
+            for (what, ctx) in [
+                ("an earlier snapshot", drive(earlier, current, Some("c/"))),
+                (
+                    "another prefix's",
+                    drive(other.content_hash, current, Some("c/")),
+                ),
+                ("no prefix named", drive(current, current, None)),
+                (
+                    "a prefix C may not read",
+                    drive(other.content_hash, other.content_hash, Some("other/")),
+                ),
+            ] {
+                let r = tree.handle(&ctx).await.unwrap();
+                assert_eq!(
+                    pair(&r),
+                    (STATUS_NOT_FOUND, Some("snapshot_not_found".into())),
+                    "{what}"
+                );
+                assert_eq!(
+                    answer(&r),
+                    answer(&make_tree().handle(&ctx).await.unwrap()),
+                    "L2: {what}"
+                );
+            }
+        }
+
+        /// **`diff_walk_control` / `diff_walk_withheld_incomplete`** (EXTENSION-
+        /// TREE §3.8 R1/R3; TREE-WALK-CONTROL-1, -WITHHELD-1, -PARENT-1): a
+        /// fully supplied trie of 120 bindings diffs to 120 added; with one
+        /// interior node withheld, `502 incomplete_walk` naming it and the root
+        /// that declared it — whether or not this peer holds the node.
+        #[tokio::test]
+        async fn a_diff_walk_is_whole_or_502_naming_the_node_and_its_parent() {
+            let cap = c_cap(&["diff"]);
+            let bindings: BTreeMap<String, Hash> = (0..120)
+                .map(|i| {
+                    (
+                        format!("k{i:03}"),
+                        make_entity("walk", &format!("w{i}")).content_hash,
+                    )
+                })
+                .collect();
+            let (target, built) = client_trie(&bindings);
+            let (empty, empty_built) = client_trie(&BTreeMap::new());
+            let withheld = trie::SnapshotNodeData::from_cbor(
+                &built
+                    .nodes
+                    .iter()
+                    .find(|n| n.content_hash == built.root)
+                    .unwrap()
+                    .data,
+            )
+            .unwrap()
+            .data
+            .iter()
+            .find_map(|e| match e {
+                trie::Entry::Link(h) => Some(*h),
+                trie::Entry::Bucket(_) => None,
+            })
+            .unwrap();
+            let ctx_for = |all: bool| {
+                let mut ctx = external_ctx(
+                    "diff",
+                    Some(diff_params(empty.content_hash, target.content_hash, None)),
+                    None,
+                    cap.clone(),
+                );
+                for n in built.nodes.iter().chain(empty_built.nodes.iter()) {
+                    if all || n.content_hash != withheld {
+                        ctx.included.insert(n.content_hash, n.clone());
+                    }
+                }
+                ctx.included.insert(empty.content_hash, empty.clone());
+                ctx.included.insert(target.content_hash, target.clone());
+                ctx
+            };
+
+            let tree = make_tree();
+            let control = tree.handle(&ctx_for(true)).await.unwrap();
+            assert_eq!(control.status, STATUS_OK, "control: {:?}", pair(&control));
+            assert_eq!(diff_added(&control).len(), 120);
+
+            let r = tree.handle(&ctx_for(false)).await.unwrap();
+            assert_eq!(pair(&r), (502, Some("incomplete_walk".into())));
+            assert_eq!(error_hash(&r, "missing_hash"), Some(withheld));
+            assert_eq!(error_hash(&r, "declared_by"), Some(built.root));
+            // Held here for someone else: the same answer, byte for byte.
+            tree.content_store
+                .put(
+                    built
+                        .nodes
+                        .iter()
+                        .find(|n| n.content_hash == withheld)
+                        .unwrap()
+                        .clone(),
+                )
+                .unwrap();
+            assert_eq!(
+                answer(&tree.handle(&ctx_for(false)).await.unwrap()),
+                answer(&r)
+            );
+        }
+
+        // --- extract (G-20d-8) ------------------------------------------------
+
+        /// **G-20d-8** (A-67 Amendment 2 §14.1, the TREE §6.2 row): an extract
+        /// that cannot resolve a bound leaf is `502 incomplete_walk` with
+        /// `declared_by` the bucket node — never an envelope that omits it.
+        /// Driven on the peer's own road and a caller's.
+        #[tokio::test]
+        async fn an_extract_whose_leaf_is_not_held_is_502_naming_its_bucket_node() {
+            let tree = make_tree();
+            let a = make_entity("mine", "a");
+            let b = make_entity("mine", "b — bound, its body not held");
+            tree.put_async(&qp("c/a"), a.clone()).await.unwrap();
+            tree.location_index.set(&qp("c/b"), b.content_hash);
+            let expected_root = trie::build_trie_edit(&BTreeMap::from([
+                ("a".to_string(), a.content_hash),
+                ("b".to_string(), b.content_hash),
+            ]))
+            .unwrap()
+            .root;
+            for ctx in [
+                make_handler_context("extract", None, Some(vec![qp("c/")])),
+                external_ctx(
+                    "extract",
+                    None,
+                    Some(vec![qp("c/")]),
+                    c_cap(&["get", "extract"]),
+                ),
+            ] {
+                let r = tree.handle(&ctx).await.unwrap();
+                assert_eq!(pair(&r), (502, Some("incomplete_walk".into())));
+                assert_eq!(error_hash(&r, "missing_hash"), Some(b.content_hash));
+                assert_eq!(error_hash(&r, "declared_by"), Some(expected_root), "R3");
+            }
+            // Control: held, the envelope carries both.
+            tree.content_store.put(b.clone()).unwrap();
+            let r = tree
+                .handle(&make_handler_context("extract", None, Some(vec![qp("c/")])))
+                .await
+                .unwrap();
+            assert_eq!(r.status, STATUS_OK);
+            assert!(contains_subslice(&r.result.data, &b.data));
+        }
     }
 }

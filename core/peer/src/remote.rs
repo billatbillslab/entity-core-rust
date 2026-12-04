@@ -3366,6 +3366,8 @@ pub(crate) fn build_reentry_grant_envelope(
         expires_at,
         not_before: None,
         delegation_caveats: None,
+        // -K §3.6: a runtime mint draws its own nonce (Amendments 2–4).
+        nonce: Some(entity_capability::Nonce::fresh()),
     };
     let cap_entity = cap_token
         .to_entity_with_format(active_format)
@@ -4538,6 +4540,8 @@ fn generate_deliver_token_until(
             no_delegation: Some(true),
             unknown_keys: Vec::new(),
         }),
+        // -K §3.6: a runtime mint draws its own nonce (Amendments 2–4).
+        nonce: Some(entity_capability::Nonce::fresh()),
     };
 
     let token_entity = token
@@ -6469,6 +6473,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         }
         .to_entity()
         .expect("fixture cap entity")

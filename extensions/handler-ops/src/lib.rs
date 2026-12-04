@@ -428,6 +428,8 @@ impl HandlersHandler {
             expires_at: grant_expires_at,
             not_before: None,
             delegation_caveats: None,
+            // -K §3.6: a runtime mint draws its own nonce (Amendments 2–4).
+            nonce: Some(entity_capability::Nonce::fresh()),
         };
         if let Some(presented) = presented {
             // §5.5a surface 4 (X-12): this peer's frame against the granter's.
@@ -1342,6 +1344,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         let presented_hash = presented.to_entity().unwrap().content_hash;
         HandlerContext {
@@ -1363,6 +1366,7 @@ mod tests {
                     expires_at: None,
                     not_before: None,
                     delegation_caveats: None,
+                    nonce: None,
                 },
             )),
             peer_root: false,
@@ -1394,6 +1398,7 @@ mod tests {
             is_external: false,
             reactive_trigger: false,
             session_peer_id: None,
+            admit_carried: None,
         }
     }
 
@@ -1844,6 +1849,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         }
         .to_entity()
         .unwrap();
@@ -1980,6 +1986,7 @@ mod tests {
                 expires_at: None,
                 not_before: None,
                 delegation_caveats: None,
+                nonce: None,
             };
             let mut ctx = ctx_with_params(
                 build_register_request("app/foo", true, None),
@@ -2030,6 +2037,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         // …and asks for the whole store.
         let req = build_register_request("app/foo", true, None);
@@ -2076,6 +2084,7 @@ mod tests {
             expires_at: Some(expiry),
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         let req = build_register_request("app/timed", true, None);
         let mut ctx = ctx_with_params(req, "register", "app/timed");

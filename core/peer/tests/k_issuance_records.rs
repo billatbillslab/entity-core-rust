@@ -63,10 +63,18 @@ struct Server {
 /// given, a fresh memory tree: starting one twice is the restart that keeps
 /// the key and loses the tree (-K §1).
 async fn start(store: Option<Arc<dyn entity_store::ContentStore>>) -> Server {
+    start_with(store, wildcard()).await
+}
+
+/// [`start`] under `policy` rather than the wildcard.
+async fn start_with(
+    store: Option<Arc<dyn entity_store::ContentStore>>,
+    policy: Vec<(String, Vec<GrantEntry>)>,
+) -> Server {
     let registry = MemoryTransportRegistry::new();
     let mut b = PeerBuilder::new()
         .keypair(Keypair::from_seed([SERVER_SEED; 32]))
-        .with_seed_policy(wildcard());
+        .with_seed_policy(policy);
     if let Some(s) = store {
         b = b.content_store(s);
     }
@@ -124,7 +132,19 @@ async fn get_under(
     carried: &HashMap<Hash, Entity>,
     rid: &str,
 ) -> (u32, Option<String>) {
-    let path = format!("/{}/{SEEDED}", server.pid);
+    get_at(server, link, cap, carried, SEEDED, rid).await
+}
+
+/// A `tree:get` of `/{server}/{rel}` over `link`, presenting `cap`.
+async fn get_at(
+    server: &Server,
+    link: &remote::RemoteConnection,
+    cap: &Entity,
+    carried: &HashMap<Hash, Entity>,
+    rel: &str,
+    rid: &str,
+) -> (u32, Option<String>) {
+    let path = format!("/{}/{rel}", server.pid);
     let params = Entity::new(
         "system/tree/get-params",
         entity_ecf::to_ecf(&entity_ecf::Value::Null),
@@ -449,6 +469,7 @@ fn root_expiring(shared: &PeerShared, created_at: u64, expires_at: Option<u64>) 
         expires_at,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     }
     .to_entity()
     .unwrap()
@@ -526,4 +547,190 @@ async fn k_draft_2_the_boot_sweep_drops_only_records_expired_past_s() {
         held(&unheld).await,
         "a record whose root the sweep could not read is left"
     );
+}
+
+// ---------------------------------------------------------------------------
+// -K DRAFT 3 (§3.3, §6.5): the record is its own step, after revocation
+// ---------------------------------------------------------------------------
+
+/// A policy whose handshake token reaches `tree:get` of the seeded path only:
+/// a narrow root, so a request outside it is refused by scope.
+fn narrow() -> Vec<(String, Vec<GrantEntry>)> {
+    vec![(
+        "default".to_string(),
+        vec![GrantEntry {
+            readable: true,
+            handlers: PathScope::new(vec!["system/tree".into()]),
+            resources: PathScope::new(vec![SEEDED.into()]),
+            operations: IdScope::new(vec!["get".into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        }],
+    )]
+}
+
+async fn revoke(server: &Server, root: &Entity) {
+    entity_handler::write_revocation_marker_async(
+        &server.pid,
+        &root.content_hash,
+        server.shared.identity_hash,
+        None,
+        entity_capability::wall_clock_ms(),
+        server.shared.content_store.as_ref(),
+        server.shared.pipeline.as_ref(),
+    )
+    .await
+    .expect("the marker is written");
+}
+
+async fn drop_record(server: &Server, root: &Entity) {
+    entity_handler::drop_issuance_record_async(
+        &server.pid,
+        &root.content_hash,
+        server.shared.pipeline.as_ref(),
+    )
+    .await
+    .expect("the record is dropped");
+    assert!(
+        !entity_handler::holds_issuance_record_async(
+            &server.pid,
+            &root.content_hash,
+            server.shared.location_index.as_ref()
+        )
+        .await
+        .unwrap(),
+        "the drop landed, or this row measures nothing"
+    );
+}
+
+/// ⛔ **F278, the two-condition row: a REVOKED root presented OUTSIDE its
+/// scope answers scope's code, with its record held and with it dropped**
+/// (-K DRAFT 3 §8; go's `authz_out_of_scope_revoked_root_record_held_and_dropped`).
+///
+/// It fails two steps — scope and revocation — and three with the record
+/// dropped. Scope runs first (§6.5), so the answer is `403 capability_denied`
+/// both times. DRAFT 2's pin answered `capability_revoked` once the record was
+/// dropped: a code that moved with record state the caller cannot see. The
+/// controls: in scope the live root is admitted, and in scope the revoked root
+/// answers `capability_revoked`, so the marker is live.
+#[tokio::test]
+async fn k_draft_3_an_out_of_scope_revoked_root_answers_scope_with_its_record_held_and_dropped() {
+    let server = start_with(None, narrow()).await;
+    let other = Entity::new("test/k", entity_ecf::to_ecf(&entity_ecf::text("y"))).unwrap();
+    let h = server.shared.content_store.put(other).unwrap();
+    server
+        .shared
+        .location_index
+        .set(&format!("/{}/k/outside", server.pid), h);
+    let link = connect(&server).await.expect("handshake");
+    let (root, carried) = token_of(&link);
+    assert_eq!(
+        get_under(&server, &link, &root, &carried, "f278-in")
+            .await
+            .0,
+        200,
+        "control: the live root is admitted in scope"
+    );
+    assert_eq!(
+        get_at(&server, &link, &root, &carried, "k/outside", "f278-out").await,
+        denied(),
+        "control: the live root outside its scope is scope's refusal"
+    );
+    revoke(&server, &root).await;
+    assert_eq!(
+        get_under(&server, &link, &root, &carried, "f278-in-revoked").await,
+        (403, Some("capability_revoked".into())),
+        "control: in scope, the marker answers"
+    );
+    assert_eq!(
+        get_at(&server, &link, &root, &carried, "k/outside", "f278-held").await,
+        denied(),
+        "-K DRAFT 3: revoked, out of scope, record held: scope runs first"
+    );
+    drop_record(&server, &root).await;
+    assert_eq!(
+        get_at(&server, &link, &root, &carried, "k/outside", "f278-dropped").await,
+        denied(),
+        "-K DRAFT 3 (F278): revoked, out of scope, record DROPPED: still scope's \
+         answer — no earlier step's code may depend on the record"
+    );
+    server.task.abort();
+}
+
+/// ⛔ **F277: an EXPIRED chain whose root's record was dropped answers `403
+/// capability_expired`** (-K DRAFT 3 §8; go's
+/// `authz_expired_chain_root_record_dropped`). Driven as go drives it: the
+/// expired link is a child the client delegates from its live handshake root,
+/// so validity judges it before the record step. It fails two steps (validity
+/// and the record); validity runs first. The control is a LIVE sibling under
+/// the same root, which answers the record step's `capability_denied` after
+/// the drop — so the drop is real and the record step runs.
+#[tokio::test]
+async fn k_draft_3_an_expired_chain_whose_root_record_was_dropped_answers_expired() {
+    let server = start(None).await;
+    let link = connect(&server).await.expect("handshake");
+    let (root, carried) = token_of(&link);
+    let root_token = entity_capability::CapabilityToken::from_entity(&root).unwrap();
+    let client_kp = Keypair::from_seed([CLIENT_SEED; 32]);
+    let client_identity = client().peer_entity().unwrap();
+    let now = entity_capability::wall_clock_ms();
+    let cap_at = |expires_at: u64| {
+        root_token
+            .expires_at
+            .map_or(expires_at, |e| e.min(expires_at))
+    };
+    let child = |created_at: u64, expires_at: u64| {
+        let (cap, sig) = entity_capability::mint_reattenuated(
+            &client_kp,
+            &client_identity,
+            client_identity.content_hash,
+            &root,
+            vec![GrantEntry {
+                readable: true,
+                handlers: PathScope::new(vec![format!("/{}/system/tree", server.pid)]),
+                resources: PathScope::new(vec![format!("/{}/{SEEDED}", server.pid)]),
+                operations: IdScope::new(vec!["get".into()]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            }],
+            created_at,
+            Some(cap_at(expires_at)),
+        )
+        .expect("the client delegates a child");
+        let mut with = carried.clone();
+        with.insert(root.content_hash, root.clone());
+        with.insert(client_identity.content_hash, client_identity.clone());
+        with.insert(sig.content_hash, sig);
+        (cap, with)
+    };
+    // Past every declared skew (S ≤ 300 s).
+    let (expired, expired_carried) = child(now - 3_600_000, now - 600_000);
+    let (live, live_carried) = child(now, now + 300_000);
+    assert_eq!(
+        get_under(&server, &link, &live, &live_carried, "f277-live")
+            .await
+            .0,
+        200,
+        "control: a live child of the recorded root is admitted"
+    );
+    assert_eq!(
+        get_under(&server, &link, &expired, &expired_carried, "f277-held").await,
+        (403, Some("capability_expired".into())),
+        "control: the expired child with the root's record held"
+    );
+    drop_record(&server, &root).await;
+    assert_eq!(
+        get_under(&server, &link, &live, &live_carried, "f277-live-dropped").await,
+        denied(),
+        "control: after the drop the live sibling meets the record step"
+    );
+    assert_eq!(
+        get_under(&server, &link, &expired, &expired_carried, "f277-dropped").await,
+        (403, Some("capability_expired".into())),
+        "-K DRAFT 3 (F277): validity runs before the record step; DRAFT 2 answered \
+         capability_denied here"
+    );
+    server.task.abort();
 }

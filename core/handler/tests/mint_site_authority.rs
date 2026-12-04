@@ -287,6 +287,148 @@ fn every_caller_requested_mint_names_a_test_that_exists() {
     }
 }
 
+/// ⛔ **-K §3.4 (Amendments 2–4): EVERY TOKEN THIS PEER MINTS AT RUNTIME DRAWS
+/// A NONCE — roots and the links it delegates itself — and the constructions
+/// that do not are a CLOSED, reasoned set** (go's
+/// `TestEveryRuntimeMintSiteDrawsANonce`).
+///
+/// A runtime mint without one reproduces a revoked token's bytes after a
+/// restart, or a same-millisecond twin (keystone F280): the new record
+/// re-admits the revoked root and every child delegated from it. A new
+/// construction that draws none, and is not listed here with its reason, fails
+/// the build. ⚠ **Per CONSTRUCTION, not per file** — our files mix a signed
+/// mint with an unsigned probe, and a per-file `contains` would let one stand
+/// for the other.
+const NONCE_EXEMPT: &[(&str, usize, &str)] = &[
+    (
+        "bindings/sdk/src/sdk.rs",
+        1,
+        "the §6.9a owner self-cap: configured authority re-minted at its STORED `created_at` on \
+         every build so an unchanged cap keeps its hash (B-153); -K §3.4 lets it omit the nonce",
+    ),
+    (
+        "core/capability/src/lib.rs",
+        1,
+        "`from_entity`, the decoder: it carries the nonce the bytes carry (`nonce,`) and mints \
+         nothing",
+    ),
+    (
+        "core/peer/src/lib.rs",
+        1,
+        "`create_handler_grant`: a configured handler self-grant, re-issued at every start \
+         (Amendment 3: a revoked one stays revoked until its configuration changes — go \
+         exempts the same)",
+    ),
+    (
+        "extensions/capability/src/lib.rs",
+        4,
+        "four PROBES, compared against and never signed: `request`'s and `delegate`'s draft \
+         child (the signed token is `mint_and_return`'s, which draws), the policy-ceiling \
+         token and the `configure` probe",
+    ),
+    (
+        "extensions/continuation/src/lib.rs",
+        1,
+        "`install`'s `deliver_to` probe, never signed",
+    ),
+    (
+        "extensions/identity/src/ops/configure.rs",
+        1,
+        "S-15 rule 1's attenuation probe for `controller_grants`, never signed",
+    ),
+    (
+        "extensions/role/src/handler.rs",
+        1,
+        "`build_hypothetical_token`, the RL2 probe, never signed",
+    ),
+];
+
+#[test]
+fn every_runtime_mint_draws_a_nonce_and_the_exemptions_are_named() {
+    let mut undrawn: BTreeMap<String, usize> = BTreeMap::new();
+    let mut drawn = 0usize;
+    for (file, body) in constructions() {
+        if body.contains("Nonce::fresh()") {
+            drawn += 1;
+        } else {
+            *undrawn.entry(file).or_insert(0) += 1;
+        }
+    }
+    let pinned: BTreeMap<String, usize> = NONCE_EXEMPT
+        .iter()
+        .map(|(f, n, _)| ((*f).to_string(), *n))
+        .collect();
+    assert_eq!(
+        undrawn, pinned,
+        "a capability construction that draws no nonce appeared, moved or vanished.\n\n\
+         -K §3.4 (Amendments 2–4): every token this peer mints at runtime, a root or a link \
+         it delegates itself, carries `nonce: Some(Nonce::fresh())` — chosen by the minter, \
+         never taken from a request. Only configured authority re-issued at every start, a \
+         probe that is never signed, and the decoder may omit it; list such a site in \
+         `NONCE_EXEMPT` with its reason.\n\nundrawn: {undrawn:#?}\npinned: {pinned:#?}"
+    );
+    assert!(
+        drawn >= 10,
+        "only {drawn} constructions draw a nonce — the scan has stopped seeing the mint sites"
+    );
+}
+
+/// Every `CapabilityToken { … }` construction in non-test source, with its
+/// brace-matched body — the same exclusions as [`scan`].
+fn constructions() -> Vec<(String, String)> {
+    let root = workspace_root();
+    let mut files = Vec::new();
+    for dir in ["core", "extensions", "cmd", "bindings"] {
+        collect_rs(&root.join(dir), &mut files);
+    }
+    let mut out = Vec::new();
+    for path in files {
+        let src = std::fs::read_to_string(&path).unwrap_or_default();
+        let src = match src.find("#[cfg(test)]") {
+            Some(i) => &src[..i],
+            None => &src[..],
+        };
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let mut from = 0usize;
+        while let Some(at_rel) = src[from..].find("CapabilityToken {") {
+            let at = from + at_rel;
+            from = at + 1;
+            let line_start = src[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let pre = &src[line_start..at];
+            if pre.contains("struct ")
+                || pre.contains("impl ")
+                || pre.contains("fn ")
+                || pre.trim_end().ends_with("->")
+                || pre.trim_end().ends_with("-> &")
+            {
+                continue;
+            }
+            let open = at + "CapabilityToken ".len();
+            let mut depth = 0i32;
+            let mut end = open;
+            for (i, c) in src[open..].char_indices() {
+                match c {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = open + i;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out.push((rel.clone(), src[open..=end].to_string()));
+        }
+    }
+    out
+}
+
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")

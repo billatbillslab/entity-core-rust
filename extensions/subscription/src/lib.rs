@@ -19,6 +19,18 @@ use entity_store::{ContentStore, LocationIndex, StoreError};
 
 use crate::engine::{Engine, SubscriptionData, SubscriptionLimits};
 
+/// The handler pattern `subscribe` is dispatched under — the frame the
+/// dispatch gate checked `subscribe` in, which the load re-decision asks again.
+pub(crate) const HANDLER_PATTERN: &str = "system/subscription";
+
+/// This handler's declared `max_scope` (`EXTENSION-SUBSCRIPTION` §996): tree
+/// `get`, the serve bound for `include_payload`'s read. One value for the
+/// handler's declaration and for the load re-decision, which has no dispatch to
+/// hand it a `ctx.serve_bound`.
+pub(crate) fn subscription_max_scope() -> Vec<entity_capability::GrantEntry> {
+    entity_capability::serve_bound_scope(&["system/tree"], &["get"])
+}
+
 /// The subscription handler: system/subscription with subscribe + unsubscribe.
 pub struct SubscriptionHandler {
     engine: Arc<Engine>,
@@ -53,36 +65,35 @@ impl SubscriptionHandler {
     }
 }
 
-/// Whether `pattern` falls under one of the sensitive prefix families that
-/// GUIDE-CAPABILITIES §10 / GUIDE-INSPECTABILITY §3.4.1 v1.2.1 gate behind
-/// operator-class authority.
+/// The sensitive prefix families GUIDE-CAPABILITIES §10 / GUIDE-INSPECTABILITY
+/// §3.4.1 v1.2.1 gate behind operator-class authority, as patterns over ANY
+/// peer: each family's node and its subtree.
+const SENSITIVE_FAMILIES: [&str; 6] = [
+    "/*/system/capability",
+    "/*/system/capability/*",
+    "/*/system/runtime",
+    "/*/system/runtime/*",
+    "/*/system/continuation",
+    "/*/system/continuation/*",
+];
+
+/// Whether a subscription on `pattern` could be delivered a path in one of the
+/// sensitive families — **the overlap question, never segment equality**.
 ///
-/// Matches both peer-qualified (`/peer-id/system/capability/...`) and bare
-/// (`system/capability/...`) forms by walking the segment list and looking
-/// for `system/<family>` as a contiguous segment pair.
-fn pattern_is_sensitive(pattern: &str) -> bool {
-    let sensitive_families = ["capability", "runtime", "continuation"];
-    let segments: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
-    // Bare-prefix shortcut.
-    if let Some(first) = segments.first() {
-        if *first == "system" {
-            if let Some(second) = segments.get(1) {
-                if sensitive_families.contains(second) {
-                    return true;
-                }
-            }
-        }
-    }
-    // Qualified-prefix shortcut: any "system/<family>" segment pair anywhere
-    // after the leading peer-id-or-label segment.
-    if segments.len() >= 3 && segments[1] == "system" {
-        if let Some(third) = segments.get(2) {
-            if sensitive_families.contains(third) {
-                return true;
-            }
-        }
-    }
-    false
+/// ⛔ **A pattern that COVERS a family is as sensitive as one under it.** The
+/// copy this replaced compared segments, so it flagged `system/capability/x`
+/// and passed `/{P}/*`, `/*/*`, `/*` and bare `*` — every one of which matches
+/// `system/capability/grants/…` (core §5.4) and so delivered signature
+/// material to a wide `subscribe` bearer, the very harvest §10 names
+/// (`docs/agents/memory/PATHS-AND-VALIDATION.md`, -M). The pattern is
+/// canonicalized against this peer (bare `*` is `/{P}/*`, core §5.4) and asked
+/// [`entity_capability::patterns_overlap`] — core §5.2's function, whose wrong
+/// answers fall on the `true` side (-M M2): a refusal, never a leak.
+fn pattern_is_sensitive(pattern: &str, local_peer_id: &str) -> bool {
+    let canonical = entity_capability::canonicalize(pattern, local_peer_id);
+    SENSITIVE_FAMILIES
+        .iter()
+        .any(|family| entity_capability::patterns_overlap(&canonical, family))
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
@@ -160,10 +171,7 @@ impl Handler for SubscriptionHandler {
     ///
     /// Revision 14's S-15: this was the default self-grant.
     fn max_scope(&self) -> Option<Vec<entity_capability::GrantEntry>> {
-        Some(entity_capability::serve_bound_scope(
-            &["system/tree"],
-            &["get"],
-        ))
+        Some(subscription_max_scope())
     }
 }
 
@@ -207,7 +215,12 @@ impl SubscriptionHandler {
         // Validate the token grants access to the delivery URI
         match entity_capability::CapabilityToken::from_entity(&token_entity) {
             Ok(cap) => {
-                if !validate_delivery_token_scope(&cap, &sub_req.deliver_uri, deliver_op) {
+                if !validate_delivery_token_scope(
+                    &cap,
+                    &sub_req.deliver_uri,
+                    deliver_op,
+                    &self.local_peer_id,
+                ) {
                     return Ok(error_result(
                         STATUS_FORBIDDEN,
                         "deliver_token_insufficient",
@@ -345,7 +358,7 @@ impl SubscriptionHandler {
         // material, identity tokens, or chain-error markers from these
         // path families — the L3-app-attack named in
         // reviews/SECURITY-AUDIT-INSPECTABILITY-BASELINE §5.1.
-        if pattern_is_sensitive(&pattern) {
+        if pattern_is_sensitive(&pattern, &self.local_peer_id) {
             let cap_hash = match ctx.capability_hash {
                 Some(h) => h,
                 None => {
@@ -433,20 +446,40 @@ impl SubscriptionHandler {
         // it spans (0.8.2.22 — J3). That held under `check_permission` too;
         // what changes is the ceiling and the dropped `peers` dimension, which
         // §6.3 assigns to the dispatch boundary rather than to this check.
-        if sub_req.include_payload {
-            let cap_ok = ctx
-                .check_caller_path("get", &pattern, "system/tree", &self.local_peer_id)
-                .is_ok();
-            if !cap_ok {
-                return Ok(error_result(
-                    STATUS_FORBIDDEN,
-                    "payload_unauthorized",
-                    "include_payload requires tree:get on the subscribed resource",
-                ));
-            }
+        //
+        // ⛔ **And the same read is the disclosure verdict** (A-67 DRAFT 3
+        // Amendment 2 §14.1, G-20d-3): a notification names a hash (and the
+        // path) only to a subscriber whose capability covers tree `get` over
+        // the pattern, *"checked at subscribe time as `include_payload`'s read
+        // is"* — so it is asked ONCE, here, and both consumers read the one
+        // answer. Without `get` the subscription is accepted at `event`:
+        // `subscription_id` and `event`, nothing else.
+        let may_get = ctx
+            .check_caller_path("get", &pattern, "system/tree", &self.local_peer_id)
+            .is_ok();
+        let disclosure = engine::Disclosure::decide(may_get);
+        if sub_req.include_payload && !may_get {
+            return Ok(error_result(
+                STATUS_FORBIDDEN,
+                "payload_unauthorized",
+                "include_payload requires tree:get on the subscribed resource",
+            ));
         }
 
         let author = ctx.author.unwrap_or(Hash::zero());
+
+        // ⛔ A-67 §14.1: the capability the subscriber presented is stored with
+        // the record (`subscriber_capability`) and kept with its chain, so a
+        // restart re-decides the record from it — and arms nothing without it.
+        let subscriber = match self.subscriber_capability(ctx).await {
+            Ok(s) => s,
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "subscription:subscribe: the subscriber's capability",
+                ))
+            }
+        };
 
         // Check for renewal: engine match OR orphaned tree entity
         let existing_id = match self
@@ -488,6 +521,8 @@ impl SubscriptionHandler {
                     &events,
                     &token_entity,
                     &ctx.included,
+                    subscriber,
+                    disclosure,
                 )
                 .await;
         }
@@ -511,6 +546,8 @@ impl SubscriptionHandler {
             created_at: now_ms / 1_000_000, // convert to millis
             limits: sub_req.limits.clone(),
             include_payload: sub_req.include_payload,
+            subscriber_capability: subscriber.as_ref().map(|(h, _)| *h),
+            disclosure: Some(disclosure),
         };
 
         let sub_entity = encode_subscription_entity(&sub_data)?;
@@ -548,6 +585,7 @@ impl SubscriptionHandler {
         );
         let mut chain = vec![token_entity.clone()];
         chain.extend(auth_chain);
+        chain.extend(subscriber.into_iter().flat_map(|(_, kept)| kept));
         if let Some(refused) = self
             .bind_subscription(
                 &chain,
@@ -617,6 +655,70 @@ impl SubscriptionHandler {
             result,
             included: std::collections::HashMap::new(),
         })
+    }
+
+    /// ⛔ **The capability the subscriber presented, and what keeping it
+    /// takes** (A-67 DRAFT 3 Amendment 2 §14.1: *"The stored member is named
+    /// `subscriber_capability`"*): its content hash, and the entities a load
+    /// re-decision needs held — the capability, its chain, and its leaf
+    /// grantee's identity (§5.5 resolves every link's grantee; the other
+    /// links' grantees are their children's granters, which `keep` stores).
+    ///
+    /// §6.8 row 1's principal, never the attribution field: on the inbound
+    /// wire dispatch it is `ctx.capability_hash`, carried in `included`; on a
+    /// local dispatch armed with a standing capability it is
+    /// `ctx.principal_capability`, already verified by the dispatcher.
+    ///
+    /// `Ok(None)` when this `subscribe` serves no principal (a peer-root or
+    /// own-behalf dispatch): the subscription is live, and is not re-armed
+    /// after a restart — there is nothing to re-decide it from. `Err` when a
+    /// link could not be READ.
+    async fn subscriber_capability(
+        &self,
+        ctx: &HandlerContext,
+    ) -> Result<Option<(Hash, Vec<Entity>)>, StoreError> {
+        let cap_entity = match (ctx.capability_hash, ctx.principal_capability.as_ref()) {
+            (Some(h), _) => match ctx.included.get(&h) {
+                Some(e) => Some(e.clone()),
+                None => self.content_store.load(&h).await?,
+            },
+            (None, Some(principal)) => principal.to_entity().ok(),
+            (None, None) => None,
+        };
+        let Some(cap_entity) = cap_entity else {
+            tracing::debug!(
+                request_id = %ctx.request_id,
+                "subscription: subscribe served no principal — the record names no \
+                 subscriber_capability and is not re-armed after a restart (A-67 §14.1)"
+            );
+            return Ok(None);
+        };
+        let leaf = cap_entity.content_hash;
+        let walked = entity_store::load_for_sync_walk(
+            self.content_store.as_ref(),
+            &ctx.included,
+            |resolve| {
+                entity_protocol::collect_authority_chain(&leaf, |h: &Hash| {
+                    if *h == leaf {
+                        Some(cap_entity.clone())
+                    } else {
+                        resolve(h)
+                    }
+                })
+            },
+        )
+        .await?;
+        let mut kept: Vec<Entity> = walked
+            .map(|c| c.into_iter().map(|(e, _)| e).collect())
+            .unwrap_or_else(|_| vec![cap_entity.clone()]);
+        if let Ok(token) = entity_capability::CapabilityToken::from_entity(&cap_entity) {
+            let grantee = match ctx.included.get(&token.grantee) {
+                Some(e) => Some(e.clone()),
+                None => self.content_store.load(&token.grantee).await?,
+            };
+            kept.extend(grantee);
+        }
+        Ok(Some((leaf, kept)))
     }
 
     /// Check subscriber capacity for the given prefix pattern.
@@ -750,6 +852,8 @@ impl SubscriptionHandler {
         events: &[String],
         token_entity: &Entity,
         included: &std::collections::HashMap<Hash, Entity>,
+        subscriber: Option<(Hash, Vec<Entity>)>,
+        disclosure: engine::Disclosure,
     ) -> Result<HandlerResult, HandlerError> {
         // Remove from engine (may already be absent if terminated)
         self.engine.remove(existing_id);
@@ -778,6 +882,12 @@ impl SubscriptionHandler {
                 .as_millis() as u64,
             limits: sub_req.limits.clone(),
             include_payload: sub_req.include_payload,
+            // The renewing request's capability: it may grant more or less than
+            // the one the subscription was made under.
+            subscriber_capability: subscriber.as_ref().map(|(h, _)| *h),
+            // Decided afresh under the renewing capability, as the capability
+            // itself is replaced — never carried over from the old record.
+            disclosure: Some(disclosure),
         };
 
         let sub_entity = encode_subscription_entity(&sub_data)?;
@@ -817,9 +927,10 @@ impl SubscriptionHandler {
                 ));
             }
         };
-        let renewed_chain: Vec<Entity> = walked
+        let mut renewed_chain: Vec<Entity> = walked
             .map(|c| c.into_iter().map(|(e, _)| e).collect())
             .unwrap_or_else(|_| vec![token_entity.clone()]);
+        renewed_chain.extend(subscriber.into_iter().flat_map(|(_, kept)| kept));
         if let Some(refused) = self
             .bind_subscription(
                 &renewed_chain,
@@ -1220,17 +1331,38 @@ fn scope_includes(include: &[String], value: &str) -> bool {
     false
 }
 
+/// The subscribe-time PRE-check that a deliver token can reach the delivery
+/// URI. Not the authorization: the delivering engine's own dispatch checks the
+/// token again at each delivery.
+///
+/// ⚠ **A `/*/`-leading `resources` include is read as §5.4's peer wildcard**
+/// (-M sweep, go `-20-c` §3 item 3, G-20c-4). [`scope_includes`] compares it
+/// as characters, so a token over `/*/system/inbox/*` covered no inbox and a
+/// legitimate subscription was refused `403 deliver_token_insufficient` — the
+/// fail-closed side of the same missing arm. The URI is canonicalized in THIS
+/// peer's frame (a bare `deliver_to.uri` names a local inbox); the pattern's
+/// peer segment is `*`, so the token's granter frame cannot change the answer.
+/// `handlers` and `operations` keep [`scope_includes`]: `operations` is an
+/// id-scope with no `/*/` reading (§5.2).
 fn validate_delivery_token_scope(
     cap: &entity_capability::CapabilityToken,
     deliver_uri: &str,
     deliver_operation: &str,
+    local_peer_id: &str,
 ) -> bool {
+    let canonical_uri = entity_capability::canonicalize(deliver_uri, local_peer_id);
+    let resource_covered = |include: &[String]| {
+        scope_includes(include, deliver_uri)
+            || include.iter().any(|inc| {
+                inc.starts_with("/*/") && entity_capability::matches_pattern(&canonical_uri, inc)
+            })
+    };
     // Token must grant access to system/inbox handler + the delivery URI + the operation
     for grant in &cap.grants {
         if !scope_includes(&grant.handlers.include, "system/inbox") {
             continue;
         }
-        if !scope_includes(&grant.resources.include, deliver_uri) {
+        if !resource_covered(&grant.resources.include) {
             continue;
         }
         if !scope_includes(&grant.operations.include, deliver_operation) {
@@ -1316,6 +1448,20 @@ pub fn encode_subscription_entity(sub: &SubscriptionData) -> Result<Entity, Hand
             entity_ecf::bool_val(true),
         ));
     }
+    // A-67 §14.1's `subscriber_capability`: absent when `None`, never a zero
+    // hash (one value, one encoding).
+    if let Some(cap) = sub.subscriber_capability {
+        fields.push((
+            entity_ecf::text("subscriber_capability"),
+            entity_ecf::Value::Bytes(cap.to_bytes().to_vec()),
+        ));
+    }
+    // A-67 §14.1's stored verdict `disclosure`: written whenever there is one
+    // (every `subscribe` decides one), absent when `None` — never an empty
+    // string.
+    if let Some(d) = sub.disclosure {
+        fields.push((entity_ecf::text("disclosure"), entity_ecf::text(d.as_str())));
+    }
 
     let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(fields));
     Entity::new("system/subscription", data).map_err(|e| HandlerError::Internal(e.to_string()))
@@ -1344,12 +1490,24 @@ pub(crate) fn decode_subscription_entity(entity: &Entity) -> Option<Subscription
     let mut created_at: Option<u64> = None;
     let mut limits: Option<SubscriptionLimits> = None;
     let mut include_payload = false;
+    let mut subscriber_capability: Option<Hash> = None;
+    let mut disclosure: Option<engine::Disclosure> = None;
 
     for (k, v) in map {
         match k.as_text() {
+            // An unrecognised spelling (go's withdrawn `paths`) is no verdict:
+            // `None`, which the load refuses to arm.
+            Some("disclosure") => {
+                disclosure = v.as_text().and_then(engine::Disclosure::from_wire);
+            }
             Some("include_payload") => {
                 if let ciborium::Value::Bool(b) = v {
                     include_payload = *b;
+                }
+            }
+            Some("subscriber_capability") => {
+                if let Some(b) = v.as_bytes() {
+                    subscriber_capability = Hash::from_bytes(b).ok();
                 }
             }
             Some("subscription_id") => {
@@ -1403,6 +1561,8 @@ pub(crate) fn decode_subscription_entity(entity: &Entity) -> Option<Subscription
         created_at: created_at?,
         limits,
         include_payload,
+        subscriber_capability,
+        disclosure,
     })
 }
 
@@ -1456,6 +1616,12 @@ fn error_result(status: u32, code: &str, message: &str) -> HandlerResult {
         included: std::collections::HashMap::new(),
     }
 }
+
+// Declared here, not at the top: the `*_sites` scanners stop at a file's first
+// `#[cfg(test)]`, so a test module declared above production code blinds every gate to it.
+#[cfg(test)]
+#[path = "tests/reload.rs"]
+mod reload_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1514,6 +1680,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         ctx.peer_root = false;
         ctx.is_external = true;
@@ -1581,6 +1748,7 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
+            admit_carried: None,
         };
         let result = handler.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_NOT_SUPPORTED);
@@ -1646,6 +1814,7 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
+            admit_carried: None,
         };
         let result = handler.handle(&ctx).await.unwrap();
         assert_eq!(result.status, STATUS_NOT_FOUND);
@@ -1674,15 +1843,27 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
-        assert!(validate_delivery_token_scope(&cap, "user/inbox", "receive"));
+        assert!(validate_delivery_token_scope(
+            &cap,
+            "user/inbox",
+            "receive",
+            &test_peer_id()
+        ));
         assert!(!validate_delivery_token_scope(
             &cap,
             "other/inbox",
-            "receive"
+            "receive",
+            &test_peer_id(),
         ));
         // Wrong operation must fail
-        assert!(!validate_delivery_token_scope(&cap, "user/inbox", "write"));
+        assert!(!validate_delivery_token_scope(
+            &cap,
+            "user/inbox",
+            "write",
+            &test_peer_id()
+        ));
 
         // Wildcard grants pass all dimensions
         let wildcard_cap = CapabilityToken {
@@ -1703,11 +1884,13 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         assert!(validate_delivery_token_scope(
             &wildcard_cap,
             "any/uri",
-            "any_op"
+            "any_op",
+            &test_peer_id(),
         ));
 
         // Subtree: "system/inbox/*" matches base "system/inbox"
@@ -1729,22 +1912,71 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         assert!(validate_delivery_token_scope(
             &subtree_cap,
             "user/inbox",
-            "receive"
+            "receive",
+            &test_peer_id(),
         ));
         assert!(validate_delivery_token_scope(
             &subtree_cap,
             "user/inbox/sub",
-            "receive"
+            "receive",
+            &test_peer_id(),
         ));
         assert!(!validate_delivery_token_scope(
             &subtree_cap,
             "other/path",
-            "receive"
+            "receive",
+            &test_peer_id(),
         ));
+    }
+
+    /// -M sweep (G-20c-4): a deliver token over `/*/system/inbox/*` covers
+    /// every peer's inbox under §5.4, and the pre-check compared `/*/` as a
+    /// character, refusing a legitimate subscription. The boundary is §5.4's
+    /// too: a sibling name and a different subtree stay uncovered.
+    #[test]
+    fn a_peer_wildcard_deliver_token_covers_the_inbox_it_names() {
+        use entity_capability::*;
+        let cap = CapabilityToken {
+            minted_under: None,
+            grants: vec![GrantEntry {
+                readable: true,
+                handlers: PathScope::new(vec!["system/inbox".into()]),
+                resources: PathScope::new(vec!["/*/system/inbox/*".into()]),
+                operations: IdScope::new(vec!["receive".into()]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            }],
+            granter: entity_capability::Granter::Single(Hash::zero()),
+            grantee: Hash::zero(),
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+            nonce: None,
+        };
+        let pid = test_peer_id();
+        let other = "2K65KvwBGvMDsRmByBz5Y8RGaTGptacSR5ourZKjqrcAyf";
+        let rows: Vec<(String, bool)> = vec![
+            ("system/inbox/x".into(), true),
+            (format!("/{pid}/system/inbox/x"), true),
+            (format!("entity://{other}/system/inbox/x"), true),
+            ("system/inboxes/x".into(), false),
+            ("user/inbox/x".into(), false),
+        ];
+        for (uri, want) in rows {
+            assert_eq!(
+                validate_delivery_token_scope(&cap, &uri, "receive", &pid),
+                want,
+                "deliver_to.uri {uri}"
+            );
+        }
     }
 
     #[test]
@@ -1780,6 +2012,8 @@ mod tests {
             created_at: 12345,
             limits: None,
             include_payload: false,
+            subscriber_capability: None,
+            disclosure: Some(crate::engine::Disclosure::Hashes),
         };
         let entity = encode_subscription_entity(&sub).unwrap();
         assert_eq!(entity.entity_type, "system/subscription");
@@ -1798,6 +2032,8 @@ mod tests {
             created_at: 12345,
             limits: None,
             include_payload: true,
+            subscriber_capability: None,
+            disclosure: Some(crate::engine::Disclosure::Hashes),
         };
         let entity = encode_subscription_entity(&sub).unwrap();
         let decoded = decode_subscription_entity(&entity).expect("decode");
@@ -1817,6 +2053,8 @@ mod tests {
             created_at: 12345,
             limits: None,
             include_payload: false,
+            subscriber_capability: None,
+            disclosure: Some(crate::engine::Disclosure::Hashes),
         };
         let entity = encode_subscription_entity(&sub).unwrap();
         // include_payload absent (default false): the field key MUST NOT appear
@@ -1986,6 +2224,8 @@ mod tests {
             created_at: 12345,
             limits: None,
             include_payload: false,
+            subscriber_capability: None,
+            disclosure: Some(crate::engine::Disclosure::Hashes),
         };
         let sub_entity = encode_subscription_entity(&sub_data).unwrap();
         let sub_hash = handler.content_store.put(sub_entity).unwrap();
@@ -2027,6 +2267,8 @@ mod tests {
             created_at: 12345,
             limits: None,
             include_payload: false,
+            subscriber_capability: None,
+            disclosure: Some(crate::engine::Disclosure::Hashes),
         };
         let sub_entity = encode_subscription_entity(&sub_data).unwrap();
         let sub_hash = handler.content_store.put(sub_entity).unwrap();
@@ -2079,6 +2321,8 @@ mod tests {
                 created_at: 12345,
                 limits: None,
                 include_payload: false,
+                subscriber_capability: None,
+                disclosure: Some(crate::engine::Disclosure::Hashes),
             };
             let sub_entity = encode_subscription_entity(&sub_data).unwrap();
             let sub_hash = handler.content_store.put(sub_entity).unwrap();
@@ -2219,6 +2463,7 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
+            admit_carried: None,
         }
     }
 
@@ -2248,6 +2493,7 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         }
         .to_entity()
         .unwrap();
@@ -2388,18 +2634,45 @@ mod tests {
     fn b2_pattern_is_sensitive_recognizes_three_families() {
         // GUIDE-CAPABILITIES §10 + GUIDE-INSPECTABILITY §3.4.1 v1.2.1
         // sensitive prefix families.
-        assert!(pattern_is_sensitive("system/capability/grants/x"));
-        assert!(pattern_is_sensitive("system/capability/"));
-        assert!(pattern_is_sensitive("system/capability"));
-        assert!(pattern_is_sensitive("system/runtime/chain-errors/x"));
-        assert!(pattern_is_sensitive("system/continuation/foo"));
-        assert!(pattern_is_sensitive("/peer-abc/system/capability/grants"));
-        assert!(pattern_is_sensitive("/peer-abc/system/runtime/tap/x"));
+        let s = |p: &str| pattern_is_sensitive(p, "test-peer");
+        assert!(s("system/capability/grants/x"));
+        assert!(s("system/capability/"));
+        assert!(s("system/capability"));
+        assert!(s("system/runtime/chain-errors/x"));
+        assert!(s("system/continuation/foo"));
+        assert!(s("/peer-abc/system/capability/grants"));
+        assert!(s("/peer-abc/system/runtime/tap/x"));
         // Non-sensitive
-        assert!(!pattern_is_sensitive("app/data"));
-        assert!(!pattern_is_sensitive("system/tree/snapshots"));
-        assert!(!pattern_is_sensitive("system/subscription/x"));
-        assert!(!pattern_is_sensitive("/peer-abc/app/feed"));
+        assert!(!s("app/data"));
+        assert!(!s("app/*"));
+        assert!(!s("/*/app/*"));
+        assert!(!s("system/tree/snapshots"));
+        assert!(!s("system/subscription/x"));
+        assert!(!s("/peer-abc/app/feed"));
+    }
+
+    /// ⛔ **A pattern that COVERS a sensitive family is sensitive** — the
+    /// overlap question (core §5.2 `patterns_overlap`, -M), not segment
+    /// equality. Each of these matches `/{P}/system/capability/grants/…`
+    /// under core §5.4, and the segment comparison passed every one.
+    #[test]
+    fn a_pattern_that_covers_a_sensitive_family_is_sensitive() {
+        for p in [
+            "*",
+            "/*",
+            "/*/*",
+            "/test-peer/*",
+            "/test-peer/system/*",
+            "system/*",
+            "/*/system/*",
+            "/*/system/capability/*",
+            "/*/system/runtime/tap/*",
+        ] {
+            assert!(
+                pattern_is_sensitive(p, "test-peer"),
+                "{p} overlaps a sensitive family and must be gated"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2681,6 +2954,89 @@ mod tests {
         assert_eq!(result.status, STATUS_FORBIDDEN);
     }
 
+    /// Core -M DRAFT 2 row **M-e** (and M-e reversed), at the site that
+    /// answers: SUBSCRIPTION §2.3's `include_payload` read check, a §6.3
+    /// pattern subject. The caller holds `subscribe` over `/*/*` and tree `get`
+    /// over `/*/*` minus an exclude; a subscription with `include_payload` on
+    /// the excluded subtree is refused AT SUBSCRIBE, so nothing is delivered
+    /// (SUBSCRIPTION §4's bundling does not re-check). Asserts the PAIR, and a
+    /// control under the same grant answers 200 so the refusal is the exclude.
+    ///
+    /// M-e reversed is read here because this seat's subscription matcher IS
+    /// §5.4's (G-20c-1), so a `/*/secret/*` subscription would deliver (-M §7).
+    async fn m_e_subscribe(exclude: &str, pattern: &str) -> (u32, Option<String>) {
+        let (handler, _) = make_handler();
+        let author = Hash::compute("test", b"author-m-e");
+        let token = make_delivery_token(author, author, None);
+        let token_hash = token.content_hash;
+        let included: std::collections::HashMap<Hash, Entity> =
+            [(token_hash, token.clone())].into();
+        let grant = |handler: &str, op: &str, exclude: Vec<String>| entity_capability::GrantEntry {
+            readable: true,
+            handlers: entity_capability::PathScope::new(vec![handler.into()]),
+            resources: entity_capability::PathScope::with_exclude(vec!["/*/*".into()], exclude),
+            operations: entity_capability::IdScope::new(vec![op.into()]),
+            peers: None,
+            constraints: None,
+            allowances: None,
+        };
+        let caller_cap = entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: vec![
+                grant("system/subscription", "subscribe", vec![]),
+                grant("system/tree", "get", vec![exclude.to_string()]),
+            ],
+            granter: entity_capability::Granter::Single(author),
+            grantee: author,
+            parent: None,
+            created_at: 0,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+            nonce: None,
+        };
+        let mut ctx = make_subscribe_ctx(author, token_hash, "user/inbox", included);
+        arm_as_wire_caller(&mut ctx, caller_cap);
+        ctx.params = make_subscribe_params_with_payload("user/inbox", token_hash, true);
+        ctx.resource_target = Some(entity_capability::ResourceTarget {
+            targets: vec![pattern.to_string()],
+            exclude: vec![],
+        });
+        let result = handler.handle(&ctx).await.unwrap();
+        let val: ciborium::Value = ciborium::from_reader(result.result.data.as_slice()).unwrap();
+        let code = val.as_map().and_then(|m| {
+            m.iter()
+                .find(|(k, _)| k.as_text() == Some("code"))
+                .and_then(|(_, v)| v.as_text().map(str::to_string))
+        });
+        (result.status, code)
+    }
+
+    #[tokio::test]
+    async fn m_e_include_payload_on_a_peer_wildcard_excluded_subtree_is_refused_at_subscribe() {
+        let p = test_peer_id();
+        let excluded = format!("/{p}/secret/*");
+        let refused = (STATUS_FORBIDDEN, Some("payload_unauthorized".to_string()));
+        // Control: the same grant admits a subtree the exclude does not reach.
+        assert_eq!(
+            m_e_subscribe("/*/secret/*", &format!("/{p}/public/*"))
+                .await
+                .0,
+            STATUS_OK,
+            "M-e control: the peer-wildcard grant covers /{{P}}/public/*"
+        );
+        assert_eq!(
+            m_e_subscribe("/*/secret/*", &excluded).await,
+            refused,
+            "M-e: exclude /*/secret/*, include_payload on /{{P}}/secret/*"
+        );
+        assert_eq!(
+            m_e_subscribe(&excluded, "/*/secret/*").await,
+            refused,
+            "M-e reversed: exclude /{{P}}/secret/*, include_payload on /*/secret/*"
+        );
+    }
+
     #[tokio::test]
     async fn test_sb1_intermediate_grant_succeeds() {
         // root: granter=A, grantee=B; child: granter=B, grantee=C, parent=root.
@@ -2739,6 +3095,8 @@ mod tests {
             created_at: 12345,
             limits: None,
             include_payload: false,
+            subscriber_capability: None,
+            disclosure: Some(crate::engine::Disclosure::Hashes),
         };
         let sub_hash = store
             .put(encode_subscription_entity(&sub).unwrap())
@@ -2774,6 +3132,7 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
+            admit_carried: None,
         };
         let code = |r: &HandlerResult| {
             (
@@ -2837,6 +3196,8 @@ mod tests {
             created_at: 12345,
             limits: None,
             include_payload: false,
+            subscriber_capability: None,
+            disclosure: Some(crate::engine::Disclosure::Hashes),
         };
         let sub_hash = store
             .put(encode_subscription_entity(&sub).unwrap())
@@ -2873,6 +3234,7 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
+            admit_carried: None,
         };
         let r = handler.handle(&cancel).await.unwrap();
         let code = entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c);

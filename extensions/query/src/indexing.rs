@@ -15,7 +15,8 @@ use std::sync::Arc;
 use entity_entity::Entity;
 use entity_hash::Hash;
 use entity_store::{
-    CascadeHalt, ContentStore, ExecutionContext, PipelineFuture, SyncTreeHook, TreeChangeEvent,
+    CascadeHalt, ContentStore, ExecutionContext, LocationIndex, PipelineFuture, StoreError,
+    SyncTreeHook, TreeChangeEvent,
 };
 
 use crate::index::QueryIndexStore;
@@ -120,6 +121,48 @@ impl SyncTreeHook for QueryIndexHook {
     fn handler_pattern(&self) -> &str {
         &self.pattern
     }
+}
+
+/// ⛔ **Rebuild `indexes` from every binding `location_index` holds** — what a
+/// peer whose indexes do not persist ([`QueryIndexStore::is_persistent`]) owes
+/// at boot (G-20c-2 F-2): over IndexedDB or OPFS the bindings survive a reload
+/// and an in-memory index does not, so `find` answered nothing written before
+/// it. Folded §6.7.4.1: the index is current before it answers.
+///
+/// Through `scan_all` and `load_uncached` (K-69: a body read here to index it
+/// does not stay in memory), by the same rule as [`QueryIndexHook`]
+/// ([`maintain`]): a body this peer does not hold adds nothing. ⛔ **A binding
+/// list or a body that cannot be READ is `Err`, and the caller fails the
+/// boot** — never an index over the part that was read, which answers a
+/// failed read as absence. Returns how many bindings it indexed.
+pub async fn rebuild(
+    indexes: &dyn QueryIndexStore,
+    location_index: &dyn LocationIndex,
+    content_store: &dyn ContentStore,
+) -> Result<usize, StoreError> {
+    let entries = entity_store::scan_all(location_index, "").await?;
+    indexes.clear();
+    let mut indexed = 0;
+    for entry in entries {
+        // ⛔ `load_uncached`, never `load` (K-69): this reads every body the
+        // peer holds, once, at every boot. A caching `load` left them all
+        // resident after a reload on the browser stores. The error is the
+        // same either way: a body that cannot be read fails the boot.
+        let body = content_store
+            .load_uncached(&entry.hash)
+            .await
+            .map_err(|e| {
+                StoreError::Internal(format!(
+                    "query index rebuild: the body bound at {} could not be read: {e}",
+                    entry.path
+                ))
+            })?;
+        if let Some(entity) = body {
+            maintain(indexes, &entry.path, false, Some(&entity));
+            indexed += 1;
+        }
+    }
+    Ok(indexed)
 }
 
 #[cfg(test)]
@@ -697,5 +740,225 @@ mod tests {
         assert_eq!(type_paths(&indexes, "app/user"), vec![p.clone()]);
         pipeline.remove(&p);
         assert!(type_paths(&indexes, "*").is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // G-20c-2: derived state commits with the binding, and survives a reload
+    // -----------------------------------------------------------------------
+
+    /// ⛔ **F-1's shape in memory (F-2's second half): a refused commit leaves
+    /// no index rows for the binding it refused.** The scope reads its own row
+    /// back before the commit; once the commit is refused nobody does.
+    ///
+    /// **Mutation:** in `QueryIndexes::write`, apply at once whatever the scope
+    /// (`let Some(id) = scope::current()` → `let Some(id) = None::<ScopeId>`).
+    /// The refused binding's row stays and this goes red.
+    #[tokio::test]
+    async fn a_refused_commit_leaves_no_index_rows_for_the_binding_it_refused() {
+        let store = entity_store::testing::RefusesCommit::new();
+        let indexes = Arc::new(QueryIndexes::new());
+        let pipeline = dispatcher();
+        pipeline.register_hook(Arc::new(QueryIndexHook::new(
+            store.clone(),
+            indexes.clone(),
+            PEER,
+        )));
+        let p = at("refused");
+        let ((), committed) = entity_store::scope::run(async {
+            let h = store.put(make_entity("app/user", "never kept")).unwrap();
+            pipeline.set_async(&p, h, ExecutionContext::default()).await;
+            assert_eq!(
+                type_paths(&indexes, "app/user"),
+                vec![p.clone()],
+                "the scope does not read its own index write back"
+            );
+        })
+        .await;
+        assert!(committed.is_err(), "control: the commit was refused");
+        assert!(
+            type_paths(&indexes, "*").is_empty(),
+            "a refused commit left query rows for a binding that never landed"
+        );
+
+        // Control: the same write over a store that keeps it is indexed.
+        let kept = Arc::new(MemoryContentStore::new());
+        let indexes = Arc::new(QueryIndexes::new());
+        let pipeline = dispatcher();
+        pipeline.register_hook(Arc::new(QueryIndexHook::new(
+            kept.clone(),
+            indexes.clone(),
+            PEER,
+        )));
+        let ((), committed) = entity_store::scope::run(async {
+            let h = kept.put(make_entity("app/user", "kept")).unwrap();
+            pipeline.set_async(&p, h, ExecutionContext::default()).await;
+        })
+        .await;
+        committed.unwrap();
+        assert_eq!(type_paths(&indexes, "app/user"), vec![p.clone()]);
+    }
+
+    /// ⛔ **F-2: a fresh index over bindings that persisted answers what the
+    /// old one did** — the reload, at the crate's level: the bindings and
+    /// bodies outlive the index, a new `QueryIndexes` starts empty, and
+    /// [`rebuild`] makes it current. A body not held adds nothing, as on the
+    /// write road. The peer-level row (`core/peer`) drives the build.
+    #[tokio::test]
+    async fn a_rebuilt_index_answers_what_the_index_answered_before_the_reload() {
+        let store = Arc::new(MemoryContentStore::new());
+        let li = Arc::new(MemoryLocationIndex::new());
+        let before = Arc::new(QueryIndexes::new());
+        let pipeline = Arc::new(NotifyingLocationIndex::new(
+            li.clone() as Arc<dyn LocationIndex>,
+            Arc::new(|_| {}),
+        ));
+        pipeline.register_hook(Arc::new(QueryIndexHook::new(
+            store.clone(),
+            before.clone(),
+            PEER,
+        )));
+        let target = store.put(make_entity("app/doc", "target")).unwrap();
+        let referrer = Entity::new(
+            "app/ref",
+            entity_ecf::to_ecf(&entity_ecf::cbor_map! {
+                "to" => entity_ecf::Value::Bytes(target.to_bytes().to_vec())
+            }),
+        )
+        .unwrap();
+        let r = store.put(referrer).unwrap();
+        for (path, h) in [(at("doc"), target), (at("ref"), r)] {
+            pipeline
+                .set_async(&path, h, ExecutionContext::default())
+                .await;
+        }
+        // A binding whose body is not held here.
+        li.set(&at("elsewhere"), Hash::compute("app/doc", b"not held"));
+
+        let reloaded = QueryIndexes::new();
+        assert!(
+            reloaded.query_type_index("*").is_empty(),
+            "control: an index that does not persist starts empty"
+        );
+        assert!(!reloaded.is_persistent());
+        let indexed = rebuild(&reloaded, li.as_ref(), store.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(indexed, 2);
+        for filter in ["*", "app/doc", "app/*"] {
+            assert_eq!(
+                type_paths(&reloaded, filter),
+                type_paths(&before, filter),
+                "after the reload, {filter:?} answers differently"
+            );
+        }
+        assert_eq!(
+            reloaded.query_reverse_index(&target),
+            before.query_reverse_index(&target)
+        );
+        assert_eq!(reloaded.query_reverse_index(&target).len(), 1);
+    }
+
+    /// ⛔ **A rebuild that cannot READ a body is `Err`, never an index over
+    /// the part it read** — which would answer the unread entity as absent.
+    ///
+    /// **Mutation:** in `rebuild`, skip a body that fails (`.ok().flatten()`
+    /// for the `?`). It answers `Ok` with one row and this goes red.
+    #[tokio::test]
+    async fn a_rebuild_that_cannot_read_a_body_is_err_not_a_shorter_index() {
+        let store = ColdBodiesStore::new();
+        let li = MemoryLocationIndex::new();
+        let fine = store.put(make_entity("app/user", "alice")).unwrap();
+        let broken = store.put(make_entity("app/user", "bob")).unwrap();
+        li.set(&at("a"), fine);
+        li.set(&at("b"), broken);
+        let indexes = QueryIndexes::new();
+        assert_eq!(rebuild(&indexes, &li, &store).await.unwrap(), 2, "control");
+
+        store.make_unreadable(broken);
+        let rebuilt = rebuild(&indexes, &li, &store).await;
+        assert!(
+            rebuilt.is_err(),
+            "a rebuild over an unreadable body answered {rebuilt:?}"
+        );
+    }
+
+    /// A store with a read cache, as the browser stores' shared core has:
+    /// `load` keeps what it read (`retained`), `load_uncached` keeps nothing
+    /// and is counted.
+    struct CachingStore {
+        inner: MemoryContentStore,
+        retained: std::sync::Mutex<Vec<Hash>>,
+        uncached_reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ContentStore for CachingStore {
+        fn put(&self, entity: Entity) -> Result<Hash, StoreError> {
+            self.inner.put(entity)
+        }
+        fn has(&self, hash: &Hash) -> bool {
+            self.inner.has(hash)
+        }
+        fn header(&self, hash: &Hash) -> Option<entity_store::Header> {
+            self.inner.header(hash)
+        }
+        fn load<'a>(&'a self, hash: &'a Hash) -> entity_store::LoadFuture<'a> {
+            self.retained.lock().unwrap().push(*hash);
+            self.inner.load(hash)
+        }
+        fn load_uncached<'a>(&'a self, hash: &'a Hash) -> entity_store::LoadFuture<'a> {
+            self.uncached_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.load(hash)
+        }
+        fn remove(&self, hash: &Hash) -> bool {
+            self.inner.remove(hash)
+        }
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+    }
+
+    /// ⛔ **K-69: the boot rebuild keeps none of the bodies it reads.** It
+    /// reads every bound body once, at every boot; through the caching `load`
+    /// a reload left every body under the cache's bound resident (browser-rust
+    /// measured a ~3.5 MB file, 6 157 → 3 534 761 bytes). It reads through
+    /// `load_uncached`, one read per binding whose body is held, and the
+    /// index it builds answers what the write road's did.
+    ///
+    /// **Mutation:** `load_uncached` → `load` in `rebuild`: red at "kept".
+    #[tokio::test]
+    async fn the_rebuild_reads_each_body_once_and_keeps_none_of_them() {
+        let store = CachingStore {
+            inner: MemoryContentStore::new(),
+            retained: Default::default(),
+            uncached_reads: Default::default(),
+        };
+        let li = MemoryLocationIndex::new();
+        let file = store
+            .put(Entity::new("app/file", vec![0x5a; 1 << 20]).unwrap())
+            .unwrap();
+        let note = store
+            .put(make_entity("app/note", "about the file"))
+            .unwrap();
+        li.set(&at("file"), file);
+        li.set(&at("note"), note);
+        li.set(&at("elsewhere"), Hash::compute("app/doc", b"not held"));
+
+        let indexes = QueryIndexes::new();
+        assert_eq!(rebuild(&indexes, &li, &store).await.unwrap(), 2);
+        assert_eq!(
+            *store.retained.lock().unwrap(),
+            Vec::<Hash>::new(),
+            "the rebuild kept what it read"
+        );
+        assert_eq!(
+            store
+                .uncached_reads
+                .load(std::sync::atomic::Ordering::Relaxed),
+            3,
+            "one read per binding, the unheld one included, and no more"
+        );
+        assert_eq!(type_paths(&indexes, "app/file"), vec![at("file")]);
+        assert_eq!(type_paths(&indexes, "*").len(), 2);
     }
 }

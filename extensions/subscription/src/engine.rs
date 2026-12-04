@@ -110,6 +110,96 @@ pub struct SubscriptionData {
     /// bytes atomically with the notification (no separate cross-peer GET).
     /// PROPOSAL-CONVERGENT-MIRRORING §2.
     pub include_payload: bool,
+    /// ⛔ **The content hash of the capability the subscriber presented to
+    /// `subscribe`** — A-67 DRAFT 3 Amendment 2 §14.1's stored member
+    /// `subscriber_capability`, whose entity (and chain) `subscribe` keeps.
+    ///
+    /// It is **not authority**: a stored record is input a `tree:put` could
+    /// have written (SUBSCRIPTION §1.1), so [`Engine::load_async`] re-decides
+    /// from it and arms nothing when it is absent or fails. `None` on the wire
+    /// for a record written before the member existed, or by a `subscribe` that
+    /// served no principal — such a record is live until restart and is never
+    /// re-armed; its subscriber subscribes again.
+    pub subscriber_capability: Option<Hash>,
+    /// ⛔ **What this subscription's notifications may carry** — A-67 DRAFT 3
+    /// Amendment 2 §14.1's stored verdict `disclosure`, decided at `subscribe`
+    /// from the subscriber's capability ([`Disclosure::decide`]).
+    ///
+    /// Like `subscriber_capability` it is **not authority**: the load
+    /// re-derives it and arms the narrower ([`Disclosure::narrower`]). `None`
+    /// is a record that names none (written before the member, or planted) —
+    /// never armed at load, and built as [`Disclosure::Event`] if it is ever
+    /// delivered from ([`SubscriptionData::effective_disclosure`]).
+    pub disclosure: Option<Disclosure>,
+}
+
+impl SubscriptionData {
+    /// The level a notification is built at: the stored verdict, and the
+    /// narrowest level when there is none (fail-closed).
+    pub fn effective_disclosure(&self) -> Disclosure {
+        self.disclosure.unwrap_or(Disclosure::Event)
+    }
+}
+
+/// ⛔ **A subscription's disclosure level** (A-67 DRAFT 3 Amendment 2 §14.1,
+/// ruling G-20d-3 in arch `ROUTING-2026-11-21-r` §2): **two levels, and no
+/// third.** A notification names a hash only to a subscriber whose capability
+/// covers tree `get` over the pattern — checked at `subscribe` as
+/// `include_payload`'s read is (SUBSCRIPTION §2.3, row 1 under the declared
+/// `max_scope`) — and otherwise carries `subscription_id` and `event` only.
+///
+/// ⚠ **There is no `paths` level and no `list`**: the tree handler has `get`
+/// and `put`, and a listing is a `get` whose entries carry their hash (core
+/// §3.9), so no capability reveals a path without its hash. A path is a read
+/// wherever a hash is (a content namespace or a signature slot ends in one),
+/// so `event` omits the `uri` too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Disclosure {
+    /// `get` over the pattern: `uri`, `hash` and `previous_hash`.
+    Hashes,
+    /// Neither: `subscription_id` and `event` only.
+    Event,
+}
+
+impl Disclosure {
+    /// The stored member's spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Disclosure::Hashes => "hashes",
+            Disclosure::Event => "event",
+        }
+    }
+
+    /// The stored member read back. Any other spelling (go's withdrawn
+    /// `paths` among them) is no verdict, and arms nothing.
+    pub fn from_wire(s: &str) -> Option<Self> {
+        match s {
+            "hashes" => Some(Disclosure::Hashes),
+            "event" => Some(Disclosure::Event),
+            _ => None,
+        }
+    }
+
+    /// ⛔ **The ONE statement of the rule**, for `subscribe` and the load
+    /// alike: `may_get` is whether the subscriber's capability covers tree
+    /// `get` over the whole pattern under the handler's serve bound (partial
+    /// coverage is a `false`, which takes the narrower level).
+    pub const fn decide(may_get: bool) -> Self {
+        if may_get {
+            Disclosure::Hashes
+        } else {
+            Disclosure::Event
+        }
+    }
+
+    /// The narrower of two verdicts — §14.1's *"the narrower of stored and
+    /// re-derived is armed"*.
+    pub const fn narrower(self, other: Self) -> Self {
+        match (self, other) {
+            (Disclosure::Hashes, Disclosure::Hashes) => Disclosure::Hashes,
+            _ => Disclosure::Event,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -224,15 +314,22 @@ pub struct Engine {
     /// [`Engine::terminate_subscription_async`], a plain `tree:put` removal, or a
     /// renewal that replaces the token.
     retentions: Arc<entity_store::Retentions>,
+    /// This peer's own `system/peer` content hash — the frame a stored
+    /// subscriber capability verifies in at load ([`Engine::with_identity`]).
+    /// `None` re-arms nothing: a load that cannot re-decide does not trust.
+    local_identity: Option<Hash>,
 }
 
-/// The authority a `system/subscription` binds: its `deliver_token`. A
-/// renewal that keeps the token binds the same authority and releases none
-/// of its chain; one that replaces it releases what the new chain does not
-/// hold (companion DRAFT 9/10 item 6).
+/// The authority a `system/subscription` binds: its `deliver_token`, and the
+/// `subscriber_capability` it was made under. A renewal that keeps both binds
+/// the same authority and releases none of their chains; one that replaces
+/// either releases what the new chains do not hold (companion DRAFT 9/10
+/// item 6).
 pub fn delivery_authority(entity: &Entity) -> Option<String> {
-    crate::decode_subscription_entity(entity)
-        .map(|d| format!("subscription:{}", d.deliver_token.to_hex()))
+    crate::decode_subscription_entity(entity).map(|d| match d.subscriber_capability {
+        Some(c) => format!("subscription:{}+{}", d.deliver_token.to_hex(), c.to_hex()),
+        None => format!("subscription:{}", d.deliver_token.to_hex()),
+    })
 }
 
 fn registered(retentions: Arc<entity_store::Retentions>) -> Arc<entity_store::Retentions> {
@@ -285,7 +382,16 @@ impl Engine {
             emit_hooks: RwLock::new(Vec::new()),
             deliver_hooks: RwLock::new(Vec::new()),
             retentions: registered(Arc::new(entity_store::Retentions::new())),
+            local_identity: None,
         }
+    }
+
+    /// This peer's own identity hash: the frame [`Engine::load_async`]
+    /// verifies each stored subscriber capability in. Without it the load
+    /// re-arms nothing.
+    pub fn with_identity(mut self, local_identity: Hash) -> Self {
+        self.local_identity = Some(local_identity);
+        self
     }
 
     /// Share the peer's declared retentions (see the field).
@@ -375,25 +481,67 @@ impl Engine {
     /// notifications then drop in silence while every other one works. A
     /// failed read is not absence (§6.7.6): the caller refuses the boot
     /// rather than start a peer that has silently forgotten subscriptions.
-    /// A bound subscription whose body is not held (`Ok(None)`) or does not
-    /// decode is not one, and is skipped, as before.
+    /// A bound subscription whose body is not held (`Ok(None)`) is not one,
+    /// and is skipped, as before.
+    ///
+    /// ⛔ **A stored record is NOT authority: each one is re-decided, and one
+    /// that fails arms nothing** (A-67 DRAFT 3 Amendment 2 §14.1, ruled in
+    /// arch `ROUTING-2026-11-21-r` §4). A `tree:put` under
+    /// `system/subscription/` writes the same bytes `subscribe` does
+    /// (SUBSCRIPTION §1.1: it *"bypasses the subscribe operation's
+    /// validation"*), so before this every record that decoded was armed — a
+    /// planter with `put` there and no read anywhere got a change feed of the
+    /// whole peer, payload included, after the next restart. Now a record is
+    /// armed only when ([`Engine::rearm`]): it names its own slot (go's S-3);
+    /// its pattern is absolute; it names a `subscriber_capability` that is
+    /// held and decodes; that capability's leaf grantee is the record's
+    /// `subscriber_identity`; it grants `subscribe` over the pattern; and it
+    /// verifies and is live in this peer's frame
+    /// ([`entity_protocol::stored_capability_verifies`], the one statement of
+    /// that rule). `include_payload` is re-derived too: armed only when the
+    /// same capability grants tree `get` over the pattern under this handler's
+    /// declared `max_scope`, else armed WITHOUT payload — §14.1's *"the
+    /// narrower of stored and re-derived is armed"*. The stored `disclosure`
+    /// is re-derived by the same read and the narrower armed; a record naming
+    /// none arms nothing.
+    ///
+    /// ⚠ **A refused record is skipped and logged by path, never a refused
+    /// boot**: one planted record must not deny the peer its start. Only a
+    /// failed READ refuses the boot, as above — that is not a verdict about
+    /// the record, it is the absence of one.
     pub async fn load_async(&self) -> Result<usize, entity_store::StoreError> {
         let prefix = self.subscription_prefix();
         let entries = entity_store::scan_all(self.location_index.as_ref(), &prefix).await?;
-        let mut stored = Vec::with_capacity(entries.len());
+        let mut armed = Vec::with_capacity(entries.len());
         for entry in entries {
             // Named by its path: the operator's question is *which* subscription.
-            let body = self.content_store.load(&entry.hash).await.map_err(|e| {
+            let named = |e: entity_store::StoreError| {
                 entity_store::StoreError::Internal(format!(
                     "the subscription at {} is held and could not be read: {e}",
                     entry.path
                 ))
-            })?;
-            if let Some(entity) = body {
-                stored.push(entity);
+            };
+            let body = self.content_store.load(&entry.hash).await.map_err(named)?;
+            let Some(entity) = body else {
+                continue;
+            };
+            match self.rearm(&entry.path, &entity).await.map_err(named)? {
+                Ok(sub) => armed.push(sub),
+                Err(refused) => tracing::warn!(
+                    local_peer_id = %self.local_peer_id,
+                    path = %entry.path,
+                    reason = %refused,
+                    "subscription NOT re-armed at load: a stored record is not authority \
+                     (A-67 §14.1)"
+                ),
             }
         }
-        let loaded = stored.iter().map(|e| self.register_stored(e)).sum();
+        // Registered only once every read has succeeded: a refused load
+        // registers nothing.
+        let loaded = armed.len();
+        for sub in armed {
+            self.register(sub);
+        }
         tracing::debug!(
             local_peer_id = %self.local_peer_id,
             loaded,
@@ -406,15 +554,166 @@ impl Engine {
         format!("/{}/system/subscription/", self.local_peer_id)
     }
 
-    /// Register a stored subscription entity: 1 when it decodes, else 0.
-    fn register_stored(&self, entity: &Entity) -> usize {
-        match crate::decode_subscription_entity(entity) {
-            Some(sub) => {
-                self.register(sub);
-                1
-            }
-            None => 0,
+    /// ⛔ **The load re-decision for ONE stored record** (A-67 §14.1).
+    /// `Ok(Ok(sub))` arms `sub` (its `include_payload` possibly narrowed);
+    /// `Ok(Err(reason))` arms nothing, `reason` naming the failed check;
+    /// `Err` is a read that failed, which refuses the boot.
+    async fn rearm(
+        &self,
+        path: &str,
+        entity: &Entity,
+    ) -> Result<Result<SubscriptionData, String>, entity_store::StoreError> {
+        let Some(mut sub) = crate::decode_subscription_entity(entity) else {
+            return Ok(Err("it does not decode as a system/subscription".into()));
+        };
+        // S-3 (go `718e3a17`): only `system/subscription/{id}` naming its own
+        // `{id}` — one slot cannot arm a second id, nor a nested path one.
+        let slot = path.strip_prefix(&self.subscription_prefix());
+        if sub.subscription_id.is_empty() || slot != Some(sub.subscription_id.as_str()) {
+            return Ok(Err(format!(
+                "it names subscription_id {:?}, not its own slot",
+                sub.subscription_id
+            )));
         }
+        // `subscribe` stores only an absolute pattern; the matcher reads one as
+        // written, while a grant check reads a bare `*` peer-relative — so a
+        // planted bare `*` would pass the check over this peer and then match
+        // every peer's paths (go `1ba25560`).
+        if !sub.pattern.starts_with('/') {
+            return Ok(Err(format!(
+                "its pattern {:?} is not absolute",
+                sub.pattern
+            )));
+        }
+        let Some(local_identity) = self.local_identity else {
+            return Ok(Err(
+                "this engine has no local identity to verify the stored capability under".into(),
+            ));
+        };
+        let Some(cap_hash) = sub.subscriber_capability else {
+            return Ok(Err(
+                "it names no subscriber_capability (written before the member, by a \
+                 subscribe that served no principal, or planted)"
+                    .into(),
+            ));
+        };
+        let Some(cap_entity) = self.content_store.load(&cap_hash).await? else {
+            return Ok(Err(format!(
+                "its subscriber_capability {cap_hash} is not held"
+            )));
+        };
+        let cap = match CapabilityToken::from_entity(&cap_entity) {
+            Ok(c) => c,
+            Err(e) => {
+                return Ok(Err(format!(
+                    "its subscriber_capability {cap_hash} does not decode: {e}"
+                )))
+            }
+        };
+        // The leaf grantee is the subscriber: `subscribe`'s principal is the
+        // author's (§5.2 binds the leaf grantee to the author), and
+        // `subscriber_identity` IS the author.
+        if cap.grantee.is_zero() || cap.grantee != sub.subscriber_identity {
+            return Ok(Err(format!(
+                "its subscriber_capability's grantee {} is not its subscriber_identity {}",
+                cap.grantee, sub.subscriber_identity
+            )));
+        }
+        // The identities the frame and the verifier resolve, from durable
+        // state: the granter (whose namespace a peer-relative grant names) and
+        // the leaf grantee (§5.5 resolves every link's grantee).
+        let mut identities = HashMap::new();
+        for h in cap.granter.as_single().into_iter().chain([&cap.grantee]) {
+            if let Some(identity) = self.content_store.load(h).await? {
+                identities.insert(*h, identity);
+            }
+        }
+        let Some(granter_peer_id) =
+            entity_capability::resolve_granter_peer_id(&cap.granter, &self.local_peer_id, |h| {
+                identities.get(h)
+            })
+        else {
+            return Ok(Err(format!(
+                "its subscriber_capability {cap_hash}'s granter does not resolve"
+            )));
+        };
+        // §325's check asked again of the same immutable token: the dispatch
+        // gate `subscribe` ran behind. True by construction for any record
+        // `subscribe` wrote.
+        if !entity_capability::check_path_permission(
+            "subscribe",
+            &sub.pattern,
+            &cap,
+            crate::HANDLER_PATTERN,
+            &self.local_peer_id,
+            &granter_peer_id,
+        ) {
+            return Ok(Err(format!(
+                "its subscriber_capability {cap_hash} does not grant subscribe over {}",
+                sub.pattern
+            )));
+        }
+        if let Err(code) = entity_protocol::stored_capability_verifies(
+            &self.local_peer_id,
+            local_identity,
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
+            &cap_entity,
+            &identities,
+        )
+        .await?
+        {
+            return Ok(Err(format!(
+                "its subscriber_capability {cap_hash} does not verify in this peer's frame: {code}"
+            )));
+        }
+        // ⛔ The stored verdict is never authority, and a record naming none
+        // arms nothing (A-67 §14.1; §13.1: *"arms no subscription without
+        // them"*). Checked after the capability, so a planted record answers
+        // its first failed check.
+        let Some(stored) = sub.disclosure else {
+            return Ok(Err(
+                "it names no disclosure (written before the member, or planted)".into(),
+            ));
+        };
+        // ONE re-derived read for both things the record opts into: the tree
+        // `get` over the pattern under this handler's declared `max_scope`
+        // (§2.3 v3.13's row-1 check, §996's bound) — `include_payload`'s read
+        // and the disclosure's verdict are the same question, so they are
+        // asked once and the narrower of stored and re-derived armed.
+        let ceiling =
+            entity_capability::ServeBound::for_handler(Some(crate::subscription_max_scope()), &cap);
+        let may_get = entity_capability::check_caller_path(
+            "get",
+            &sub.pattern,
+            &cap,
+            &ceiling,
+            "system/tree",
+            &self.local_peer_id,
+            &granter_peer_id,
+        );
+        let armed = stored.narrower(Disclosure::decide(may_get));
+        if armed != stored {
+            tracing::warn!(
+                path = %path,
+                pattern = %sub.pattern,
+                stored = stored.as_str(),
+                armed = armed.as_str(),
+                "subscription re-armed at a NARROWER disclosure: its subscriber_capability \
+                 grants no tree get over the pattern (A-67 §14.1, the narrower is armed)"
+            );
+        }
+        sub.disclosure = Some(armed);
+        if sub.include_payload && !may_get {
+            tracing::warn!(
+                path = %path,
+                pattern = %sub.pattern,
+                "subscription re-armed WITHOUT its payload: its subscriber_capability \
+                 grants no tree get over the pattern (A-67 §14.1, the narrower is armed)"
+            );
+            sub.include_payload = false;
+        }
+        Ok(Ok(sub))
     }
 
     /// Register a subscription in the engine.
@@ -685,8 +984,12 @@ fn sync_attribution(ctx: &ExecutionContext) -> crate::chain_error::MarkerAttribu
 /// The changed entity a subscription that opted into `include_payload`
 /// bundles (§2.2 v3.14): the direct entity at the new hash only; a remove
 /// bundles nothing.
+///
+/// ⛔ Only at `hashes`: a body is a read wherever its hash is, so a record
+/// whose verdict is `event` bundles nothing whatever its `include_payload`
+/// says (a planted `event` + `include_payload` pair is exactly that shape).
 fn payload_hash(sub: &SubscriptionData, event: &TreeChangeEvent) -> Option<Hash> {
-    if sub.include_payload {
+    if sub.include_payload && sub.effective_disclosure() == Disclosure::Hashes {
         event.new_hash
     } else {
         None
@@ -866,17 +1169,23 @@ impl Engine {
             return capability_denied();
         };
 
+        // ⛔ **A token that is held and does not decode is REFUSED, never
+        // skipped** (go `-20-c` §3 item 4; arch `-21-r` SA-PY-138: *"a
+        // presented value that does not decode is `403`, never absent"*). This
+        // was `if let Ok(cap)`, so an undecodable token passed the expiry check
+        // by not being read, and the notification was delivered under it.
+        let Ok(cap) = CapabilityToken::from_entity(&deliver_token) else {
+            return capability_denied();
+        };
         // Check token expiry
-        if let Ok(cap) = CapabilityToken::from_entity(&deliver_token) {
-            let now_ms = web_time::SystemTime::now()
-                .duration_since(web_time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
-            if let Some(expires) = cap.expires_at {
-                if now_ms > expires {
-                    // §4.7 capability rejection: token expired.
-                    return capability_denied();
-                }
+        let now_ms = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        if let Some(expires) = cap.expires_at {
+            if now_ms > expires {
+                // §4.7 capability rejection: token expired.
+                return capability_denied();
             }
         }
 
@@ -884,6 +1193,7 @@ impl Engine {
         let Some(notification_entity) = build_notification(
             &sub_data.subscription_id,
             event_name,
+            sub_data.effective_disclosure(),
             &event.path,
             &event.hash,
             event.previous_hash.as_ref(),
@@ -1180,9 +1490,14 @@ fn check_limits(
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// The notification at the subscription's disclosure level (A-67 §14.1):
+/// at `hashes`, `uri`, `hash` and `previous_hash`; at `event`,
+/// `subscription_id` and `event` and NOTHING else — every other member
+/// absent, never null or empty (one value, one encoding).
 fn build_notification(
     subscription_id: &str,
     event: &str,
+    disclosure: Disclosure,
     uri: &str,
     hash: &Hash,
     previous_hash: Option<&Hash>,
@@ -1190,20 +1505,22 @@ fn build_notification(
     let mut fields = vec![
         (entity_ecf::text("event"), entity_ecf::text(event)),
         (
-            entity_ecf::text("hash"),
-            entity_ecf::Value::Bytes(hash.to_bytes().to_vec()),
-        ),
-        (
             entity_ecf::text("subscription_id"),
             entity_ecf::text(subscription_id),
         ),
-        (entity_ecf::text("uri"), entity_ecf::text(uri)),
     ];
-    if let Some(prev) = previous_hash {
+    if disclosure == Disclosure::Hashes {
         fields.push((
-            entity_ecf::text("previous_hash"),
-            entity_ecf::Value::Bytes(prev.to_bytes().to_vec()),
+            entity_ecf::text("hash"),
+            entity_ecf::Value::Bytes(hash.to_bytes().to_vec()),
         ));
+        fields.push((entity_ecf::text("uri"), entity_ecf::text(uri)));
+        if let Some(prev) = previous_hash {
+            fields.push((
+                entity_ecf::text("previous_hash"),
+                entity_ecf::Value::Bytes(prev.to_bytes().to_vec()),
+            ));
+        }
     }
     let data = entity_ecf::to_ecf(&entity_ecf::Value::Map(fields));
     Entity::new(entity_types::TYPE_SUBSCRIPTION_NOTIFICATION, data).ok()
@@ -1264,6 +1581,8 @@ mod tests {
             created_at: 0,
             limits: None,
             include_payload: false,
+            subscriber_capability: None,
+            disclosure: Some(Disclosure::Hashes),
         }
     }
 
@@ -1368,6 +1687,11 @@ mod tests {
                     entity_ecf::text("grantee"),
                     entity_ecf::Value::Bytes(Hash::zero().to_bytes().to_vec()),
                 ),
+                // A token decodes only with its required `created_at`.
+                (
+                    entity_ecf::text("created_at"),
+                    entity_ecf::Value::Integer(0.into()),
+                ),
             ])),
         )
         .unwrap();
@@ -1428,6 +1752,11 @@ mod tests {
                 (
                     entity_ecf::text("grantee"),
                     entity_ecf::Value::Bytes(Hash::zero().to_bytes().to_vec()),
+                ),
+                // A token decodes only with its required `created_at`.
+                (
+                    entity_ecf::text("created_at"),
+                    entity_ecf::Value::Integer(0.into()),
                 ),
             ])),
         )
@@ -1508,6 +1837,11 @@ mod tests {
                         entity_ecf::text("grantee"),
                         entity_ecf::Value::Bytes(Hash::zero().to_bytes().to_vec()),
                     ),
+                    // A token decodes only with its required `created_at`.
+                    (
+                        entity_ecf::text("created_at"),
+                        entity_ecf::Value::Integer(0.into()),
+                    ),
                 ])),
             )
             .unwrap();
@@ -1578,6 +1912,11 @@ mod tests {
                 (
                     entity_ecf::text("grantee"),
                     entity_ecf::Value::Bytes(Hash::zero().to_bytes().to_vec()),
+                ),
+                // A token decodes only with its required `created_at`.
+                (
+                    entity_ecf::text("created_at"),
+                    entity_ecf::Value::Integer(0.into()),
                 ),
             ])),
         )
@@ -1715,6 +2054,11 @@ mod tests {
                     entity_ecf::text("grantee"),
                     entity_ecf::Value::Bytes(Hash::zero().to_bytes().to_vec()),
                 ),
+                // A token decodes only with its required `created_at`.
+                (
+                    entity_ecf::text("created_at"),
+                    entity_ecf::Value::Integer(0.into()),
+                ),
             ])),
         )
         .unwrap();
@@ -1799,7 +2143,15 @@ mod tests {
     #[test]
     fn test_build_notification() {
         let hash = Hash::compute("test", b"data");
-        let entity = build_notification("sub-1", "created", "app/data", &hash, None).unwrap();
+        let entity = build_notification(
+            "sub-1",
+            "created",
+            Disclosure::Hashes,
+            "app/data",
+            &hash,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             entity.entity_type,
             entity_types::TYPE_SUBSCRIPTION_NOTIFICATION
@@ -1830,6 +2182,11 @@ mod tests {
                 (
                     entity_ecf::text("grantee"),
                     entity_ecf::Value::Bytes(Hash::zero().to_bytes().to_vec()),
+                ),
+                // A token decodes only with its required `created_at`.
+                (
+                    entity_ecf::text("created_at"),
+                    entity_ecf::Value::Integer(0.into()),
                 ),
             ])),
         )
@@ -1912,6 +2269,11 @@ mod tests {
                     entity_ecf::text("grantee"),
                     entity_ecf::Value::Bytes(Hash::zero().to_bytes().to_vec()),
                 ),
+                // A token decodes only with its required `created_at`.
+                (
+                    entity_ecf::text("created_at"),
+                    entity_ecf::Value::Integer(0.into()),
+                ),
             ])),
         )
         .unwrap();
@@ -1962,6 +2324,11 @@ mod tests {
                 (
                     entity_ecf::text("grantee"),
                     entity_ecf::Value::Bytes(Hash::zero().to_bytes().to_vec()),
+                ),
+                // A token decodes only with its required `created_at`.
+                (
+                    entity_ecf::text("created_at"),
+                    entity_ecf::Value::Integer(0.into()),
                 ),
             ])),
         )
@@ -2062,6 +2429,11 @@ mod tests {
                     entity_ecf::text("grantee"),
                     entity_ecf::Value::Bytes(Hash::zero().to_bytes().to_vec()),
                 ),
+                // A token decodes only with its required `created_at`.
+                (
+                    entity_ecf::text("created_at"),
+                    entity_ecf::Value::Integer(0.into()),
+                ),
             ])),
         )
         .unwrap();
@@ -2078,6 +2450,8 @@ mod tests {
             created_at: 0,
             limits: None,
             include_payload: false,
+            subscriber_capability: None,
+            disclosure: Some(Disclosure::Hashes),
         };
         engine.register(sub);
 
@@ -2286,42 +2660,62 @@ mod tests {
         );
     }
 
-    /// ⛔ **The boot load refuses over a subscription it could not READ, and
-    /// registers nothing** (step 4): the synchronous `load` skips it, so its
-    /// notifications drop in silence while every other one works. Control: the
-    /// same two subscriptions, readable, load as two.
-    #[tokio::test]
-    async fn the_awaited_load_refuses_over_an_unreadable_subscription() {
-        let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
-        let store: Arc<dyn ContentStore> = cold.clone();
-        let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
-        let mut hashes = vec![];
-        for id in ["sub-1", "sub-2"] {
-            let entity = crate::encode_subscription_entity(&make_sub_data(id, "app/*")).unwrap();
-            let h = store.put(entity).unwrap();
-            index.set(&format!("/{PEER}/system/subscription/{id}"), h);
-            hashes.push(h);
-        }
-        let engine = || {
-            Engine::new(
-                store.clone(),
-                entity_store::Unhooked::over(index.clone()),
-                PEER.to_string(),
-            )
-        };
-        let control = engine();
-        assert_eq!(control.load_async().await.unwrap(), 2, "control");
+    // ⛔ `the_awaited_load_refuses_over_an_unreadable_subscription` moved to
+    // `reload_tests`: its control must be a record the load re-arms, which
+    // takes a capability that verifies (A-67 §14.1).
 
-        cold.make_unreadable(hashes[1]);
-        let booting = engine();
-        let loaded = booting.load_async().await;
-        assert!(
-            loaded.is_err(),
-            "an unreadable subscription was skipped: {loaded:?}"
-        );
-        assert!(
-            booting.subscriptions.read().unwrap().is_empty(),
-            "a refused load registered part of the index"
-        );
+    /// ⛔ **A deliver_token that is held and does not DECODE is the §4.7
+    /// capability rejection, never a skipped check** (go `-20-c` §3 item 4).
+    /// The expiry check sat under `if let Ok(cap)`, so an undecodable token
+    /// was never judged and the notification went out under it. Control: a
+    /// decodable, unexpired token is not rejected.
+    #[tokio::test]
+    async fn an_undecodable_deliver_token_is_rejected_not_skipped() {
+        use entity_store::WritePipeline;
+        for decodes in [true, false] {
+            let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+            let (index, engine) = notifier_over(store.clone());
+            let token = if decodes {
+                CapabilityToken {
+                    minted_under: None,
+                    grants: vec![],
+                    granter: entity_capability::Granter::Single(Hash::compute("t", b"g")),
+                    grantee: Hash::compute("t", b"e"),
+                    parent: None,
+                    created_at: 0,
+                    expires_at: None,
+                    not_before: None,
+                    delegation_caveats: None,
+                    nonce: None,
+                }
+                .to_entity()
+                .unwrap()
+            } else {
+                // A map with no `granter`: held, and not a token.
+                Entity::new("system/capability/token", vec![0xa0]).unwrap()
+            };
+            let token_hash = store.put(token).unwrap();
+            let mut sub = make_sub_data("sub-1", &format!("/{PEER}/app/*"));
+            sub.deliver_token = token_hash;
+            engine.register(sub);
+            let cascade = index
+                .set_async(
+                    &format!("/{PEER}/app/data"),
+                    Hash::compute("t", b"x"),
+                    ExecutionContext::default(),
+                )
+                .await;
+            assert!(cascade.binding_committed);
+            let markers = lost_markers(index.as_ref());
+            if decodes {
+                assert!(markers.is_empty(), "control: {markers:?}");
+            } else {
+                assert_eq!(markers.len(), 1, "{markers:?}");
+                assert!(
+                    markers[0].contains("/sub-1/capability_denied/"),
+                    "an undecodable token was skipped: {markers:?}"
+                );
+            }
+        }
     }
 }

@@ -218,3 +218,52 @@ fn the_three_connect_types_are_all_registered_and_servable() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// The subscription record and its notification — the same CLOSED-set check,
+// against A-67 DRAFT 3 Amendment 2 §14.1 rather than §3.8.
+// ---------------------------------------------------------------------------
+
+/// ⛔ **`system/subscription/notification`: `uri` is OPTIONAL** (§14.1,
+/// G-20d-3: *"`uri` becomes optional"*). A notification at the `event`
+/// disclosure level carries `subscription_id` and `event` only, so a
+/// descriptor still marking `uri` required tells a counterparty our `event`
+/// notifications are malformed — go's reflected descriptor already has it
+/// `omitempty`, and only its `type_system_*_match` would see the drift.
+#[test]
+fn subscription_notification_declares_exactly_its_members() {
+    expect(
+        "system/subscription/notification",
+        &[
+            ("subscription_id", false),
+            ("event", false),
+            ("uri", true),
+            ("hash", true),
+            ("previous_hash", true),
+        ],
+    );
+}
+
+/// ⛔ **`system/subscription` carries the stored verdict `disclosure` and the
+/// `subscriber_capability` it was reached under** (§14.1), both optional on
+/// the wire, both read (and re-decided) by the load.
+#[test]
+fn subscription_record_declares_exactly_its_members() {
+    expect(
+        "system/subscription",
+        &[
+            ("subscription_id", false),
+            ("pattern", false),
+            ("events", false),
+            ("deliver_uri", false),
+            ("deliver_operation", false),
+            ("subscriber_identity", false),
+            ("deliver_token", false),
+            ("created_at", false),
+            ("limits", true),
+            ("include_payload", true),
+            ("subscriber_capability", true),
+            ("disclosure", true),
+        ],
+    );
+}

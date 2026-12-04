@@ -431,10 +431,7 @@ fn format_code_interpretation_1_unsupported_format_returns_error() {
         &entity_protocol::LocalPeer::new(
             "local-peer",
             entity_hash::Hash::zero(),
-            entity_protocol::Issuance::Records {
-                held: &|_| true,
-                marked: &|_| false,
-            },
+            entity_protocol::Issuance::Records,
         ),
     )
     .expect_err("unallocated format rejected");
@@ -497,6 +494,7 @@ fn cap_freeze_1_cross_format_chain_refused() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let mut parent_entity = parent_token.to_entity().expect("parent cap entity");
 
@@ -526,6 +524,7 @@ fn cap_freeze_1_cross_format_chain_refused() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let child_entity = child_token.to_entity().expect("child cap entity");
     let child_hash = child_entity.content_hash;
@@ -542,10 +541,7 @@ fn cap_freeze_1_cross_format_chain_refused() {
         &entity_protocol::LocalPeer::new(
             "local-peer",
             entity_hash::Hash::zero(),
-            entity_protocol::Issuance::Records {
-                held: &|_| true,
-                marked: &|_| false,
-            },
+            entity_protocol::Issuance::Records,
         ),
     )
     .expect_err("cross-format chain rejected");

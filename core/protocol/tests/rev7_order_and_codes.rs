@@ -105,6 +105,7 @@ fn root(
         expires_at,
         not_before,
         delegation_caveats: None,
+        nonce: None,
     }
 }
 
@@ -164,10 +165,7 @@ fn an_expired_capability_passes_the_chain_step_and_fails_only_at_the_pending_val
     let frame = LocalPeer::new(
         &local.peer_id,
         local.hash,
-        entity_protocol::Issuance::Records {
-            held: &|_| true,
-            marked: &|_| false,
-        },
+        entity_protocol::Issuance::Records,
     );
     let ctx = entity_protocol::VerifyContext::new(frame);
 
@@ -197,10 +195,7 @@ fn a_valid_capability_has_a_clean_pending_verdict() {
     let frame = LocalPeer::new(
         &local.peer_id,
         local.hash,
-        entity_protocol::Issuance::Records {
-            held: &|_| true,
-            marked: &|_| false,
-        },
+        entity_protocol::Issuance::Records,
     );
     let ctx = entity_protocol::VerifyContext::new(frame);
     let (_v, pending) = entity_protocol::verify_request_staged(&env, &ctx).expect("chain ok");
@@ -231,10 +226,7 @@ fn an_empty_interval_is_capability_expired_not_denied() {
     let frame = LocalPeer::new(
         &local.peer_id,
         local.hash,
-        entity_protocol::Issuance::Records {
-            held: &|_| true,
-            marked: &|_| false,
-        },
+        entity_protocol::Issuance::Records,
     );
     let ctx = entity_protocol::VerifyContext::new(frame);
     let (_v, pending) = entity_protocol::verify_request_staged(&env, &ctx).expect("chain ok");
@@ -283,10 +275,7 @@ fn a_future_dated_link_whose_not_before_is_in_the_past_is_not_yet_valid() {
     let frame = LocalPeer::new(
         &local.peer_id,
         local.hash,
-        entity_protocol::Issuance::Records {
-            held: &|_| true,
-            marked: &|_| false,
-        },
+        entity_protocol::Issuance::Records,
     );
     let ctx = entity_protocol::VerifyContext::new(frame);
 
@@ -338,6 +327,7 @@ fn a_multi_granter_audience_is_a_hash_compared_against_the_local_identity() {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         let cap = token.to_entity().unwrap();
         let mut included = BTreeMap::new();
@@ -357,16 +347,13 @@ fn a_multi_granter_audience_is_a_hash_compared_against_the_local_identity() {
 
     // (1) At alice, whose hash IS the audience.
     let (h, included) = build(Some(alice.hash));
-    entity_protocol::verify_capability_chain(
+    let _chain_step_only = entity_protocol::verify_capability_chain(
         &h,
         &included,
         &LocalPeer::new(
             &alice.peer_id,
             alice.hash,
-            entity_protocol::Issuance::Records {
-                held: &|_| true,
-                marked: &|_| false,
-            },
+            entity_protocol::Issuance::Records,
         ),
     )
     .expect(
@@ -380,14 +367,7 @@ fn a_multi_granter_audience_is_a_hash_compared_against_the_local_identity() {
     let err = entity_protocol::verify_capability_chain(
         &h,
         &included,
-        &LocalPeer::new(
-            &bob.peer_id,
-            bob.hash,
-            entity_protocol::Issuance::Records {
-                held: &|_| true,
-                marked: &|_| false,
-            },
-        ),
+        &LocalPeer::new(&bob.peer_id, bob.hash, entity_protocol::Issuance::Records),
     )
     .expect_err("a K-of-N root names ONE audience; at any other peer it is not a root");
     assert_eq!(err.wire_status_code(), 403);
@@ -408,10 +388,7 @@ fn a_multi_granter_audience_is_a_hash_compared_against_the_local_identity() {
         &LocalPeer::new(
             &outsider.peer_id,
             outsider.hash,
-            entity_protocol::Issuance::Records {
-                held: &|_| true,
-                marked: &|_| false,
-            },
+            entity_protocol::Issuance::Records,
         ),
     )
     .expect_err("`audience` MUST be a member of `signers` (§3.6)");

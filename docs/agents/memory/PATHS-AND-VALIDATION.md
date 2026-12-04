@@ -350,3 +350,56 @@ engine would have left the proxy claiming coverage the worker no longer keeps.
 **Rule:** a path matcher calls `entity_capability::matches_pattern`; SUBSCRIPTION §4.3 says it is the same
 matcher. **Gate:** `core/capability/tests/subtree_matcher_sites.rs` — the closed set of non-test files that
 strip a trailing `/*`, each named with why it is not a second matcher, plus a positive control.
+
+
+## A peer wildcard overlaps the peer it stands for — and the text's fix left one spelling open (2026-11-21, -M DRAFT 2, G-20c-4)
+
+**Symptom:** a grant excludes `/*/secret/*` and a pattern target or a subscription with `include_payload` on
+`/{P}/secret/*` is admitted — or the reverse spelling (exclude `/{P}/secret/*`, target `/*/secret/*`). Fail-closed
+cousins of the same missing arm: a deliver token over `/*/system/inbox/*` refused `deliver_token_insufficient`, a
+HISTORY config on `/*/project/*` recording nothing.
+
+**Cause:** `patterns_overlap` compared `/*/` as the character `*`, so `pattern_subject_survives_grant_excludes`
+called the exclude disjoint and `continue`d past it. The text's own function, transcribed at all three seats.
+
+**Rule:** overlap reads `/*/` the way `matches_pattern` does (drop the first segment of BOTH when either has it), and
+a concrete operand goes to `matches_pattern` (M3, keeps `/{P}/a` and `/{P}/a/*` disjoint). ⚠ **The error direction is
+the contract** (M2): a wrong `true` costs availability, a wrong `false` is a hole — so when the text's own helper
+leaves a `false`, depart toward `true` and file it. DRAFT 2's `after_peer("/*")` is `""`, which keeps the hole open
+for a target `/*` under include `/*`; ours answers `*` (`A-M-1`). ⚠ **Brute-force reviews miss what their pattern
+universe omits**: the review's 34 patterns had no one-segment subtree. When checking an overlap function, include
+`*`, `/*`, `/*/*` and a one-segment concrete path in the universe.
+
+**Enforcement:** rows `core/capability/tests/m_rows.rs` (M-a…M-j by id, at `check_resource_scope` and the §6.3
+subject road; `m-rust-1`); M-e at the subscription site (`m_e_*`, asserts `403 payload_unauthorized`); the gate
+`subtree_matcher_sites.rs` now scans the `/*/` and bare-`*/` shapes and a bare trailing `*`, and pins the arm by name
+(`patterns_overlap_still_reads_the_peer_wildcard`).
+
+**Not built, recorded:** `http_live/scope.rs`'s content-face namespace projection and ancestor listing arm do not
+read `/*/` (fail-closed, -M §7's class); HISTORY 1.8's
+`canonicalize_pattern` (bare `*` → `/{local}/*`, `*/rest` → `/*/rest`) and `pattern_exclude` are unbuilt here.
+
+
+## A pattern that COVERS a sensitive family is sensitive — ask the overlap question, never compare segments (2026-11-21)
+
+**Symptom:** a `subscribe` on `*`, `/*`, `/*/*` or `/{P}/*` by a wildcard bearer is accepted and delivered
+`system/capability/grants/…` (signature material), although `system/capability/x` is refused `403 sensitive_path`.
+
+**Cause:** `pattern_is_sensitive` (SUBSCRIPTION) looked for `system/<family>` as a segment pair at the head of the
+pattern, which asks *is this pattern UNDER the family*. GUIDE-CAPABILITIES §10's question is *could this pattern be
+delivered a path in the family*, and that is an overlap question.
+
+**Rule:** a "does this pattern reach family F" check canonicalizes the pattern (bare `*` → `/{P}/*`) and calls
+`entity_capability::patterns_overlap` (core §5.2, -M; now `pub`) against F's node AND F's subtree, both spelled
+over the peer wildcard (`/*/system/capability`, `/*/system/capability/*`). Its wrong answers are `true`s (the
+character-prefix arm over-answers `/{P}/s/*`), which here is a refusal, never a leak. ⚠ A covering pattern can
+never be operator-class (GUIDE-CAPABILITIES §10: a resource with `*` never *explicitly enumerates*), so a
+catch-all subscription is now refused outright. That is the text's answer, not a side effect.
+
+**Enforcement:** `extensions/subscription` rows `a_pattern_that_covers_a_sensitive_family_is_sensitive` (unit, nine
+spellings) and `reload_tests::a_pattern_covering_a_sensitive_family_is_refused_at_subscribe` (handler entry point,
+`(403, sensitive_path)` pair, `/*/*` and `*`). Both went red with the segment comparison restored (2026-11-21).
+**Not built, recorded:** EXTENSION-INBOX §11 says a subscription on `system/inbox/*` MUST be refused without
+operator-class authority. Our families are capability/runtime/continuation only, and inbox is not one of them.
+Adding it changes which SDK and NETWORK subscriptions (deliveries land under `system/inbox/`) are admitted, so it
+needs its own build.

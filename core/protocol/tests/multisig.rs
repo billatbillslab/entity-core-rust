@@ -53,14 +53,7 @@ fn make_identity_from_seed(seed: u8) -> Identity {
 /// hash compare and the frame has to carry both values. Every row below that
 /// used to pass `&alice.peer_id` now passes `&frame(&alice)`.
 fn frame(id: &Identity) -> entity_protocol::LocalPeer<'_> {
-    entity_protocol::LocalPeer::new(
-        &id.peer_id,
-        id.hash,
-        entity_protocol::Issuance::Records {
-            held: &|_| true,
-            marked: &|_| false,
-        },
-    )
+    entity_protocol::LocalPeer::new(&id.peer_id, id.hash, entity_protocol::Issuance::Records)
 }
 
 /// Build a capability entity from a `CapabilityToken`. Uses the public ECF
@@ -147,6 +140,7 @@ fn vec1_single_sig_valid_chain_allow() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let cap = make_cap_entity(&token);
     let sig = sign_entity(&alice.keypair, alice.hash, cap.content_hash);
@@ -182,6 +176,7 @@ fn vec2_multisig_2of3_two_valid_sigs_allow() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let cap = make_cap_entity(&token);
     let sig_alice = sign_entity(&alice.keypair, alice.hash, cap.content_hash);
@@ -220,6 +215,7 @@ fn vec3_multisig_2of3_one_valid_sig_deny() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let cap = make_cap_entity(&token);
     // Only Alice signs.
@@ -268,6 +264,7 @@ fn vec4_multisig_2of3_three_valid_sigs_allow() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let cap = make_cap_entity(&token);
     let s1 = sign_entity(&alice.keypair, alice.hash, cap.content_hash);
@@ -308,6 +305,7 @@ fn vec14_multisig_3of3_all_signed_allow() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let cap = make_cap_entity(&token);
     let s1 = sign_entity(&alice.keypair, alice.hash, cap.content_hash);
@@ -351,6 +349,7 @@ fn vec5_multisig_with_parent_deny() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let parent_cap = make_cap_entity(&parent_token);
     let s_parent = sign_entity(&alice.keypair, alice.hash, parent_cap.content_hash);
@@ -372,6 +371,7 @@ fn vec5_multisig_with_parent_deny() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let cap = make_cap_entity(&token);
     let s1 = sign_entity(&alice.keypair, alice.hash, cap.content_hash);
@@ -497,6 +497,7 @@ fn vec11_multisig_local_peer_not_in_signers_deny() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let cap = make_cap_entity(&token);
     let s1 = sign_entity(&alice.keypair, alice.hash, cap.content_hash);
@@ -539,6 +540,7 @@ fn vec12_multisig_local_peer_in_signers_but_not_signed_deny() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let cap = make_cap_entity(&token);
     let s_bob = sign_entity(&bob.keypair, bob.hash, cap.content_hash);
@@ -574,6 +576,7 @@ fn vec15_creator_authority_single_sig_writer_match() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let cap = make_cap_entity(&token);
     let store: HashMap<Hash, Entity> = [
@@ -611,6 +614,7 @@ fn vec16_creator_authority_multisig_in_signers_and_signed_found() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let cap = make_cap_entity(&token);
     let s_alice = sign_entity(&alice.keypair, alice.hash, cap.content_hash);
@@ -652,6 +656,7 @@ fn vec17_creator_authority_multisig_in_signers_didnt_sign_not_found() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let cap = make_cap_entity(&token);
     // Only bob and carol sign.
@@ -753,6 +758,7 @@ fn vec19_multisig_root_with_single_sig_child_allow() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let root = make_cap_entity(&root_token);
     let sig_alice = sign_entity(&alice.keypair, alice.hash, root.content_hash);
@@ -768,6 +774,7 @@ fn vec19_multisig_root_with_single_sig_child_allow() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let child = make_cap_entity(&child_token);
     let sig_child = sign_entity(&alice.keypair, alice.hash, child.content_hash);
@@ -818,6 +825,7 @@ fn vec19b_multisig_root_with_three_single_sig_links_allow() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let root = make_cap_entity(&root_token);
     let s_root_alice = sign_entity(&alice.keypair, alice.hash, root.content_hash);
@@ -834,6 +842,7 @@ fn vec19b_multisig_root_with_three_single_sig_links_allow() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let l1 = make_cap_entity(&l1_token);
     let s_l1 = sign_entity(&alice.keypair, alice.hash, l1.content_hash);
@@ -849,6 +858,7 @@ fn vec19b_multisig_root_with_three_single_sig_links_allow() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let l2 = make_cap_entity(&l2_token);
     let s_l2 = sign_entity(&b.keypair, b.hash, l2.content_hash);
@@ -864,6 +874,7 @@ fn vec19b_multisig_root_with_three_single_sig_links_allow() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let l3 = make_cap_entity(&l3_token);
     let s_l3 = sign_entity(&c.keypair, c.hash, l3.content_hash);
@@ -914,6 +925,7 @@ fn vec19c_foreign_granter_bare_wildcard_chain_deny() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let root = make_cap_entity(&root_token);
     let s_root = sign_entity(&v.keypair, v.hash, root.content_hash);
@@ -929,6 +941,7 @@ fn vec19c_foreign_granter_bare_wildcard_chain_deny() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let mid = make_cap_entity(&mid_token);
     let s_mid = sign_entity(&a.keypair, a.hash, mid.content_hash);
@@ -953,6 +966,7 @@ fn vec19c_foreign_granter_bare_wildcard_chain_deny() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let leaf = make_cap_entity(&leaf_token);
     let s_leaf = sign_entity(&bb.keypair, bb.hash, leaf.content_hash);
@@ -1038,6 +1052,7 @@ fn run_chain_walk_with_k_threshold(k: u64) -> ProtocolError {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let cap = make_cap_entity(&token);
     // Attach two valid signatures so M4 alone wouldn't fail (for K∈[2,3]) —
@@ -1117,6 +1132,7 @@ fn vec25a_m3_beats_missing_sigs() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let cap = make_cap_entity(&token);
     // No signatures attached — M4 would fail below threshold.
@@ -1159,6 +1175,7 @@ fn vec25b_m3_beats_invalid_sigs() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let cap = make_cap_entity(&token);
     // Signatures targeting the wrong hash.
@@ -1215,6 +1232,7 @@ fn token_with_multi_granter_roundtrips() {
             max_delegation_ttl: None,
             unknown_keys: Vec::new(),
         }),
+        nonce: None,
     };
     let entity = token.to_entity().unwrap();
     assert_eq!(entity.entity_type, TYPE_CAP_TOKEN);
@@ -1279,6 +1297,7 @@ fn chain_no_delegation_denied() {
             max_delegation_ttl: None,
             unknown_keys: Vec::new(),
         }),
+        nonce: None,
     };
     let root = make_cap_entity(&root_token);
     let s_root = sign_entity(&alice.keypair, alice.hash, root.content_hash);
@@ -1293,6 +1312,7 @@ fn chain_no_delegation_denied() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let child = make_cap_entity(&child_token);
     let s_child = sign_entity(&alice.keypair, alice.hash, child.content_hash);
@@ -1337,6 +1357,7 @@ fn chain_max_delegation_ttl_denied() {
             max_delegation_ttl: Some(1_000), // 1s max
             unknown_keys: Vec::new(),
         }),
+        nonce: None,
     };
     let root = make_cap_entity(&root_token);
     let s_root = sign_entity(&alice.keypair, alice.hash, root.content_hash);
@@ -1352,6 +1373,7 @@ fn chain_max_delegation_ttl_denied() {
         expires_at: Some(now + 10_000),
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let child = make_cap_entity(&child_token);
     let s_child = sign_entity(&alice.keypair, alice.hash, child.content_hash);
@@ -1403,6 +1425,7 @@ fn chain_per_link_temporal_denied() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let root = make_cap_entity(&root_token);
     let s_root = sign_entity(&alice.keypair, alice.hash, root.content_hash);
@@ -1418,6 +1441,7 @@ fn chain_per_link_temporal_denied() {
         expires_at: None,
         not_before: Some(now + 1_000_000),
         delegation_caveats: None,
+        nonce: None,
     };
     let mid = make_cap_entity(&mid_token);
     let s_mid = sign_entity(&alice.keypair, alice.hash, mid.content_hash);
@@ -1433,6 +1457,7 @@ fn chain_per_link_temporal_denied() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let leaf = make_cap_entity(&leaf_token);
     let s_leaf = sign_entity(&bob.keypair, bob.hash, leaf.content_hash);
@@ -1457,42 +1482,45 @@ fn chain_per_link_temporal_denied() {
 }
 
 // ---------------------------------------------------------------------------
-// -K §5.5 (post-`0.8.3.33` DRAFT 1) — root trust reads the issuer's record
+// -K §5.5 (post-`0.8.3.33` DRAFT 3) — root trust owes the issuer's record, and
+// the record is read as its own step, after revocation
 // ---------------------------------------------------------------------------
 
-/// The frame with a record lookup that holds exactly `held`.
-fn frame_holding<'a>(
-    id: &'a Identity,
-    held: &'a entity_protocol::IssuanceLookup<'a>,
-) -> entity_protocol::LocalPeer<'a> {
-    entity_protocol::LocalPeer::new(
-        &id.peer_id,
-        id.hash,
-        entity_protocol::Issuance::Records {
-            held,
-            marked: &|_| false,
-        },
-    )
+/// A view holding exactly the issuance records of `held`, and nothing else —
+/// no marker, no body. The record step reads it through
+/// `RevocationView::holds_issuance_record`, the predicate's one statement.
+struct Records<'a> {
+    pid: &'a str,
+    held: Vec<Hash>,
 }
 
-/// The frame with a record lookup holding exactly `held` and a marker lookup
-/// marking exactly `marked`.
-fn frame_marking<'a>(
-    id: &'a Identity,
-    held: &'a entity_protocol::IssuanceLookup<'a>,
-    marked: &'a entity_protocol::MarkerLookup<'a>,
-) -> entity_protocol::LocalPeer<'a> {
-    entity_protocol::LocalPeer::new(
-        &id.peer_id,
-        id.hash,
-        entity_protocol::Issuance::Records { held, marked },
-    )
+impl entity_protocol::RevocationView for Records<'_> {
+    fn resolve(&self, _h: &Hash) -> Option<Entity> {
+        None
+    }
+    fn locate(&self, path: &str) -> Option<Hash> {
+        self.held
+            .iter()
+            .copied()
+            .find(|h| path == entity_hash::issuance_record_path(self.pid, h))
+    }
+    fn local_peer_id(&self) -> &str {
+        self.pid
+    }
 }
 
-/// ⛔ **A single-sig root this peer signed, with no record here, is refused
-/// `NoIssuanceRecord` (`403 capability_denied`); the same root WITH its record
-/// verifies.** The pair is the row: a peer that refused every root would pass
-/// the first half alone.
+fn records<'a>(id: &'a Identity, held: &[Hash]) -> Records<'a> {
+    Records {
+        pid: &id.peer_id,
+        held: held.to_vec(),
+    }
+}
+
+/// ⛔ **A single-sig root this peer signed owes its record, and the record is
+/// NOT read by the chain step** (-K DRAFT 3 §3.3): the chain verifies and
+/// names the root; the record step then refuses it `NoIssuanceRecord` (`403
+/// capability_denied`) with no record, and passes it with one. The pair is the
+/// row: a peer that refused every root would pass the first half alone.
 #[test]
 fn k_a_single_sig_root_verifies_only_while_its_record_is_held() {
     let alice = make_identity_from_seed(1);
@@ -1507,21 +1535,20 @@ fn k_a_single_sig_root_verifies_only_while_its_record_is_held() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let cap = make_cap_entity(&token);
     let sig = sign_entity(&alice.keypair, alice.hash, cap.content_hash);
     let included = included_btree(vec![alice.entity.clone(), bob.entity, cap.clone(), sig]);
 
     let root = cap.content_hash;
-    let held = move |h: &Hash| *h == root;
-    let none = |_: &Hash| false;
-    assert!(
-        verify_capability_chain(&cap.content_hash, &included, &frame_holding(&alice, &held))
-            .is_ok()
-    );
-    let refused =
-        verify_capability_chain(&cap.content_hash, &included, &frame_holding(&alice, &none))
-            .expect_err("no record: refused");
+    let step = verify_capability_chain(&cap.content_hash, &included, &frame(&alice))
+        .expect("the chain step reads no record");
+    assert_eq!(step.root(), Some(root), "the step names the root it owes");
+    assert!(step.discharge_record(&records(&alice, &[root])).is_ok());
+    let refused = step
+        .discharge_record(&records(&alice, &[]))
+        .expect_err("no record: refused");
     assert!(
         matches!(refused, ProtocolError::NoIssuanceRecord),
         "{refused:?}"
@@ -1530,9 +1557,9 @@ fn k_a_single_sig_root_verifies_only_while_its_record_is_held() {
     assert_eq!(refused.wire_error_code_or_default(), "capability_denied");
 }
 
-/// **A multi-sig root the local peer co-signed needs the local peer's record
-/// of having signed it** (-K §5.5), and a CHILD is checked at its root: a
-/// lookup holding only the child's hash refuses.
+/// **A multi-sig root the local peer co-signed owes the local peer's record of
+/// having signed it** (-K §5.5), and a CHILD is checked at its root: a record
+/// of only the child's hash refuses.
 #[test]
 fn k_a_multisig_root_and_its_child_are_checked_at_the_root_record() {
     let alice = make_identity_from_seed(1);
@@ -1553,6 +1580,7 @@ fn k_a_multisig_root_and_its_child_are_checked_at_the_root_record() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let root = make_cap_entity(&root_token);
     let child_token = CapabilityToken {
@@ -1565,6 +1593,7 @@ fn k_a_multisig_root_and_its_child_are_checked_at_the_root_record() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let child = make_cap_entity(&child_token);
     let included = included_btree(vec![
@@ -1579,15 +1608,13 @@ fn k_a_multisig_root_and_its_child_are_checked_at_the_root_record() {
         child.clone(),
     ]);
     let (r, c) = (root.content_hash, child.content_hash);
-    let root_held = move |h: &Hash| *h == r;
-    let only_child = move |h: &Hash| *h == c;
     for leaf in [r, c] {
-        assert!(
-            verify_capability_chain(&leaf, &included, &frame_holding(&alice, &root_held)).is_ok()
-        );
-        let refused =
-            verify_capability_chain(&leaf, &included, &frame_holding(&alice, &only_child))
-                .expect_err("the root's record is not held");
+        let step = verify_capability_chain(&leaf, &included, &frame(&alice)).expect("chain");
+        assert_eq!(step.root(), Some(r), "a child owes its ROOT's record");
+        assert!(step.discharge_record(&records(&alice, &[r])).is_ok());
+        let refused = step
+            .discharge_record(&records(&alice, &[c]))
+            .expect_err("the root's record is not held");
         assert!(
             matches!(refused, ProtocolError::NoIssuanceRecord),
             "{refused:?}"
@@ -1595,95 +1622,9 @@ fn k_a_multisig_root_and_its_child_are_checked_at_the_root_record() {
     }
 }
 
-/// ⛔ **A missing record yields to a marker on ANY link** (-K DRAFT 2 §3.3,
-/// §7 §5.5: *"unless a link of the chain carries a held revocation marker"*),
-/// in both root branches. Each chain is a root and a delegated child; the
-/// root's record is not held. A marker on the child alone, presented at the
-/// child, is `CapabilityRevoked`; at the root (which the child's marker does
-/// not reach) it stays `NoIssuanceRecord`. With the record held the marker is
-/// not this step's business — revocation runs later — so the chain verifies.
-#[test]
-fn k_draft_2_a_missing_record_yields_to_a_marker_on_any_link() {
-    let alice = make_identity_from_seed(1);
-    let carol = make_identity_from_seed(3);
-    let cold = make_identity_from_seed(4);
-    let token = |granter, grantee, parent| CapabilityToken {
-        minted_under: None,
-        grants: ms_grants(),
-        granter,
-        grantee,
-        parent,
-        created_at: 0,
-        expires_at: None,
-        not_before: None,
-        delegation_caveats: None,
-    };
-    // Single-sig root alice → alice, child alice → carol (one frame, so the
-    // child attenuates).
-    let single = make_cap_entity(&token(Granter::Single(alice.hash), alice.hash, None));
-    let single_child = make_cap_entity(&token(
-        Granter::Single(alice.hash),
-        carol.hash,
-        Some(single.content_hash),
-    ));
-    // Multi-sig root {alice, cold} 2-of-2 → alice, child alice → carol.
-    let multi = make_cap_entity(&token(
-        Granter::Multi(MultiGranter {
-            signers: vec![alice.hash, cold.hash],
-            threshold: 2,
-            audience: Some(alice.hash),
-        }),
-        alice.hash,
-        None,
-    ));
-    let multi_child = make_cap_entity(&token(
-        Granter::Single(alice.hash),
-        carol.hash,
-        Some(multi.content_hash),
-    ));
-    let included = included_btree(vec![
-        alice.entity.clone(),
-        carol.entity.clone(),
-        cold.entity.clone(),
-        sign_entity(&alice.keypair, alice.hash, single.content_hash),
-        sign_entity(&alice.keypair, alice.hash, single_child.content_hash),
-        sign_entity(&alice.keypair, alice.hash, multi.content_hash),
-        sign_entity(&cold.keypair, cold.hash, multi.content_hash),
-        sign_entity(&alice.keypair, alice.hash, multi_child.content_hash),
-        single.clone(),
-        single_child.clone(),
-        multi.clone(),
-        multi_child.clone(),
-    ]);
-    for (root, child) in [(&single, &single_child), (&multi, &multi_child)] {
-        let (r, c) = (root.content_hash, child.content_hash);
-        let no_record = |_: &Hash| false;
-        let root_held = move |h: &Hash| *h == r;
-        let child_marked = move |h: &Hash| *h == c;
-        let frame = |held| frame_marking(&alice, held, &child_marked);
-        let at_child = verify_capability_chain(&c, &included, &frame(&no_record))
-            .expect_err("no record: refused");
-        assert!(
-            matches!(at_child, ProtocolError::CapabilityRevoked),
-            "a marker on the leaf answers for the unrecorded root: {at_child:?}"
-        );
-        assert_eq!(at_child.wire_status_code(), 403);
-        assert_eq!(at_child.wire_error_code_or_default(), "capability_revoked");
-        let at_root = verify_capability_chain(&r, &included, &frame(&no_record))
-            .expect_err("no record: refused");
-        assert!(
-            matches!(at_root, ProtocolError::NoIssuanceRecord),
-            "the child's marker is not on the root's chain: {at_root:?}"
-        );
-        assert!(
-            verify_capability_chain(&c, &included, &frame(&root_held)).is_ok(),
-            "with the record held, the marker is revocation's step, not root trust's"
-        );
-    }
-}
-
-/// **The presented-authority arm verifies in ANOTHER peer's frame and reads no
-/// record** (-K §3.2, `Issuance::TheFramePeers`): the record is the target's.
+/// **The presented-authority arm verifies in ANOTHER peer's frame and owes no
+/// record here** (-K §3.2, `Issuance::TheFramePeers`): the record is the
+/// target's, so the step names no root and reads nothing.
 #[test]
 fn k_the_frame_peers_record_is_not_read_here() {
     let alice = make_identity_from_seed(1);
@@ -1698,6 +1639,7 @@ fn k_the_frame_peers_record_is_not_read_here() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let cap = make_cap_entity(&token);
     let sig = sign_entity(&alice.keypair, alice.hash, cap.content_hash);
@@ -1707,5 +1649,11 @@ fn k_the_frame_peers_record_is_not_read_here() {
         alice.hash,
         entity_protocol::Issuance::TheFramePeers,
     );
-    assert!(verify_capability_chain(&cap.content_hash, &included, &frame).is_ok());
+    let step = verify_capability_chain(&cap.content_hash, &included, &frame).expect("chain");
+    assert_eq!(
+        step.root(),
+        None,
+        "no record is owed in another peer's frame"
+    );
+    assert!(step.discharge_record(&records(&alice, &[])).is_ok());
 }

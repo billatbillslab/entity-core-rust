@@ -573,6 +573,8 @@ async fn write_handler_grant(
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        // -K §3.6: a runtime mint draws its own nonce (Amendments 2–4).
+        nonce: Some(entity_capability::Nonce::fresh()),
     };
 
     let cap_entity = cap_token.to_entity().map_err(|e| e.to_string())?;

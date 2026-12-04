@@ -446,6 +446,10 @@ fn system_protocol_error() -> TypeDefinition {
         // presence — which is the whole reason they are two fields and not one.
         .field("now", opt("primitive/uint"))
         .field("bound", opt("primitive/uint"))
+        // EXTENSION-TREE §3.8 R3 / Appendix A — `502 incomplete_walk`'s cut
+        // point: the child that did not resolve and the node that declared it.
+        .field("missing_hash", opt("system/hash"))
+        .field("declared_by", opt("system/hash"))
         .build()
 }
 
@@ -525,6 +529,13 @@ fn system_capability_token() -> TypeDefinition {
             "delegation_caveats",
             opt("system/capability/delegation-caveats"),
         )
+        // ⛔ **-K §3.6's `nonce`** (post-`0.8.3.33` -K Amendments 2–4): 16
+        // random bytes on every token a peer mints at runtime, chosen by the
+        // minter, read by no one. Between `delegation_caveats` and
+        // `resource_limits` because that is go's order (reflected struct, then
+        // `AddField("resource_limits")`), and this descriptor's hash is
+        // order-sensitive.
+        .field("nonce", opt("primitive/bytes"))
         .field("resource_limits", opt("system/resource-limits"))
         .build()
 }
@@ -1234,6 +1245,9 @@ fn system_tree_diff_request() -> TypeDefinition {
     TypeDefBuilder::new("system/tree/diff-request")
         .field("base", t("system/hash"))
         .field("target", t("system/hash"))
+        // A-67 DRAFT 3 §12.3 / Amendment 1 §13.1: the anchor — a snapshot not
+        // supplied is admitted only as this prefix's current snapshot.
+        .field("prefix", opt("system/tree/path"))
         .build()
 }
 
@@ -1267,7 +1281,8 @@ fn system_tree_merge_request() -> TypeDefinition {
 
 fn system_tree_merge_conflict() -> TypeDefinition {
     TypeDefBuilder::new("system/tree/merge-result/conflict")
-        .field("existing_hash", t("system/hash"))
+        // A-67 DRAFT 3 §3: absent to a caller that may not `get` the path.
+        .field("existing_hash", opt("system/hash"))
         .field("incoming_hash", t("system/hash"))
         .field("resolution", t("primitive/string"))
         .build()
@@ -1638,6 +1653,17 @@ fn system_subscription() -> TypeDefinition {
         // EXTENSION-SUBSCRIPTION §2.1 (v3.12+) — persisted opt-in flag; engine
         // reads it at delivery to bundle the changed entity. Default false.
         .field("include_payload", opt("primitive/bool"))
+        // A-67 DRAFT 3 Amendment 2 §14.1 — the capability the subscriber
+        // presented; a loading engine re-decides the record from it and arms
+        // nothing without it. Optional on the wire (a record written before
+        // the member); `subscribe` writes it whenever it serves a principal.
+        .field("subscriber_capability", opt("system/hash"))
+        // A-67 DRAFT 3 Amendment 2 §14.1 — the verdict `subscribe` reached
+        // over the pattern: `hashes` or `event` (no `paths`, G-20d-3). A
+        // loading engine re-derives it and arms the narrower, and arms nothing
+        // without it. Optional on the wire (a record written before the
+        // member); `subscribe` always writes it.
+        .field("disclosure", opt("primitive/string"))
         .build()
 }
 
@@ -1695,11 +1721,24 @@ fn system_inbox_delivery() -> TypeDefinition {
         .build()
 }
 
+/// `EXTENSION-INBOX` §2.4 — a carried request, signed by its EXECUTE's
+/// `author`.
+fn system_inbox_carried() -> TypeDefinition {
+    TypeDefBuilder::new(crate::TYPE_INBOX_CARRIED)
+        .field("audience", t("system/peer-id"))
+        .field("expires_at", t("primitive/uint"))
+        .field("request", t("system/hash"))
+        .build()
+}
+
 fn system_subscription_notification() -> TypeDefinition {
     TypeDefBuilder::new(crate::TYPE_SUBSCRIPTION_NOTIFICATION)
         .field("subscription_id", t("primitive/string"))
         .field("event", t("primitive/string"))
-        .field("uri", t("system/tree/path"))
+        // A-67 DRAFT 3 Amendment 2 §14.1 (G-20d-3): *"`uri` becomes
+        // optional"* — absent, with both hashes, at the `event` disclosure
+        // level (a subscriber with no tree `get` over the pattern).
+        .field("uri", opt("system/tree/path"))
         .field("hash", opt("system/hash"))
         .field("previous_hash", opt("system/hash"))
         .build()
@@ -2021,6 +2060,19 @@ fn system_revision_pull_params() -> TypeDefinition {
         .field("remote", opt("primitive/string"))
         .field("strategy", opt("primitive/string"))
         .field("deletion_resolution", opt("primitive/string"))
+        .build()
+}
+
+/// `system/revision/ancestor-params` (EXTENSION-REVISION §4.4.10), with the
+/// `prefix` A-67 DRAFT 3 §12.2 (G-20a-3) makes REQUIRED and Amendment 1 §13.1
+/// keeps: it names the history both versions are admitted in (core -L
+/// Amendment 1: *"the path is the one the operation names; the peer never
+/// searches for one"*). An inadmissible version is `404 version_not_found`.
+fn system_revision_ancestor_params() -> TypeDefinition {
+    TypeDefBuilder::new("system/revision/ancestor-params")
+        .field("prefix", t("system/tree/path"))
+        .field("version_a", t("system/hash"))
+        .field("version_b", t("system/hash"))
         .build()
 }
 
@@ -3091,6 +3143,7 @@ pub fn all_core_types() -> Vec<TypeDefinition> {
         system_config_subscription(),
         // Inbox extension
         system_inbox_delivery(),
+        system_inbox_carried(),
         system_subscription_notification(),
         // Continuation extension
         system_continuation(),
@@ -3126,6 +3179,7 @@ pub fn all_core_types() -> Vec<TypeDefinition> {
         system_revision_merge_params(),
         system_revision_merge_result(),
         system_revision_pull_params(),
+        system_revision_ancestor_params(),
         system_revision_checkout_result(),
         system_revision_cherry_pick_result(),
         system_revision_revert_result(),
@@ -4014,6 +4068,10 @@ fn system_peer_inbox_relay() -> TypeDefinition {
     TypeDefBuilder::new("system/peer/inbox-relay")
         .field("relays", arr(t("system/peer/inbox-relay-entry")))
         .field("expires_at", opt("primitive/uint"))
+        // RELAY v1.6 §3.5: where a terminal relay delivers a carried request,
+        // and the furthest ahead its `expires_at` may lie.
+        .field("inbox", opt("primitive/string"))
+        .field("carried_horizon_ms", opt("primitive/uint"))
         .build()
 }
 
@@ -4272,12 +4330,17 @@ mod tests {
         let entity = def.to_entity().expect("descriptor entity");
         assert_eq!(
             entity.content_hash.to_hex(),
-            "00f0f4b7e7d42f80d065d7a1ee568c347717fda592f30864a641605cef24495326",
-            "the `system/capability/token` descriptor hash is frozen at B C-10's field \
-             list — `grants, granter, grantee, parent, minted_under, created_at, \
-             expires_at, not_before, delegation_caveats`, which is go's struct order. A \
-             mismatch is a field added, dropped or reordered; find the cause."
+            "00a2e9d1c469303a0e8feab99971dee3287e1ca3d2b87401702798aa873a4fd960",
+            "the `system/capability/token` descriptor hash is frozen at -K Amendment 2's \
+             field list — `grants, granter, grantee, parent, minted_under, created_at, \
+             expires_at, not_before, delegation_caveats, nonce, resource_limits`, which is \
+             go's order (its reflected struct, then `AddField`). A mismatch is a field \
+             added, dropped or reordered; find the cause."
         );
+        // ⚠ **THE PIN MOVED ON 2026-11-21, AND THE CAUSE IS -K's `nonce`**
+        // (Amendment 2, §3.6). The previous value, at B C-10's list, was
+        // `00f0f4b7e7d42f80d065d7a1ee568c347717fda592f30864a641605cef24495326`.
+        // go measures ours against its own in `type_system_*_match`.
     }
 
     /// EXTENSION-TYPE v1.1 §3.3/§4 — the constraints a spec-defined built-in

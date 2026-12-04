@@ -165,14 +165,7 @@ fn grants() -> Vec<GrantEntry> {
 }
 
 fn frame(id: &Id) -> LocalPeer<'_> {
-    LocalPeer::new(
-        &id.peer_id,
-        id.hash,
-        entity_protocol::Issuance::Records {
-            held: &|_| true,
-            marked: &|_| false,
-        },
-    )
+    LocalPeer::new(&id.peer_id, id.hash, entity_protocol::Issuance::Records)
 }
 
 // ---------------------------------------------------------------------------
@@ -214,6 +207,7 @@ fn a_request_whose_included_carries_decoys_over_its_root_still_authenticates() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let cap = token.to_entity().unwrap();
     let cap_sig = sign(&local.kp, local.hash, cap.content_hash);
@@ -259,6 +253,7 @@ fn decoys_alone_do_not_authenticate_a_request() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let cap = token.to_entity().unwrap();
     let cap_sig = sign(&local.kp, local.hash, cap.content_hash);
@@ -299,6 +294,7 @@ fn a_chain_link_with_decoys_over_it_still_verifies() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let cap = token.to_entity().unwrap();
     let genuine = sign(&local.kp, local.hash, cap.content_hash);
@@ -313,7 +309,7 @@ fn a_chain_link_with_decoys_over_it_still_verifies() {
     let map = included(entries);
     assert_a_decoy_is_seen_first(&map, &genuine, cap.content_hash);
 
-    verify_capability_chain(&cap.content_hash, &map, &frame(&local)).expect(
+    let _chain_step_only = verify_capability_chain(&cap.content_hash, &map, &frame(&local)).expect(
         "F159: any signature over the link by its granter that verifies suffices. The \
          pre-fix lookup was by TARGET ALONE, so a stranger's signature over the link \
          refused the whole chain 403.",
@@ -342,6 +338,7 @@ fn a_chain_link_with_only_decoys_is_capability_denied() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let cap = token.to_entity().unwrap();
     let mut entries = vec![local.entity.clone(), holder.entity.clone(), cap.clone()];
@@ -385,6 +382,7 @@ fn a_constituent_is_not_dropped_from_the_count_by_a_decoy_naming_it() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let cap = token.to_entity().unwrap();
     let sig_alice = sign(&alice.kp, alice.hash, cap.content_hash);
@@ -407,7 +405,7 @@ fn a_constituent_is_not_dropped_from_the_count_by_a_decoy_naming_it() {
     let map = included(entries);
     assert_a_decoy_is_seen_first(&map, &sig_alice, cap.content_hash);
 
-    verify_capability_chain(&cap.content_hash, &map, &frame(&alice)).expect(
+    let _chain_step_only = verify_capability_chain(&cap.content_hash, &map, &frame(&alice)).expect(
         "F159: a planted non-verifying signature naming a constituent must not remove \
          that constituent from M4's count, and must not cost M6 the local peer's own \
          signature",
@@ -440,6 +438,7 @@ fn the_writer_check_is_not_defeated_by_a_decoy_naming_the_writer() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let cap = token.to_entity().unwrap();
     let sig_cold1 = sign(&cold1.kp, cold1.hash, cap.content_hash);

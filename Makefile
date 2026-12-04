@@ -293,7 +293,10 @@ wasm: toolchain
 BROWSER_TEST_CRATES := -p entity-store --features wasm-idb-persist,wasm-persist,testing --test idb_browser --test idb_worker_browser --test opfs_browser
 # The SDK's own browser case (the "saved" barrier, `DESIGN-2026-11-16-b` §7 gate 8):
 # a separate invocation, since `--features` names one package's set.
-BROWSER_TEST_SDK := -p entity-sdk --no-default-features --features wasm-idb-persist,subscription,history --test idb_barrier_browser
+# `query_reload_browser`: a query after an IndexedDB reload answers what it did
+# before (G-20c-2 F-2), so `query` is in the set; and a reload keeps none of the
+# bodies its rebuild read (K-69, `a_reload_does_not_keep_the_bodies_its_rebuild_read`).
+BROWSER_TEST_SDK := -p entity-sdk --no-default-features --features wasm-idb-persist,subscription,history,query --test idb_barrier_browser --test query_reload_browser
 wasm-test-image:
 	podman build $(PODMAN_BUILD_CAPS) --target wasm-test -t $(IMAGE)-wasm-test .
 

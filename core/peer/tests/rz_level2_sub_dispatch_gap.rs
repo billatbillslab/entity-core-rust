@@ -123,6 +123,7 @@ async fn sub_dispatch(
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
 
     let execute_fn = entity_peer::connection::make_execute_fn(

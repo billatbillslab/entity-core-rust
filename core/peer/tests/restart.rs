@@ -83,47 +83,118 @@ async fn sqlite_backend_persists_entity_across_restart() {
 /// `/{peer_id}/system/subscription/*` entities on restart. Without this,
 /// notifications silently drop after restart until subscribers
 /// re-subscribe (the gap that triggered the architecture-team work).
-#[test]
+///
+/// ⛔ **And only from a record the load can RE-DECIDE** (A-67 DRAFT 3
+/// Amendment 2 §14.1): a stored record is input a `tree:put` could have
+/// written, so the peer's boot arms one only when the capability it names is
+/// held, verifies here, is the subscriber's own and grants `subscribe` over
+/// its pattern. Two records are planted through the store: one naming such a
+/// capability (this peer signed it, recorded its issuance, kept its
+/// signature) re-arms; the same record naming none — the shape every record
+/// had before the member, and the shape this row used to plant — does not.
+/// The rows driving each check one at a time are `entity-subscription`'s
+/// `reload_tests`; this one is the peer's real boot road.
+#[tokio::test]
 #[cfg(feature = "subscription")]
-fn subscription_routing_index_rebuilds_from_tree_after_restart() {
+async fn subscription_routing_index_rebuilds_from_tree_after_restart() {
     use entity_subscription::engine::SubscriptionData;
 
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("peer.sqlite");
 
-    // Plant a subscription entity directly under the canonical tree
-    // path (bypassing the subscribe op's deliver-token ceremony, which
-    // we don't need to exercise the rebuild path).
-    let (peer_id, sub_pattern, subscriber, deliver_token) = {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let subscriber_kp = Keypair::from_seed([0x43; 32]);
+    let subscriber_identity = subscriber_kp.peer_entity().unwrap();
+    let subscriber = subscriber_identity.content_hash;
+
+    let peer_id = {
         let peer = build_peer(&db);
         let pid = peer.peer_id().to_string();
+        let local_kp = Keypair::from_seed(TEST_SEED);
+        let local_identity = local_kp.peer_entity().unwrap();
+        let store = peer.content_store().clone();
+        let pipeline = peer.pipeline().clone();
+        store.put(subscriber_identity.clone()).unwrap();
 
-        let subscriber = entity_hash::Hash::compute("system/peer", b"test-subscriber");
+        // The capability `subscribe` would have stored: this peer's root,
+        // granted to the subscriber, granting `subscribe` over every path.
+        let cap = entity_capability::CapabilityToken {
+            minted_under: None,
+            grants: vec![entity_capability::GrantEntry {
+                readable: true,
+                handlers: entity_capability::PathScope::new(vec!["system/subscription".into()]),
+                resources: entity_capability::PathScope::new(vec!["/*/*".into()]),
+                operations: entity_capability::IdScope::new(vec!["subscribe".into()]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            }],
+            granter: entity_capability::Granter::Single(local_identity.content_hash),
+            grantee: subscriber,
+            parent: None,
+            created_at: now_ms - 1_000,
+            expires_at: None,
+            not_before: None,
+            delegation_caveats: None,
+            nonce: None,
+        }
+        .to_entity()
+        .unwrap();
+        let sig = entity_types::SignatureData {
+            target: cap.content_hash,
+            signer: local_identity.content_hash,
+            signature: local_kp.sign(&cap.content_hash.to_bytes()).to_vec(),
+        }
+        .to_entity()
+        .unwrap();
+        entity_handler::record_issuance_async(&pid, &cap, store.as_ref(), pipeline.as_ref())
+            .await
+            .unwrap();
+        let included = [
+            (sig.content_hash, sig.clone()),
+            (local_identity.content_hash, local_identity.clone()),
+        ]
+        .into();
+        entity_handler::keep_chain_async(
+            std::slice::from_ref(&cap),
+            &included,
+            "restart-row",
+            store.as_ref(),
+            pipeline.as_ref(),
+            &entity_store::Retentions::new(),
+        )
+        .await
+        .unwrap();
+
         let deliver_token =
             entity_hash::Hash::compute("system/capability/token", b"test-deliver-token");
-        let pattern = format!("/{}/app/data/*", pid);
-
-        let sub = SubscriptionData {
-            subscription_id: "sub-restart-test".to_string(),
-            pattern: pattern.clone(),
-            events: vec!["created".to_string(), "updated".to_string()],
-            deliver_uri: format!("/{}/system/inbox/restart-test", pid),
-            deliver_operation: "receive".to_string(),
-            subscriber_identity: subscriber,
-            deliver_token,
-            created_at: 1_700_000_000_000,
-            limits: None,
-            include_payload: false,
-        };
-        let entity = entity_subscription::encode_subscription_entity(&sub).unwrap();
-        let hash = peer.content_store().put(entity).unwrap();
-        let path = format!("/{}/system/subscription/sub-restart-test", pid);
-        peer.location_index().set(&path, hash);
-
-        // Peer #1 doesn't have this subscription in the routing index
-        // because we bypassed the subscribe op — that's fine; the test
-        // is whether peer #2 rebuilds it from the tree.
-        (pid, pattern, subscriber, deliver_token)
+        for (id, subscriber_capability) in [
+            ("sub-restart-test", Some(cap.content_hash)),
+            ("sub-restart-bare", None),
+        ] {
+            let sub = SubscriptionData {
+                subscription_id: id.to_string(),
+                pattern: format!("/{}/app/{id}/*", pid),
+                events: vec!["created".to_string(), "updated".to_string()],
+                deliver_uri: format!("/{}/system/inbox/restart-test", pid),
+                deliver_operation: "receive".to_string(),
+                subscriber_identity: subscriber,
+                deliver_token,
+                created_at: 1_700_000_000_000,
+                limits: None,
+                include_payload: false,
+                subscriber_capability,
+                disclosure: Some(entity_subscription::engine::Disclosure::Hashes),
+            };
+            let entity = entity_subscription::encode_subscription_entity(&sub).unwrap();
+            let hash = store.put(entity).unwrap();
+            peer.location_index()
+                .set(&format!("/{}/system/subscription/{id}", pid), hash);
+        }
+        pid
     };
 
     // Peer #2 with the same SQLite file.
@@ -133,20 +204,24 @@ fn subscription_routing_index_rebuilds_from_tree_after_restart() {
     let engine = peer
         .subscription_engine()
         .expect("subscription feature enabled");
-    let renewal = engine.find_renewal(
-        subscriber,
-        &sub_pattern,
-        &format!("/{}/system/inbox/restart-test", peer_id),
-    );
+    let armed = |id: &str| {
+        engine.find_renewal(
+            subscriber,
+            &format!("/{}/app/{id}/*", peer_id),
+            &format!("/{}/system/inbox/restart-test", peer_id),
+        )
+    };
     assert_eq!(
-        renewal.as_deref(),
+        armed("sub-restart-test").as_deref(),
         Some("sub-restart-test"),
         "subscription MUST be in routing index after restart"
     );
-
-    // deliver_token is part of the rebuilt SubscriptionData — verify
-    // the full struct survived the encode/decode roundtrip.
-    let _ = deliver_token; // explicit lifetime for clarity in the test
+    assert_eq!(
+        armed("sub-restart-bare"),
+        None,
+        "a record naming no subscriber_capability was re-armed at boot — a \
+         stored record is not authority (A-67 §14.1)"
+    );
 }
 
 /// EXTENSION-ATTESTATION §5.7: "Implementations MUST guarantee that

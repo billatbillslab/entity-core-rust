@@ -13,6 +13,44 @@ passage, what is unclear, and the interim implementation choice (if any).
 
 ---
 
+## INBOX §3.2a / RELAY §3.1.1, §3.5 — carried admission's five unstated choices
+
+> **OPEN, interim choices built 2026-11-21 (`R-RELAY-TERM-1`, G-20i-2). Every one is
+> `entity-core-go`'s choice as of 2026-11-21 (`ext/inbox/carried.go`, `ext/relay/relay.go`),
+> so the two seats agree; none is the text's.** Not yet routed.
+
+Carried admission is built (`extensions/inbox/src/carried.rs`, `core/peer/src/carried_admission.rs`)
+and the v1.6 terminal hop with it (`core/peer/src/relay_forwarder.rs::deliver_carried`). Five
+places where §3.2a or §3.5 leaves a degree of freedom a sibling can pick differently:
+
+1. **The code for an unsigned wrapper.** §9.1: *"a carried entity signed by anyone but the author →
+   refused"* — no pair. **Interim: `401 authentication_failed`** (§5.2's signature-step code,
+   defined in §3.3), for the wrapper and for the carried EXECUTE alike, and for an EXECUTE with
+   no `author` (there is nobody whose signature to find).
+2. **The depositor's success answer.** §3.2a says what steps 1–4 refuse and that step 5's
+   response goes to `deliver_to`, never what the `receive` itself answers when admission
+   succeeds. **Interim: `202` with `system/inbox/receive-result {admitted: true}`** — §7.1's
+   async acknowledgement. go's validator accepts any status here and asserts the binding.
+3. **The carried horizon of a peer that publishes no inbox-relay declaration.** §3.2a: *"declared
+   in the inbox-relay declaration (§3.5)"*; this tree publishes none. **Interim: one hour
+   (`DEFAULT_CARRIED_HORIZON_MS = 3_600_000`), go's value**, settable on the handler. The peer's
+   own declaration is not read for it yet.
+4. **A terminal hop whose destination declares no `inbox`.** §3.5: *"absent/null = this peer
+   accepts no relayed requests"* — read literally, the relay has nowhere to deliver and should
+   refuse or fall back. **Interim: the inner envelope's bytes are delivered raw on the relay's
+   session, as before**, which core §4.2a admits on the request's own signature (a carried
+   request with its own `expires_at`). go keeps the same fallback, citing a RELAY Part II draft
+   that makes raw the only path; until that folds, both roads stay.
+5. **A peer-relative `inbox`.** §3.5 types it `<path | null>` without saying whose namespace a
+   relative one is in. **Interim: the destination's** — `/{destination}/{inbox}`; an absolute one
+   is used as written.
+
+Also recorded, not ambiguous: §3.5's *"grants that relay, by its own policy entry,
+`system/inbox:receive` on exactly the declared inbox path"* is the **operator's** policy entry
+here — declaring a relay does not mint the grant.
+
+---
+
 ## CORE §6.5 / §1.4 — does `entity://{peer}/x` carry an empty segment at resource admission?
 
 > **OPEN, routed 2026-10-18 (go `G-18-1`). Interim choice: the scheme is stripped before the
@@ -3283,7 +3321,14 @@ passes to `:poll`. Confirm Go returns the same (namespace, not the full
 > relay's delivery, and two live-TCP relay tests went red naming nothing about
 > relays.
 >
-> **Owed, and NOT built:** `EXTENSION-INBOX` §3.2a carried admission (absent from
+> ⭐ **BUILT 2026-11-21** — carried admission (`extensions/inbox/src/carried.rs`,
+> `core/peer/src/carried_admission.rs`) and the terminal hop that authors a
+> `system/inbox:receive` at a declared inbox (`relay_forwarder.rs::deliver_carried`);
+> the two relay rows below are right side up again, and the interim choices are the
+> *carried admission's five unstated choices* entry at the top of this file. The rest
+> of this blockquote is the record of the gap as it stood.
+>
+> **Owed, and NOT built (as of 2026-10-15):** `EXTENSION-INBOX` §3.2a carried admission (absent from
 > `extensions/inbox` entirely), then a terminal hop that authors a
 > `system/inbox:receive` carrying `envelope_inner`. Until then this peer **routes**
 > relayed requests and **cannot complete a terminal delivery to a conformant
@@ -7543,3 +7588,247 @@ values are materialized wherever the error is written (§2.4 is code-only), so t
 **Interim choice.** The value a refused `system/tree:put` dispatch evaluates to here: `invalid_expression`, with the
 refusal's wire code and message in `message` (`tree_effects::answered` → `unwrap_handler_result`). We don't mint an
 undefined code. `permission_denied` would claim a capability failure that didn't happen.
+
+## `A-L21-1` — does a `get` leaf the principal MAY read, but the namespace does not bind, reach the substitute chain?
+
+**Spec:** core `-L` L1–L3 and Amendment 4 (*"a local-miss path, a substitute chain … is **not** reached for a hash the
+principal may neither supply nor read"*); A-67 DRAFT 3 §3's CONTENT §6.2 row (*"a hash not bound under the namespace
+is `missing`, exactly as an unheld one"*); `EXTENSION-CONTENT` §6.2's miss-hook (CONTENT v3.7 amendment 4).
+**Status:** found 2026-11-21 building `system/content:get`'s per-leaf admission; not yet routed.
+
+**Ambiguity.** *Readable* is *"bound at a path the operation names **and** `get` of that path passes"*. A leaf that
+passes the caller's check but is not bound is not readable by that definition, which reads as *no chain*. But an
+unbound hash is also exactly *"a hash the peer does not hold"*, and L2 requires the refused answer to match the
+not-held one at the same step, which reads as *chain, as before*. go (`6d2957be`, `c8dc206c`) checks the binding
+first and offers every unbound hash to the chain, even one whose leaf the caller's grant excludes. That makes the
+third-party traffic depend on whether the excluded leaf is bound, so a source can see what the namespace binds.
+
+**Interim choice.** The caller's leaf check runs **first**, from the grant alone, before the index or the store is read.
+A refused leaf never reaches the chain, whether or not it is bound. A leaf the caller may `get` that is unbound is
+answered as an unheld one is, so it is still offered to the miss-hook. We never read the store for it. Today the
+difference from go only shows at the hook seam. No peer binary installs the hook: `with_miss_resolver` has no caller
+outside tests. And `ChainConsultHook` refuses a consult with no claimed source before it sends anything
+(`NoClaimedSource`, Ruling 4), which is all `get` ever passes.
+
+## `A-M-1` — -M DRAFT 2's `after_peer("/*")` is `""`, which leaves one overlap `false`
+
+**Spec:** `entity-core-protocol` `PROPOSAL-POST-0.8.3.33-M-A-PEER-WILDCARD-OVERLAPS-THE-PEER-IT-STANDS-FOR` DRAFT 2
+§4 (`after_peer`: *"A path of one segment has nothing after it: `""`"*; M2: *"MAY answer true more often than this
+function does, and MUST NOT answer false more often"*); core §5.4 `matches_pattern` (a trailing `/*` is a subtree
+prefix with its `/`, so `/*` takes every absolute path).
+**Status:** found 2026-11-21 building -M DRAFT 2 (G-20c-4); not yet routed.
+
+**Ambiguity.** `/*` is the one-segment pattern that is a subtree, so what follows its first segment is anything,
+not nothing. As written, `patterns_overlap("/*", "/*/secret/*")` takes the peer-wildcard arm, recurses on
+`("", "secret/*")`, M3 sends the concrete `""` to `matches_pattern("", "secret/*")`, and the answer is **`false`**.
+So a grant of include `/*`, exclude `/*/secret/*` admits the pattern target `/*` over the excluded subtree — -M's
+hole, one spelling along. go's `afterPeer` (`0024fb8b`) is the text and has it too (read, not run).
+
+**Interim choice.** `after_peer("/*")` is `*`. That can only turn a `false` into a `true`, which M2 permits, so it
+needs no ruling to be conformant; it is filed so the text can say it. Row
+`m_rust_1_a_universal_target_overlaps_a_peer_wildcard_exclude` (`core/capability/tests/m_rows.rs`), with a control.
+
+## `A-L1-1`: "the current snapshot of `prefix`" for a caller whose `get` is narrower than the prefix
+
+**Spec:** A-67 DRAFT 3 Amendment 1 §13.1, the TREE §4.2 `diff` row (*"admitted by supplied, or as the current
+snapshot of a `prefix` the principal may `get` under"*) and the `merge` `source` row that copies it; Amendment 2
+§14.1, the merge interior-node row (*"the caller-filtered current trie is the trie **as stored** at that prefix. A
+re-rooted filtered trie has different hashes and admits nothing"*); core -L Amendment 3 item 6 (*readable is per
+path*).
+**Status:** found 2026-11-21 building the TREE half of -L's first pass; not yet routed.
+
+**Ambiguity.** Under a capability whose `get` excludes part of the prefix, two snapshots of the prefix exist: the
+one stored (or tracked), over every binding, and the one `tree:snapshot` answers this caller, re-rooted over what it
+may read. §13.1 does not say which is "current". §14.1 says, for the merge target's omitted nodes, that the trie is
+the one "as stored". Read literally for `diff`, "as stored" would admit a root that commits to bindings the caller
+cannot read, and a diff of it lists them. That is the leak `tree_diff_leaked_root` measures.
+
+**Interim choice.** One reading for both roles: the trie over the bindings the caller may `get`, which is what this
+caller's `tree:snapshot` of the prefix answers now, built in memory and never persisted (`Anchor`,
+`TreeHandler::load_anchor`). When the caller reads the whole prefix, it is the stored trie, since the HAMT is
+canonical. When it does not, the trie is re-rooted. Its nodes then differ from the stored ones, so an envelope
+that omits stored nodes is `502 incomplete_walk`. That matches §14.1's "admits nothing" in effect, and the
+disclosure never widens. go builds the same thing (`callerCurrentTrie`).
+
+## `A-L1-2`: a SUPPLIED snapshot of the wrong type
+
+**Spec:** A-67 DRAFT 3 §13.1 (`diff`, `merge` `source`: *supplied* or the anchor, otherwise `404
+snapshot_not_found`); our B-5 rule (a hash named as a snapshot resolves to `system/tree/snapshot` or is refused
+`400 invalid_params`).
+**Status:** found 2026-11-21; not routed (low stakes).
+
+**Ambiguity.** A request may carry, under the named hash, an entity that is not a snapshot. The A-67 rows do not say
+whether that entity counts as *supplied* (and then fails B-5 with `400`) or is not a snapshot supplied (and then
+answers `404`). go takes the second reading.
+
+**Interim choice.** `400 invalid_params` (B-5). The bytes are the caller's own, so the answer tells it nothing about
+what the peer holds. A non-snapshot that is *held and not supplied* never reaches B-5 and gets the `404`, so no
+oracle exists in either reading. Recorded because two peers can answer the same request with different codes.
+
+## `A-S21-1` — `subscribe` that serves no principal has no `subscriber_capability` to store
+
+**Spec:** `PROPOSAL-A-BINDING-ADMITS-ONLY-WHAT-ITS-CALLER-SUPPLIED-OR-COULD-ALREADY-READ` DRAFT 3 Amendment 2 §14.1
+(*"At load the engine re-decides from the stored capability `[MUST]` … A record failing any of these arms nothing.
+The stored member is named `subscriber_capability`"*); `-C` Amendment 1 (an act is the peer's own only by its
+origin).
+**Status:** found 2026-11-21 building §14.1's load re-decision; not yet routed.
+
+**Ambiguity.** §14.1 says what a loading engine does with a record that names no capability (arms nothing), but not
+what `subscribe` does when the dispatch serves no principal (a peer-root or own-behalf in-process dispatch, which
+carries no capability at all). go answers `500 internal_error` (*"no caller capability in the request context"*) and
+creates nothing.
+
+**Interim choice.** Accept, and store no `subscriber_capability`: the subscription is live until the next start and
+is never re-armed after it (logged at subscribe and at load). The wire and the SDK's local road (its owner self-cap
+as the standing principal) serve a principal and re-arm. ⚠ **NETWORK's lifecycle subscribe does not**: it is a
+local `DispatchCeiling::PeerRoot` dispatch with no capability (`network_link.rs::self_execute`), so its two status
+subscriptions are live until the next start and re-armed only when `system/network` establishes the relationship
+again. Refusing would match go, and would refuse NETWORK's establish outright; presenting the network handler's
+grant as the standing principal would re-arm them, and is a change to that dispatch's authority left for its own
+decision.
+
+## `A-K-N1` — which mints are "configured authority the peer re-issues at every start" (-K §3.4, Amendment 3)
+
+**Passage.** -K §3.4: *"every token the peer mints at runtime, a root or a child it delegates itself,
+carries a `nonce` … `[MUST]`"*; *"Configured authority that the peer re-issues at every start (§6.9a's
+seed policy; the handlers it installs itself) MAY omit the nonce."*
+
+**Ambiguity.** Whether a mint the peer makes at start but REUSES when unchanged (the SDK's owner
+self-cap, re-minted at its stored `created_at` so its hash is stable across builds) is configured
+authority, and whether the peer's own `register` of a handler at runtime is *"the handlers it installs
+itself"*.
+
+**Interim choice.** Omit the nonce only where the mint is re-derived from configuration at each start:
+`create_handler_grant` (go exempts the same) and the SDK owner self-cap. Draw it everywhere else,
+including the peer's own `register` and the SDK's handler self-grant — a MAY to omit is never a MUST
+to omit, so drawing is conformant either way. Gate: `mint_site_authority.rs`'s `NONCE_EXEMPT`.
+
+## `A-S21-2` — the disclosure level of a `subscribe` that serves no principal, and a record that names none
+
+**Spec:** `PROPOSAL-A-BINDING-ADMITS-ONLY-WHAT-ITS-CALLER-SUPPLIED-OR-COULD-ALREADY-READ` DRAFT 3 Amendment 2 §14.1
+(*"two levels: `hashes` (the subscriber's capability covers `get` over the pattern) or `event`"*; *"Disclosure is
+re-derived under the declared `max_scope`, and the narrower of stored and re-derived is armed"*); Amendment 1 §13.1
+(*"A loading engine reads both, and arms no subscription without them"*).
+**Status:** found 2026-11-21 building G-20d-3 (arch `ROUTING-2026-11-21-r` §2); not yet routed.
+
+**Ambiguity.** (1) The level is decided from *"the subscriber's capability"*. A dispatch that serves no principal
+(`A-S21-1`) has none, and the text does not say which level it gets. (2) §14.1 sharpens §13.1's load row and drops
+its *"arms no subscription without them"* sentence, so it no longer says what a record with no stored `disclosure`
+does. Such a record was written by an earlier build, or planted. (3) The member's encoding: go writes `disclosure`
+`omitempty` and also accepts a third value, `paths`, which §14.1 withdraws.
+
+**Interim choice.** (1) `event`, because the check fails closed exactly as `include_payload`'s does (`A-S21-1`'s
+NETWORK lifecycle subscriptions are therefore `event`; their continuations read nothing from the notification
+(`result_field` null), so the trigger is unchanged). (2) Not armed. §13.1's sentence is read as still standing,
+which is go's reading. (3) Always written by `subscribe`, as the text string `hashes` or `event`. On read, any
+other value, `paths` included, counts as no verdict and is not armed. A record carrying `include_payload` at
+`event` bundles no body.
+
+## `A-LR-1` — are a history's remote-tracking references anchors of admission?
+
+**Spec:** core `-L` Amendment 2 item 2 (*"reachability starts at every reference the history keeps"*), Amendment 3
+item 1 and Amendment 5 item 1; A-67 DRAFT 3 §12.2 (G-20a-4, *"its head, its branches, its tags, and its
+remote-tracking references"*), §13.1 and §14.1 (client-mode `fetch` writes `remotes/{peer_id}` only after every
+reachable version's trie is admitted). go `ROUTING-2026-11-20-c-…` §4 held the remote-tracking arm; go's current
+`admitVersion` (`ext/revision/admit.go`, `versionAnchors`) includes `remotes/*`.
+**Status:** found 2026-11-21 building the REVISION half of -L's first pass; not yet routed.
+
+**Ambiguity.** The text makes `remotes/*` an anchor because its writers admit what it reaches. Here the only writer
+is `push`, which writes the local head (already an anchor); there is no client-mode `fetch`, and `pull` writes no
+reference. A `remotes/*` binding is otherwise reachable only by a direct `put`, the administrative road (Amendment
+3 item 3).
+
+**Interim choice.** Head, `branches/*` and `tags/*` only (`RevisionHandler::version_anchors`). Fails closed: a
+version kept only under `remotes/*` is answered as not held. Revisit when client-mode `fetch` (H-12's frontier
+round) lands here.
+
+## `A-LR-2` — a history read by a handler's own sub-dispatch, serving no principal
+
+**Spec:** core `-L` §3 (*"A peer's own act, exercising no principal's authority (row 2 above), is not judged by
+it"*) against `-C` Amendment 1 (*"an act is the peer's own only by its origin … A null capability on any other
+dispatch is DENY"*) and KEPT §3f.5 (H-13); `-L` Amendment 5 item 2.
+**Status:** found 2026-11-21; not yet routed.
+
+**Ambiguity.** `pull` reaches `fetch`/`fetch-entities` through `execute_fn` with no capability presented, so when
+the remote is this peer the child is an own-behalf (row 2) dispatch, not marked as the peer's own act. `-L` §3
+calls row 2 unjudged; `-C` Amendment 1 calls a null capability DENY. REVISION's own grant (`internal_scope`) holds
+no tree `get`, so `check_own_behalf_path` would deny it too.
+
+**Interim choice.** DENY (`admit::Reader::Nobody` reads nothing): such a `fetch` is `403 capability_denied` and the
+pull answers `502 remote_fetch_failed` naming it. Taking `-L` §3 literally would let a principal holding only `pull`
+read any prefix's history through a pull from this peer (a confused deputy). The SDK row that pulled from itself
+is re-taken to assert this (`pull_through_the_sdk_reaches_the_handler_and_fetch_params_cannot`).
+
+## `A-LR-3` — whose capability `pull`'s outbound `fetch` presents
+
+**Spec:** A-67 DRAFT 3 §4, the *"REVISION §4.4.6 `fetch`, `remote_prefix`"* row: *"the principal's (core §6.8 row
+1), never the peer's session capability"*.
+**Status:** found 2026-11-21; not built, not routed.
+
+**Ambiguity.** Our `pull` dispatches `fetch` and `fetch-entities` with `ExecuteOptions::default()`, so the remote
+judges the peer's session credential, not the principal's. Presenting the principal's capability at a remote needs
+that remote to verify a chain this peer issued, which no text or test drives yet.
+
+**Interim choice.** Unchanged (the session credential). Locally the gap is closed by `A-LR-2`'s DENY; cross-peer it
+is the remote's grant to this peer that bounds what it serves. Owed with H-12's client-mode `fetch`.
+
+## `A-LR-4` — what a partial reader is served below a withheld node
+
+**Spec:** A-67 DRAFT 3 Amendment 2 §14.1, the mixed-node row (*"a trie node is served only to a principal who may
+read every binding beneath it; otherwise it answers as not held"*), and G-20d-8 (*"judged after the readable
+filter"*).
+**Status:** found 2026-11-21; not routed (no wire row distinguishes the two).
+
+**Ambiguity.** Whether the nodes and readable leaves *below* a withheld node are still served. go filters node by
+node and serves them; nothing can walk to them without the withheld parent.
+
+**Interim choice.** At `fetch-diff` everything a withheld node reaches is withheld with it (the withheld set joins
+the collector's `skip`, so the refusing collector neither carries nor demands it). At `fetch-entities` and `fetch`
+the judgement is per hash, as go's. Both answer what is withheld as not held, byte-identically.
+
+## `A-LR-5` — per-path readability of `diff` and of the version listings
+
+**Spec:** core `-L` Amendment 3 item 6 (*"readable is per path"* for operations that answer per path at the holder:
+`log`, `diff`); go `-21-b` G-21b-9 (whether `branch`/`tag` `list` and `status`, which disclose version hashes, need
+the Amendment 5 item 2 gate).
+**Status:** found 2026-11-21; not built, open at go too (G-21b-9).
+
+**Interim choice.** `diff`'s versions are admitted (history readable at the prefix), but its listing is not
+filtered per path. `status`, `branch list` and `tag list` are not gated. Same as go.
+
+## `A-LC-1` — what *readable* means for a request-named closure's environment and bindings
+
+**Spec:** A-67 DRAFT 3 §12.3, the *"COMPUTE §2.3 `compute/scope`, N4"* row, and Amendment 2 §14.1 (*"an unheld or
+inadmissible environment is `scope_unreachable` … N4 holds within one evaluation only"*); core `-L` Amendment 5 item
+4 (*"structure" admits only hops guaranteed when written*); arch `-21-r` §7 SA-PY-134.
+**Status:** found 2026-11-21; built, not routed.
+
+**Ambiguity.** Neither text names the anchor for *readable* inside an evaluation. COMPUTE's own access model
+(`resolve`, §4.2) admits a non-compute entity only from the installed sealed set, but still reads **any
+compute-typed entity** from the store (tier 1), and A-67 §13.2 moved that to the placeholder. So a request-named
+environment (a `compute/scope`, compute-typed) that is held is admitted, and a `kind:"entity"` binding that is a held
+`compute/closure` is admitted. Only a non-compute binding, or an environment or binding not held, is refused.
+
+**Interim choice.** go's (`216c7f11`, `admitScopeEntity`): *supplied* (in `included`, under the hash the peer
+computes), else `resolve` with no `included`. Nothing else. `content_store_access` (④) does not exist here, so no
+whole-store arm admits. The tier-1 residue closes with the placeholder's `resolve` row, not here. A closure an
+earlier evaluation stored (a `result_path`, a `store`) and a reactive re-evaluation applies is now
+`scope_unreachable` for a non-compute binding outside the sealed set: §14.1 says so, and no row of ours relied on it.
+
+## `A-LN-1` — whether install's *carried only* binds the peer's own act
+
+**Spec:** A-67 DRAFT 2 §4, the *"CONTINUATION §1.1, §3.2 step 4"* row (*"a capability not carried is not
+presented"*); core §6.5; `-L` L5. Against `-L` §3: *"A peer's own act, exercising no principal's authority (row 2
+above), is not judged by it."*
+**Status:** found 2026-11-21; built, not routed.
+
+**Ambiguity.** Whether a peer-root install (the owner's SDK handle, §6.8 row 3) may still name its
+`dispatch_capability` by a hash the store holds. go's `resolveCap` is unconditional.
+
+**Interim choice.** Unconditional, as go and as the A-67 row reads (§6.5 is not a principal rule). The owner's SDK
+carries instead: `ContinuationOps::install` reads the body's named capability from the peer's own store and sends
+it in `included` (`PeerContext::execute_carrying`), and `follow`'s two installs carry the owner capability and the
+minted cross-peer one. Step 4 answers `404 dispatch_capability_not_found` before `403 missing_author`, which
+CONTINUATION's pseudocode does not order (it has no `missing_author`). Not built either way: the chain walk's parent
+links and granter identities still fall back to the store (A-67 §13.2's placeholder), and `advance` still wields what
+the entry at the path names (verified at use by `stored_capability_verifies`).

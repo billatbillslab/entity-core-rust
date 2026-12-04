@@ -5,6 +5,9 @@
 
 use std::sync::Arc;
 
+mod carried;
+pub use carried::DEFAULT_CARRIED_HORIZON_MS;
+
 use async_trait::async_trait;
 use entity_entity::Entity;
 
@@ -36,6 +39,9 @@ pub struct InboxHandler {
     qualified_pattern: String,
     /// Needed by the §3.3/§5.2 subject derivation.
     local_peer_id: String,
+    /// How far ahead of now a carried request's `expires_at` may lie
+    /// (`EXTENSION-INBOX` §3.2a step 2; [`DEFAULT_CARRIED_HORIZON_MS`]).
+    carried_horizon_ms: u64,
 }
 
 impl InboxHandler {
@@ -51,7 +57,17 @@ impl InboxHandler {
             location_index,
             qualified_pattern,
             local_peer_id,
+            carried_horizon_ms: DEFAULT_CARRIED_HORIZON_MS,
         }
+    }
+
+    /// The carried horizon this inbox applies (`EXTENSION-INBOX` §3.2a step
+    /// 2): a carried request whose `expires_at` lies further ahead than this is
+    /// `400 invalid_request`. It also bounds how long admission records are
+    /// kept.
+    pub fn with_carried_horizon_ms(mut self, ms: u64) -> Self {
+        self.carried_horizon_ms = ms;
+        self
     }
 
     /// ⭐ Bind through the awaited write pipeline (PLAN-2026-11-18-a step 4):
@@ -167,6 +183,14 @@ impl InboxHandler {
             params_type = %ctx.params.entity_type,
             "inbox receive"
         );
+
+        // ⛔ **A carried request is EXECUTED by carried admission, never filed**
+        // (`EXTENSION-INBOX` §3.1, §3.2a `[MUST]`). This was the mailbox
+        // below: a deposited `system/inbox/carried` answered `200` and never
+        // ran (`R-RELAY-TERM-1`).
+        if carried::is_carried(&ctx.params) {
+            return carried::admit(self, ctx).await;
+        }
 
         // Params entity is pre-extracted by the dispatch layer
         let params_entity = ctx.params.clone();
@@ -567,6 +591,7 @@ mod tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
+            admit_carried: None,
         }
     }
 

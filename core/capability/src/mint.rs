@@ -129,6 +129,8 @@ pub fn mint_reattenuated(
         expires_at,
         not_before: None,
         delegation_caveats: None,
+        // -K §3.6: a runtime mint draws its own nonce (Amendments 2–4).
+        nonce: Some(crate::Nonce::fresh()),
     };
 
     let cap_entity = token
@@ -185,9 +187,82 @@ mod tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         let _ = b_keypair; // root signature not needed for these structural tests
         token.to_entity().unwrap()
+    }
+
+    /// ⛔ **-K §3.4: two mints with EQUAL FIELDS are two tokens** (Amendments
+    /// 2–4: *"every token the peer mints at runtime, a root or a child it
+    /// delegates itself, carries a `nonce`"*). Same signer, parent, grants and
+    /// `created_at`: without the nonce these were one token with one record and
+    /// one marker, so a drop or a revocation meant for one ended both, and a
+    /// re-mint after a restart reproduced a revoked one.
+    #[test]
+    fn k_two_mints_with_equal_fields_are_two_tokens() {
+        let b_kp = Keypair::generate();
+        let inst_kp = Keypair::generate();
+        let b_id = b_kp.peer_entity().unwrap();
+        let inst_id = inst_kp.peer_entity().unwrap();
+        let conn_cap = root_cap(&b_kp, b_id.content_hash, inst_id.content_hash);
+        let grants = || {
+            vec![GrantEntry {
+                readable: true,
+                handlers: PathScope::new(vec!["system/tree".into()]),
+                operations: crate::IdScope::new(vec!["put".into()]),
+                resources: PathScope::new(vec!["/peer_b/data/shared/*".into()]),
+                peers: None,
+                constraints: None,
+                allowances: None,
+            }]
+        };
+        let mint = || {
+            mint_reattenuated(
+                &inst_kp,
+                &inst_id,
+                inst_id.content_hash,
+                &conn_cap,
+                grants(),
+                2000,
+                None,
+            )
+            .unwrap()
+            .0
+        };
+        let (a, b) = (mint(), mint());
+        assert_ne!(a.content_hash, b.content_hash, "equal fields, two tokens");
+        for e in [&a, &b] {
+            let t = CapabilityToken::from_entity(e).unwrap();
+            assert_eq!(t.nonce.map(|n| n.as_bytes().len()), Some(crate::Nonce::LEN));
+        }
+    }
+
+    /// ⛔ **The nonce round-trips as carried, and absent stays absent** (one
+    /// value, one encoding): a decoded token re-encodes to its own bytes, so
+    /// its hash — the record's and the marker's key — is unchanged.
+    #[test]
+    fn k_a_nonce_round_trips_and_absent_stays_absent() {
+        let b_kp = Keypair::generate();
+        let b_id = b_kp.peer_entity().unwrap();
+        let none = root_cap(&b_kp, b_id.content_hash, b_id.content_hash);
+        assert!(CapabilityToken::from_entity(&none).unwrap().nonce.is_none());
+        assert!(
+            !none.data.windows(5).any(|w| w == b"nonce"),
+            "no `nonce` key when there is none"
+        );
+        let mut token = CapabilityToken::from_entity(&none).unwrap();
+        token.nonce = Some(crate::Nonce::from_wire(vec![7u8; 3]));
+        let carried = token.to_entity().unwrap();
+        let again = CapabilityToken::from_entity(&carried)
+            .unwrap()
+            .to_entity()
+            .unwrap();
+        assert_eq!(
+            again.content_hash, carried.content_hash,
+            "re-encodes to its own bytes"
+        );
+        assert_ne!(carried.content_hash, none.content_hash);
     }
 
     /// §4.2 case 3 shape (v1.11): the minted chain is ROOTED AT B's conferred

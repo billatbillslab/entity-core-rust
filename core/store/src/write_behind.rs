@@ -1791,6 +1791,23 @@ unsafe impl Send for IdbContentStore {}
 unsafe impl Sync for IdbContentStore {}
 
 impl IdbContentStore {
+    /// `load`'s one road: memory first, else one read from the medium, which
+    /// the cache keeps only when `retain` says so.
+    fn read<'a>(&'a self, hash: &'a Hash, retain: Retain) -> LoadFuture<'a> {
+        if let Some(now) = self.load_now(hash) {
+            return Box::pin(std::future::ready(now));
+        }
+        let read = {
+            let mut inner = self.flusher.0.borrow_mut();
+            let bodies = &mut inner.bodies;
+            bodies.disk_reads += 1;
+            let header = bodies.headers[hash].clone();
+            inner.backend.read(hash, &header)
+        };
+        let flusher = self.flusher.clone();
+        load_future(read_cold(read, *hash, flusher, retain))
+    }
+
     /// Held in COMMITTED state: what every scope but a writing one sees.
     fn held_committed(&self, hash: &Hash) -> bool {
         self.flusher.0.borrow().bodies.headers.contains_key(hash)
@@ -1924,18 +1941,14 @@ impl ContentStore for IdbContentStore {
     /// Queued (the only copy), cached, or read from the medium and re-hashed:
     /// **the same answer from each** (§2, *short of memory*).
     fn load<'a>(&'a self, hash: &'a Hash) -> LoadFuture<'a> {
-        if let Some(now) = self.load_now(hash) {
-            return Box::pin(std::future::ready(now));
-        }
-        let read = {
-            let mut inner = self.flusher.0.borrow_mut();
-            let bodies = &mut inner.bodies;
-            bodies.disk_reads += 1;
-            let header = bodies.headers[hash].clone();
-            inner.backend.read(hash, &header)
-        };
-        let flusher = self.flusher.clone();
-        load_future(read_cold(read, *hash, flusher))
+        self.read(hash, Retain::Cache)
+    }
+
+    /// `load`, and a body read from the medium **does not enter the cache**
+    /// (K-69): the boot rebuild reads every body once, and a cached read left
+    /// every body under the cache's bound resident after a reload.
+    fn load_uncached<'a>(&'a self, hash: &'a Hash) -> LoadFuture<'a> {
+        self.read(hash, Retain::Nothing)
     }
 
     /// Every answer `load` gives from memory, and `None` for a body only the
@@ -2004,8 +2017,19 @@ fn quarantined(hash: &Hash) -> StoreError {
 
 pub(crate) use crate::rehashes;
 
+/// Whether a body read from the medium enters the cache (K-69).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Retain {
+    /// `load`: the tab holds what it reads, up to the cache's bound.
+    Cache,
+    /// `load_uncached`: a read that will not be repeated keeps nothing.
+    Nothing,
+}
+
 /// The cold half of `load`: one read from the medium, **re-hashed**, into the
-/// cache if the entity is still held when it lands.
+/// cache if the entity is still held when it lands and `retain` says so.
+/// Everything else — the verification, quarantine, the counted error — is the
+/// same either way.
 ///
 /// ⛔ A body this store says it holds and cannot produce is COUNTED
 /// (`disk_read_errors`) and answered `Err` — never `None`, which says *not
@@ -2018,6 +2042,7 @@ pub(crate) async fn read_cold(
     read: LocalFuture<Result<DiskBody, IdbError>>,
     hash: Hash,
     flusher: WriteBehind,
+    retain: Retain,
 ) -> LoadResult {
     let read = read.await;
     let mut inner = flusher.0.borrow_mut();
@@ -2029,7 +2054,7 @@ pub(crate) async fn read_cold(
     let held = inner.bodies.headers.contains_key(&hash);
     match read {
         Ok(DiskBody::Found(entity)) if rehashes(&entity) => {
-            if held {
+            if held && retain == Retain::Cache {
                 inner.bodies.cache.insert(entity.clone());
             }
             Ok(Some(entity))
@@ -2815,6 +2840,71 @@ mod tests {
         let got = r.pool.run_until(r.content.load(&h)).unwrap();
         assert_eq!(got, Some(e));
         assert_eq!(r.backend.reads.get(), 1, "the awaited load read it once");
+    }
+
+    /// ⛔ K-69: **a body read through `load_uncached` leaves memory as it
+    /// found it.** The boot's query rebuild reads every body once; through
+    /// `load`, each entered the cache (`read_cold`), and a reload left a
+    /// ~3.5 MB file resident (browser-rust `a_large_file_comes_back_from_disk_
+    /// after_a_reload`). Under the default 32 MiB bound, as a browser peer
+    /// runs. The control is the same store's `load`, which does keep it: what
+    /// separates the two is the cache, nothing else.
+    ///
+    /// Mutation: `Retain::Nothing` → `Retain::Cache` in `load_uncached` — red
+    /// at "the read kept the body".
+    #[test]
+    fn a_body_read_without_caching_leaves_memory_as_it_found_it() {
+        let mut r = Rig::open(Rc::new(FakeBackend::default()), DEFAULT_CACHE_BYTES);
+        let e = Entity::new("test/large", vec![9u8; 1 << 20]).unwrap();
+        let h = r.content.put(e.clone()).unwrap();
+        r.locations.set("/p/file", h);
+        r.checkpoint().unwrap();
+        let mut r = r.reopen();
+        assert_eq!(r.flusher.health().resident_bytes, 0, "a boot reads no body");
+
+        let got = r.pool.run_until(r.content.load_uncached(&h)).unwrap();
+        assert_eq!(got, Some(e.clone()), "the same answer as `load`");
+        assert_eq!(r.backend.reads.get(), 1, "read from the medium");
+        assert_eq!(
+            r.flusher.health().resident_bytes,
+            0,
+            "the read kept the body: {:?}",
+            r.flusher.health()
+        );
+        let again = r.pool.run_until(r.content.load_uncached(&h)).unwrap();
+        assert_eq!(again, Some(e.clone()));
+        assert_eq!(r.backend.reads.get(), 2, "nothing was kept to answer from");
+
+        // The control: `load` keeps it, and then `load_uncached` answers from
+        // memory without a read — it changes nothing already resident.
+        r.pool.run_until(r.content.load(&h)).unwrap();
+        assert_eq!(r.flusher.health().resident_bytes, 1 << 20, "control");
+        let warm = r.pool.run_until(r.content.load_uncached(&h)).unwrap();
+        assert_eq!(warm, Some(e));
+        assert_eq!(r.backend.reads.get(), 3, "answered from the cache");
+        assert_eq!(r.flusher.health().resident_bytes, 1 << 20);
+    }
+
+    /// K-69: the read that keeps nothing judges what it reads as `load` does —
+    /// bytes that do not re-hash are quarantined and answered `Err`, never
+    /// `None`; a rebuild over it fails the boot rather than indexing less.
+    #[test]
+    fn a_read_without_caching_quarantines_bytes_that_do_not_rehash() {
+        let mut r = Rig::open(Rc::new(FakeBackend::default()), DEFAULT_CACHE_BYTES);
+        let (a, b) = (big(1), big(2));
+        let h = r.content.put(a).unwrap();
+        r.checkpoint().unwrap();
+        let mut r = r.reopen();
+        {
+            let mut disk = r.backend.disk.borrow_mut();
+            let key = h.to_bytes();
+            let other = encode_entity_value(&b);
+            disk.entities.insert(key.to_vec(), other);
+        }
+        let got = r.pool.run_until(r.content.load_uncached(&h));
+        assert!(got.is_err(), "not a body, and not absence: {got:?}");
+        assert!(!r.content.has(&h), "quarantined");
+        assert_eq!(r.flusher.health().disk_read_errors, 1);
     }
 
     #[test]

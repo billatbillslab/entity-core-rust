@@ -1843,6 +1843,7 @@ mod entity_native_tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         }
     }
 
@@ -1938,6 +1939,7 @@ mod entity_native_tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
+            admit_carried: None,
         }
     }
 
@@ -2436,6 +2438,7 @@ mod entity_native_tests {
                 expires_at: None,
                 not_before: None,
                 delegation_caveats: None,
+                nonce: None,
             };
         // An installer who may install here and read/write the whole tree.
         let installer = token(vec![
@@ -2564,6 +2567,7 @@ mod entity_native_tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         let secret = Entity::new(
             "compute/lookup/tree",
@@ -2809,6 +2813,7 @@ mod entity_native_tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         let link = installer.to_entity().unwrap();
         let sig = entity_types::SignatureData {
@@ -2955,6 +2960,7 @@ mod entity_native_tests {
                 expires_at: None,
                 not_before: None,
                 delegation_caveats: None,
+                nonce: None,
             };
             let link = token.to_entity().unwrap();
             let sig = entity_types::SignatureData {
@@ -3141,6 +3147,7 @@ mod entity_native_tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         let mut ctx = make_handler_context("install");
         ctx.resource_target = Some(resource.clone());
@@ -3232,6 +3239,7 @@ mod entity_native_tests {
             expires_at: None,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
 
         let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string());
@@ -3355,6 +3363,7 @@ mod entity_native_tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
+            admit_carried: None,
         };
 
         let memo = DispatchMemo::default();
@@ -3444,6 +3453,7 @@ mod entity_native_tests {
             bounds: None,
             is_external: false,
             reactive_trigger: false,
+            admit_carried: None,
         };
 
         let memo = DispatchMemo::default();
@@ -4187,5 +4197,107 @@ mod entity_native_tests {
             result.result
         );
         assert!(li.get(&format!("/{TEST_PID}/app/z")).is_none());
+    }
+
+    /// ⛔ **The road row for core `-L` / A-67 §12.3 (COMPUTE §2.3 N4), through
+    /// `eval`'s real entry point.** The request carries a pre-computed closure
+    /// whose environment binds `s` to H(X) and whose body is
+    /// `lookup/scope("s")`; X is held here for somebody else (bound at no path
+    /// this request names). `held`/`supplied` place X. Returns the answer.
+    fn eval_a_request_named_closure(held: bool, supplied: bool) -> HandlerResult {
+        let cs: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let secret = Entity::new(
+            "app/secret",
+            entity_ecf::to_ecf(&entity_ecf::cbor_map! { "pin" => entity_ecf::integer(4711) }),
+        )
+        .unwrap();
+        if held {
+            cs.put(secret.clone()).unwrap();
+        }
+        let body = Entity::new(
+            TYPE_LOOKUP_SCOPE,
+            entity_ecf::to_ecf(&entity_ecf::cbor_map! { "name" => entity_ecf::text("s") }),
+        )
+        .unwrap();
+        let env = Entity::new(
+            TYPE_SCOPE,
+            entity_ecf::to_ecf(&entity_ecf::cbor_map! {
+                "bindings" => Value::Map(vec![(
+                    Value::Text("s".into()),
+                    Value::Map(vec![
+                        (Value::Text("kind".into()), Value::Text("entity".into())),
+                        (
+                            Value::Text("entity_hash".into()),
+                            Value::Bytes(secret.content_hash.to_bytes().to_vec()),
+                        ),
+                    ]),
+                )])
+            }),
+        )
+        .unwrap();
+        let closure = Entity::new(
+            TYPE_CLOSURE,
+            entity_ecf::to_ecf(&entity_ecf::cbor_map! {
+                "body" => Value::Bytes(body.content_hash.to_bytes().to_vec()),
+                "env" => Value::Bytes(env.content_hash.to_bytes().to_vec()),
+                "params" => Value::Array(vec![])
+            }),
+        )
+        .unwrap();
+        let apply = Entity::new(
+            TYPE_APPLY,
+            entity_ecf::to_ecf(&entity_ecf::cbor_map! {
+                "args" => Value::Map(vec![]),
+                "fn" => Value::Bytes(closure.content_hash.to_bytes().to_vec())
+            }),
+        )
+        .unwrap();
+        let apply_h = cs.put(apply).unwrap();
+        li.set(&format!("/{TEST_PID}/app/work/expr"), apply_h);
+        let handler = ComputeHandler::new(cs.clone(), li.clone(), TEST_PID.to_string());
+        let mut ctx = eval_ctx_for("app/work/expr", None);
+        for e in [body, env, closure] {
+            ctx.included.insert(e.content_hash, e);
+        }
+        if supplied {
+            ctx.included.insert(secret.content_hash, secret);
+        }
+        block_on(handler.handle_eval(&ctx)).expect("handle_eval ok")
+    }
+
+    #[test]
+    fn eval_of_a_request_named_closure_admits_a_binding_by_supplied_never_by_held() {
+        let held = eval_a_request_named_closure(true, false);
+        let data = decode_data(&held.result).unwrap();
+        assert_eq!(
+            (
+                held.status,
+                held.result.entity_type.as_str(),
+                data_str(&data, "code").as_deref()
+            ),
+            (200, TYPE_ERROR, Some("scope_unreachable")),
+            "a held binding the request did not supply is not admitted: {:?}",
+            held.result
+        );
+        // L2: byte-identical to a binding not held at all.
+        let unheld = eval_a_request_named_closure(false, false);
+        assert_eq!(
+            (held.status, &held.result.entity_type, &held.result.data),
+            (
+                unheld.status,
+                &unheld.result.entity_type,
+                &unheld.result.data
+            ),
+            "held-not-admitted must answer exactly as not-held"
+        );
+        // The positive half: supplied is admitted.
+        let supplied = eval_a_request_named_closure(true, true);
+        assert_eq!(
+            (supplied.status, supplied.result.entity_type.as_str()),
+            (200, "app/secret"),
+            "a supplied binding is admitted: {:?}",
+            supplied.result
+        );
     }
 }

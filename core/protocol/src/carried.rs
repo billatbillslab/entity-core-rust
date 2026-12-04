@@ -144,7 +144,39 @@ pub fn structure_refusal(
     } else {
         "its author is not this session's peer".to_string()
     };
-    Some((
+    Some(unprotected_without_expiry(&why))
+}
+
+/// **The STRUCTURE step for a request CARRIED ADMISSION dispatches**
+/// (`EXTENSION-INBOX` §3.2a step 5, §9.1: *"a carried EXECUTE with no
+/// `expires_at` of its own `400 invalid_request`"*).
+///
+/// ⛔ **There is no session to read, and none is needed: such a request is
+/// unprotected by construction.** It arrived as content, not on its author's
+/// session, so no channel protects it — even when the depositor IS its author,
+/// which is go's `inbox_carried_no_inner_expires_at_is_not_executed` (the
+/// author deposits its own request, and the answer is still `400`). Reading the
+/// depositor's session here would call that request protected, which is the
+/// one reading §4.2a's *"a request the channel cannot protect protects itself"*
+/// excludes.
+///
+/// ⚠ **One refusal, two callers.** The refusal itself is
+/// [`unprotected_without_expiry`], which [`structure_refusal`] answers too, so
+/// the rule is stated once and the two roads differ only in how they know the
+/// request is unprotected.
+pub fn carried_admission_structure_refusal(expires_at: Option<u64>) -> Option<StepRefusal> {
+    if expires_at.is_some() {
+        return None;
+    }
+    Some(unprotected_without_expiry(
+        "it was deposited by carried admission, so no channel carried it",
+    ))
+}
+
+/// §4.2a's one refusal for an unprotected request with no `expires_at`: `400
+/// invalid_request`, saying why the request was unprotected.
+fn unprotected_without_expiry(why: &str) -> StepRefusal {
+    (
         400,
         "invalid_request",
         format!(
@@ -152,7 +184,7 @@ pub fn structure_refusal(
              bound on its replay, and a request the channel cannot protect protects itself \
              (carried-request DRAFT 3 §3, §4.2a)"
         ),
-    ))
+    )
 }
 
 /// **The AUTHOR'S DEADLINE step** — a request at or past `expires_at + S` is

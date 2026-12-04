@@ -177,6 +177,7 @@ impl IdentityHandler {
                 expires_at: presented.expires_at,
                 not_before: None,
                 delegation_caveats: None,
+                nonce: None,
             };
             // §5.5a surface 4 (X-12): this peer's frame against the granter's.
             if !entity_capability::mint_within_presented(

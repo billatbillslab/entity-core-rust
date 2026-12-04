@@ -54,6 +54,7 @@ fn caller_cap_tree_get_all(local_pid: &str, identity_hash: Hash) -> CapabilityTo
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     }
 }
 
@@ -78,6 +79,7 @@ fn wide_caller_cap(identity_hash: Hash) -> CapabilityToken {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     }
 }
 
@@ -200,6 +202,7 @@ fn revoke_authority(local_pid: &str, identity_hash: Hash, grantee: Hash) -> Capa
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     }
 }
 
@@ -232,6 +235,7 @@ fn capability_serve_bound(local_pid: &str) -> entity_capability::ServeBound {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     entity_capability::ServeBound::for_handler(None, &grant)
 }
@@ -494,6 +498,7 @@ async fn delegate_rejects_remote_caller_with_501() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let parent_hash = store.put(parent_token.to_entity().unwrap()).unwrap();
 
@@ -544,6 +549,7 @@ fn caller_cap_tree_self(local_pid: &str, identity_hash: Hash) -> CapabilityToken
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     }
 }
 
@@ -573,6 +579,7 @@ async fn delegate_rejects_non_holder() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let parent_hash = store.put(parent_for_other.to_entity().unwrap()).unwrap();
 
@@ -837,6 +844,7 @@ async fn a_revoke_outside_the_callers_resources_is_denied() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
 
     let res = handler
@@ -920,6 +928,7 @@ async fn a_revoke_inside_the_callers_resources_is_admitted() {
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
 
     let res = handler
@@ -985,6 +994,7 @@ async fn a_revoke_presenting_the_chain_binds_a_marker_with_no_lifetime() {
         expires_at: Some(1_900_000_000_000),
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let token_entity = token.to_entity().unwrap();
     let token_hash = token_entity.content_hash;
@@ -1094,6 +1104,7 @@ async fn a_thousand_recordable_revokes_by_one_caller_are_all_accepted() {
         expires_at: Some(1_700_000_000_000),
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
 
     for i in 0..1_100u64 {
@@ -2519,6 +2530,7 @@ async fn delegating_a_capability_with_an_unmatchable_scope_pattern_is_400_invali
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let parent_hash = store.put(parent_token.to_entity().unwrap()).unwrap();
 
@@ -3077,6 +3089,7 @@ fn signed_link(seed: u8, parent: Option<Hash>, created_at: u64) -> (Entity, Enti
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     }
     .to_entity()
     .unwrap();
@@ -3243,6 +3256,7 @@ fn x12_leaf(x_identity: Hash, handlers: &str, resources: &str, op: &str) -> Capa
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     }
 }
 

@@ -746,6 +746,10 @@ impl ContentStore for OpfsContentStore {
         self.inner.load_now(hash)
     }
 
+    fn load_uncached<'a>(&'a self, hash: &'a Hash) -> LoadFuture<'a> {
+        self.inner.load_uncached(hash)
+    }
+
     fn remove(&self, hash: &Hash) -> bool {
         self.inner.remove(hash)
     }

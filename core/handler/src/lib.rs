@@ -203,6 +203,27 @@ pub type ExecuteFn = Arc<
     ) -> Pin<Box<dyn Future<Output = Result<HandlerResult, HandlerError>>>>,
 >;
 
+/// **Carried admission's dispatch** (`EXTENSION-INBOX` §3.2a step 5): run a
+/// carried EXECUTE — `root` the request, `included` what its references
+/// resolve in — as its author's request, verified as the core verifies a
+/// carried request (`ENTITY-CORE-PROTOCOL` §4.2a, §5.2's whole order), its
+/// response delivered by its own `deliver_to`, **a refusal included**. Returns
+/// the status the dispatch answered, which nobody but a log reads: the
+/// depositor is answered by steps 1–4 and never by this.
+///
+/// ⛔ **Set by the dispatcher, never by a handler, and never a second verify
+/// path.** The closure IS the dispatcher's request verification reached from
+/// inside a handler, which is why it rides the context rather than the
+/// handler's constructor: a handler holding it could be built without one and
+/// file a carried request it was asked to execute (`R-RELAY-TERM-1`).
+#[cfg(not(target_arch = "wasm32"))]
+pub type AdmitCarriedFn =
+    Arc<dyn Fn(entity_entity::Envelope) -> Pin<Box<dyn Future<Output = u32> + Send>> + Send + Sync>;
+
+#[cfg(target_arch = "wasm32")]
+pub type AdmitCarriedFn =
+    Arc<dyn Fn(entity_entity::Envelope) -> Pin<Box<dyn Future<Output = u32>>>>;
+
 // ---------------------------------------------------------------------------
 // Handler trait
 // ---------------------------------------------------------------------------
@@ -485,11 +506,12 @@ impl<'a> Dispatcher for PeerAimedDispatcher<'a> {
 ///
 /// ⚠ **The ceiling is a NUMBER and it has drifted; say the real one.** This
 /// doc read *"16 fields"* while the struct carried 19, and a stated ceiling
-/// that is already exceeded authorizes the next addition by default. It is 22
+/// that is already exceeded authorizes the next addition by default. It is 23
 /// now: `principal_capability` and `serve_bound` are §6.8 row 1's two
-/// authorities (0.8.3.1 / 0.8.3.3 names `ctx.serve_bound` explicitly), and
+/// authorities (0.8.3.1 / 0.8.3.3 names `ctx.serve_bound` explicitly),
 /// `peer_root` is §6.8's third dispatch row, which `is_external` cannot
-/// express. Each traces to (a). **Update this number when you add a field, or
+/// express, and `admit_carried` is `EXTENSION-INBOX` §3.2a step 5's dispatch.
+/// Each traces to (a). **Update this number when you add a field, or
 /// delete the sentence** — a ceiling nobody maintains is not a ceiling.
 pub struct HandlerContext {
     /// The handler's own capability grant.
@@ -613,6 +635,15 @@ pub struct HandlerContext {
     /// says so in-band, rather than an impl inferring it from the dispatch
     /// path. Per-dispatch, not inherited onto the continuation's onward chain.
     pub reactive_trigger: bool,
+    /// Carried admission's dispatch ([`AdmitCarriedFn`]) — `EXTENSION-INBOX`
+    /// §3.2a step 5, the one hook a handler has into the dispatcher's request
+    /// verification. Set by the dispatcher at both of its context-building
+    /// roads (the inbound wire and the in-process sub-dispatch), so a carried
+    /// request deposited by either is executed by the same verification.
+    /// `None` on a context assembled without a dispatcher, where `receive`
+    /// refuses a carried request rather than filing it. Traces to (a):
+    /// `EXTENSION-INBOX` §9.1 *MUST Implement*.
+    pub admit_carried: Option<AdmitCarriedFn>,
     // ⛔ **`case_b_revoke` is DELETED — revision 12 withdrew S-7 case (b).**
     //
     // ⭐ **The argument FOR the field was right and is worth keeping as a
@@ -816,6 +847,7 @@ impl HandlerContext {
             is_external: false,
             peer_root: false,
             reactive_trigger: false,
+            admit_carried: None,
         }
     }
 }
@@ -846,6 +878,7 @@ pub struct HandlerContextBuilder {
     is_external: bool,
     peer_root: bool,
     reactive_trigger: bool,
+    admit_carried: Option<AdmitCarriedFn>,
 }
 
 impl HandlerContextBuilder {
@@ -942,6 +975,12 @@ impl HandlerContextBuilder {
         self.reactive_trigger = v;
         self
     }
+    /// Carried admission's dispatch (`EXTENSION-INBOX` §3.2a step 5). Set by
+    /// the dispatcher only — see [`AdmitCarriedFn`].
+    pub fn admit_carried(mut self, v: AdmitCarriedFn) -> Self {
+        self.admit_carried = Some(v);
+        self
+    }
 
     pub fn build(self) -> HandlerContext {
         HandlerContext {
@@ -967,6 +1006,7 @@ impl HandlerContextBuilder {
             is_external: self.is_external,
             peer_root: self.peer_root,
             reactive_trigger: self.reactive_trigger,
+            admit_carried: self.admit_carried,
         }
     }
 }

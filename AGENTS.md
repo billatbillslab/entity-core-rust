@@ -383,7 +383,7 @@ revocation → handler grant → operation-existence → `once` → the handler.
 as all came in by the wired road.)* Member types ran in the dispatcher, never on `authenticate`
 (D-1); §6.3 ran when invoked, not on a merge, then not on a local create (G-R09k-2); a dial's
 ingestion ran lazily, not on `connect_to` (K-27). **Name every road in — invoked, local, merge,
-handshake, each dial — and row each.** `TESTING-AND-EVIDENCE.md`.
+handshake, each dial, boot — and row each.** `TESTING-AND-EVIDENCE.md`.
 ⛔ **A MUTATION THAT DOES NOT APPLY REPORTS "PASS", WHICH READS AS "THE ROW IS VACUOUS".**
 *(Ratified.)* **Assert the mutation text was found — then require the behaviour to MOVE**, else
 you have measured your edit, not the row. `TESTING-AND-EVIDENCE.md`.

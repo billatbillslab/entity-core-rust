@@ -354,6 +354,7 @@ impl CapabilityHandler {
             expires_at,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         // V7.62 §6.2 evaluation contract for `request` step 3: validate the
         // request grants as a subset of BOTH the caller's authenticated cap
@@ -390,6 +391,7 @@ impl CapabilityHandler {
                 expires_at: None,
                 not_before: None,
                 delegation_caveats: None,
+                nonce: None,
             };
             if !is_attenuated(&child, &policy_token, &self.local_peer_id) {
                 // Say WHICH entry did this. A `default` entry is the fallback
@@ -855,6 +857,7 @@ impl CapabilityHandler {
             expires_at: parent_token.expires_at,
             not_before: None,
             delegation_caveats: None,
+            nonce: None,
         };
         if !is_attenuated(&child, &parent_token, &self.local_peer_id) {
             return Ok(HandlerResult::error(
@@ -1016,6 +1019,7 @@ impl CapabilityHandler {
                         expires_at: presented.expires_at,
                         not_before: None,
                         delegation_caveats: None,
+                        nonce: None,
                     };
                     // §5.5a surface 4 (X-12): an entry admitted wider than the
                     // presented capability is re-minted at every handshake.
@@ -1498,6 +1502,8 @@ impl CapabilityHandler {
             expires_at,
             not_before: None,
             delegation_caveats: None,
+            // -K §3.6: a runtime mint draws its own nonce (Amendments 2–4).
+            nonce: Some(entity_capability::Nonce::fresh()),
         };
         let cap_entity = match token.to_entity() {
             Ok(e) => e,

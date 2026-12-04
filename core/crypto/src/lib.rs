@@ -234,6 +234,17 @@ pub const fn declared_digest_length(code: u8) -> Option<usize> {
     }
 }
 
+/// `N` bytes from the operating system's cryptographically secure source
+/// (`OsRng`; `getrandom`'s `js` backend on wasm32). Panics if the source
+/// cannot supply them: a caller that needs unpredictable bytes has no safe
+/// fallback (-K §3.4's nonce is the first such caller).
+pub fn random_bytes<const N: usize>() -> [u8; N] {
+    use rand::RngCore;
+    let mut out = [0u8; N];
+    rand::rngs::OsRng.fill_bytes(&mut out);
+    out
+}
+
 /// §5.2's `in_declared_form` `[MUST]` (`0.8.3.24`) — *"the one form §1.5's
 /// canonical-form table declares for `key_type`: its canonical `hash_type`,
 /// and the digest length that `hash_type` fixes … A digest of any other

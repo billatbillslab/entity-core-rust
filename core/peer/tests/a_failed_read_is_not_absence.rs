@@ -502,6 +502,7 @@ async fn outbound_drive(
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     }
     .to_entity()
     .unwrap();
@@ -551,6 +552,7 @@ async fn outbound_drive(
         expires_at: None,
         not_before: None,
         delegation_caveats: None,
+        nonce: None,
     };
     let execute_fn = entity_peer::connection::make_execute_fn(
         shared.clone(),

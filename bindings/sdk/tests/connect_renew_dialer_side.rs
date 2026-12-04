@@ -409,15 +409,24 @@ async fn after_a_renew_a_handler_sub_dispatch_presents_the_renewed_grant_from_th
         .await
         .expect("the dial wrote B's session row for A with the handshake's grant");
 
-    // THEN A shares the prefix's versions with B.
+    // THEN A shares the prefix's versions with B. ⛔ Re-taken (core -L
+    // Amendment 5 item 2): a history is readable only to a principal with
+    // `system/tree` `get` on the prefix ITSELF, so `fetch` alone — what this
+    // row granted — is now `403` at A for want of the read, with or without a
+    // renew. The row's subject is the renew, not the read, so A shares the
+    // read too; without it the pull fails at A's history check, never at the
+    // session row this row measures.
     widen_policy(
         &a.peer_shared(),
         &b.peer_shared(),
-        &[grant(
-            "system/revision",
-            "files/k32/*",
-            &["fetch", "fetch-entities"],
-        )],
+        &[
+            grant(
+                "system/revision",
+                "files/k32/*",
+                &["fetch", "fetch-entities"],
+            ),
+            grant("system/tree", "files/k32/*", &["get"]),
+        ],
     );
 
     let pull = || {
