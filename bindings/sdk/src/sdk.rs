@@ -1079,6 +1079,8 @@ pub struct PeerContextBuilder {
     /// — sync `build()` errors if this is set. See `core/store/src/idb.rs`.
     #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
     idb_name: Option<String>,
+    /// A content store to build over, in place of the backend's.
+    content_store: Option<Arc<dyn entity_store::ContentStore>>,
     /// Observe-only dispatch-event hooks per `GUIDE-INSPECTABILITY` v1.2
     /// §2.1 #3 (path tap surface). Forwarded to
     /// `PeerBuilder::with_dispatch_hook` at build time. Type-erased
@@ -1138,6 +1140,7 @@ impl PeerContextBuilder {
             opfs_root: None,
             #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
             idb_name: None,
+            content_store: None,
             dispatch_hooks: Vec::new(),
             wire_hooks: Vec::new(),
             binding_hooks: Vec::new(),
@@ -1294,6 +1297,14 @@ impl PeerContextBuilder {
     /// Generate a new random keypair.
     pub fn generate_keypair(mut self) -> Self {
         self.keypair = Some(Keypair::generate());
+        self
+    }
+
+    /// Build over this content store instead of the default in-memory one —
+    /// `PeerBuilder::content_store`'s SDK spelling. Native builds only; the
+    /// wasm backends (`opfs`, `idb`) choose their own store.
+    pub fn content_store(mut self, store: Arc<dyn entity_store::ContentStore>) -> Self {
+        self.content_store = Some(store);
         self
     }
 
@@ -1550,6 +1561,9 @@ impl PeerContextBuilder {
         #[cfg(not(all(not(target_arch = "wasm32"), feature = "sqlite")))]
         {
             storage_kind = "memory";
+        }
+        if let Some(store) = self.content_store {
+            builder = builder.content_store(store);
         }
 
         // Apply registered inspectability hooks (GUIDE-INSPECTABILITY v1.2
@@ -3023,6 +3037,13 @@ impl PeerContext {
     #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
     pub fn idb_checkpoint(&self) -> Option<&entity_store::idb::IdbCheckpoint> {
         self.peer.idb_checkpoint()
+    }
+
+    /// What this peer's OPFS store holds in memory and on disk: `Some` only for a
+    /// peer built over OPFS (the Worker arm).
+    #[cfg(all(target_arch = "wasm32", feature = "wasm-persist"))]
+    pub fn opfs_health(&self) -> Option<entity_store::opfs::OpfsHealth> {
+        self.peer.opfs_health()
     }
 
     /// The default grant scope configured for this peer, if any.
@@ -4629,6 +4650,25 @@ impl ContentLookup {
     pub fn get_by_hash(&self, hash: &Hash) -> Option<Entity> {
         self.store.get(hash)
     }
+
+    /// Whether the content store holds an entity for this hash, without
+    /// reading its body. Use this, never `get_by_hash(..).is_some()`, to ask
+    /// *is it held*: a large body need not be in memory to be held.
+    pub fn has(&self, hash: &Hash) -> bool {
+        self.store.has(hash)
+    }
+
+    /// The entity's type and size, without its body (`ContentStore::header`).
+    pub fn header(&self, hash: &Hash) -> Option<entity_store::Header> {
+        self.store.header(hash)
+    }
+
+    /// Any held entity, in memory or not (`ContentStore::load`). The read for
+    /// a caller that can await; [`Self::get_by_hash`] is `None` for a large
+    /// body the store keeps on disk.
+    pub async fn load(&self, hash: &Hash) -> Option<Entity> {
+        self.store.load(hash).await
+    }
 }
 
 impl std::fmt::Debug for ContentLookup {
@@ -4757,6 +4797,12 @@ impl<'a> StoreAccess<'a> {
         self.peer_ctx.peer.content_store().has(hash)
     }
 
+    /// [`Self::get_by_hash`] for a caller that can await: reads a large body
+    /// the store keeps on disk, where `get_by_hash` answers `None`.
+    pub async fn load_by_hash(&self, hash: &Hash) -> Option<Entity> {
+        self.peer_ctx.peer.content_store().load(hash).await
+    }
+
     /// List entries under a prefix.
     pub fn list(&self, prefix: &str) -> Vec<LocationEntry> {
         self.peer_ctx.peer.location_index().list(prefix)
@@ -4786,9 +4832,37 @@ impl<'a> StoreAccess<'a> {
             .collect()
     }
 
-    /// Check if a path has an entity.
+    /// Check if a path has an entity: a binding whose content this peer holds.
+    ///
+    /// Answered without reading the body (`ContentStore::has`), so it stays true
+    /// for a large body that is not in memory. Asking `get(path).is_some()`
+    /// instead cannot tell *not in memory* from *absent*.
     pub fn has(&self, path: &str) -> bool {
-        self.peer_ctx.peer.tree().get(path).is_some()
+        self.peer_ctx
+            .peer
+            .location_index()
+            .get(path)
+            .is_some_and(|hash| self.peer_ctx.peer.content_store().has(&hash))
+    }
+
+    /// The content hash of the entity at a path, if its body is held, without
+    /// reading the body. For a caller that compares *which bytes do I have*
+    /// (a cache pin, a dedupe): `get(path).map(|e| e.content_hash)` reads, and
+    /// for a large body not in memory answers `None`, *not held*.
+    pub fn hash_at(&self, path: &str) -> Option<Hash> {
+        let hash = self.peer_ctx.peer.location_index().get(path)?;
+        self.peer_ctx
+            .peer
+            .content_store()
+            .has(&hash)
+            .then_some(hash)
+    }
+
+    /// The type and size of the entity at a path, without reading its body.
+    /// For a caller that classifies or counts (a type filter, a size total).
+    pub fn header(&self, path: &str) -> Option<entity_store::Header> {
+        let hash = self.peer_ctx.peer.location_index().get(path)?;
+        self.peer_ctx.peer.content_store().header(&hash)
     }
 
     /// Remove an entity at a path.
@@ -6810,6 +6884,42 @@ mod tests {
         let bogus = Hash::new(0, [0xcd; 32]);
         assert!(!ctx.store().has_content(&bogus));
         assert!(ctx.store().get_by_hash(&bogus).is_none());
+    }
+
+    /// `has` asks *is it held*, never *is it in memory*: a large body a store
+    /// keeps on disk (`ColdBodiesStore`) is still at its path, and asking
+    /// costs no body read.
+    #[test]
+    fn has_is_true_for_a_held_body_that_is_not_in_memory() {
+        let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let ctx = PeerContextBuilder::new()
+            .generate_keypair()
+            .content_store(cold.clone())
+            .build()
+            .expect("build");
+        let path = format!("/{}/data/large", ctx.peer_id());
+        let large = Entity::new("app/blob", vec![1u8; entity_store::LARGE_BODY_BYTES + 1]).unwrap();
+        let hash = ctx.store().put(&path, large).unwrap();
+        let misses = cold.cold_misses();
+
+        assert!(ctx.store().has(&path), "held at its path");
+        assert!(ctx.store().content_lookup().has(&hash), "held by hash");
+        assert!(ctx.store().has_content(&hash));
+        let header = ctx.store().header(&path).expect("a header at its path");
+        assert_eq!(header.size, (entity_store::LARGE_BODY_BYTES + 1) as u64);
+        assert_eq!(ctx.store().content_lookup().header(&hash), Some(header));
+        assert_eq!(
+            ctx.store().hash_at(&path),
+            Some(hash),
+            "the hash at its path"
+        );
+        assert_eq!(cold.cold_misses(), misses, "no body was read to answer");
+        assert!(!ctx.store().has(&format!("/{}/data/absent", ctx.peer_id())));
+        assert_eq!(
+            ctx.store()
+                .hash_at(&format!("/{}/data/absent", ctx.peer_id())),
+            None
+        );
     }
 
     #[test]

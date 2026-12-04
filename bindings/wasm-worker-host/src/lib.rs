@@ -77,8 +77,8 @@ use entity_wasm_worker_protocol::{
     conversions::ConversionError, BindingKind, CasFailure, CasFailureKind, ConnectPeerOk,
     CreatePeerOk, Event, InitParams, InspectFact, Request, RequestId, Response, SubId, WireCaps,
     WireDirection, WireEntity, WireError, WireErrorKind, WireExecuteOptions, WireHandlerInfo,
-    WireHandlerResult, WireHash, WireListingEntry, WirePeerMetadata, WireQueryResults,
-    WireTypeInfo, WireWebRtcConfig, PROTOCOL_VERSION,
+    WireHandlerResult, WireHash, WireListingEntry, WireMemoryStats, WirePeerMetadata,
+    WireQueryResults, WireStoreMemory, WireTypeInfo, WireWebRtcConfig, PROTOCOL_VERSION,
 };
 use js_sys::Uint8Array;
 use std::cell::RefCell;
@@ -413,6 +413,7 @@ async fn dispatch(
             peer_id,
             enabled,
         } => handle_set_inspect_enabled(state, request_id, peer_id, enabled),
+        Request::MemoryStats { request_id } => handle_memory_stats(state, request_id),
     }
 }
 
@@ -2256,6 +2257,43 @@ async fn handle_renew_peer(
             detail: None,
         });
     Response::RenewPeer { request_id, result }
+}
+
+/// What this worker holds: its own WebAssembly heap (the page's figure does not
+/// include it) and each OPFS store's figures. Answered before `Init` completes
+/// too, with no stores, so the Monitor can show the heap of a worker still booting.
+fn handle_memory_stats(state: Rc<RefCell<WorkerState>>, request_id: RequestId) -> Response {
+    let wasm_bytes = wasm_bindgen::memory()
+        .unchecked_into::<js_sys::WebAssembly::Memory>()
+        .buffer()
+        .unchecked_into::<js_sys::ArrayBuffer>()
+        .byte_length() as u64;
+    let st = state.borrow();
+    let stores = st
+        .sdk
+        .as_ref()
+        .map(|sdk| {
+            sdk.peer_ids()
+                .into_iter()
+                .filter_map(|id| {
+                    let h = sdk.peer(id)?.opfs_health()?;
+                    Some(WireStoreMemory {
+                        peer_id: id.to_string(),
+                        resident_bytes: h.resident_bytes,
+                        held_large_count: h.held_large_count as u64,
+                        held_large_bytes: h.held_large_bytes,
+                        disk_reads: h.disk_reads,
+                        disk_read_errors: h.disk_read_errors,
+                        journal_bytes: h.journal_bytes,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Response::MemoryStats {
+        request_id,
+        result: Ok(WireMemoryStats { wasm_bytes, stores }),
+    }
 }
 
 fn handle_set_inspect_enabled(

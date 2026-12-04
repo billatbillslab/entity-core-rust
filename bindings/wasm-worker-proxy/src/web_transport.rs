@@ -251,6 +251,7 @@ fn request_request_id(req: &Request) -> RequestId {
         | Request::Subscribe { request_id, .. }
         | Request::Unsubscribe { request_id, .. }
         | Request::SetInspectEnabled { request_id, .. }
+        | Request::MemoryStats { request_id }
         | Request::ContentGet { request_id, .. }
         | Request::ContentPut { request_id, .. }
         | Request::ContentHas { request_id, .. } => *request_id,
@@ -286,6 +287,7 @@ fn response_request_id(resp: &Response) -> RequestId {
         | Response::Subscribe { request_id, .. }
         | Response::Unsubscribe { request_id, .. }
         | Response::SetInspectEnabled { request_id, .. }
+        | Response::MemoryStats { request_id, .. }
         | Response::ContentGet { request_id, .. }
         | Response::ContentPut { request_id, .. }
         | Response::ContentHas { request_id, .. } => *request_id,

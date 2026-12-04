@@ -8517,7 +8517,7 @@ fn decode_policy_grants_at(shared: &Arc<PeerShared>, path: &str) -> Option<Match
             content_store: shared.content_store.clone(),
             location_index: shared.location_index.clone(),
         };
-        if shared.content_store.get(&m).is_none() || entity_protocol::is_revoked(&m, &view) {
+        if !shared.content_store.has(&m) || entity_protocol::is_revoked(&m, &view) {
             tracing::debug!(
                 path = %path,
                 minted_under = %m,

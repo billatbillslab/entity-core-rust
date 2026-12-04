@@ -112,9 +112,9 @@ pub async fn ensure_closure(
     // a perpetual `missing` (PendingSync).
     {
         let mut retries: u32 = 0;
-        while store.get(&blob_hash).is_none() {
+        while !store.has(&blob_hash) {
             fetch_and_store(dispatcher, store, &[blob_hash], namespace).await?;
-            if store.get(&blob_hash).is_some() {
+            if store.has(&blob_hash) {
                 break;
             }
             retries += 1;
@@ -130,10 +130,7 @@ pub async fn ensure_closure(
 
     // Step 3/4 — drain missing chunks in GET_BATCH_SIZE windows with
     // partial-sync retries.
-    let mut missing_local: Vec<Hash> = chunk_hashes
-        .into_iter()
-        .filter(|h| store.get(h).is_none())
-        .collect();
+    let mut missing_local: Vec<Hash> = chunk_hashes.into_iter().filter(|h| !store.has(h)).collect();
     let mut retries: u32 = 0;
     while !missing_local.is_empty() {
         for window in missing_local.chunks(GET_BATCH_SIZE) {
@@ -141,7 +138,7 @@ pub async fn ensure_closure(
         }
         let still_missing: Vec<Hash> = missing_local
             .into_iter()
-            .filter(|h| store.get(h).is_none())
+            .filter(|h| !store.has(h))
             .collect();
         if still_missing.is_empty() {
             return Ok(());

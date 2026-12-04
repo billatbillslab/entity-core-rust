@@ -1087,7 +1087,7 @@ pub fn stored_authority_live(
         }
     }
     match minted_under {
-        Some(m) => view.content_store.get(&m).is_some() && !is_revoked(&m, view),
+        Some(m) => view.content_store.has(&m) && !is_revoked(&m, view),
         None => true,
     }
 }

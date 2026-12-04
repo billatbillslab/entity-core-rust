@@ -169,11 +169,13 @@ impl RevisionEngine {
                 continue;
             }
             if !config.exclude_types.is_empty() {
-                if let Some(entity) = store.get(&hash) {
+                // The header, not the body: a body a store keeps on disk is
+                // `None` to `get`, which would read as *not excluded*.
+                if let Some(header) = store.header(&hash) {
                     if config
                         .exclude_types
                         .iter()
-                        .any(|p| glob_match(p, &entity.entity_type))
+                        .any(|p| glob_match(p, &header.entity_type))
                     {
                         continue;
                     }
@@ -2367,6 +2369,74 @@ mod tests {
         let bindings = trie::collect_all_bindings(store.as_ref(), emitted, "");
         assert!(bindings.contains_key("a"));
         assert!(!bindings.contains_key("b"), "excluded by type, at the trie");
+    }
+
+    /// `exclude_types` classifies by the HEADER: a store that keeps a large
+    /// body on disk answers `get` with `None`, which read as *not excluded*
+    /// and committed the entity (`DESIGN-2026-11-15-b`, P2b). Both paths —
+    /// auto-version and the explicit commit — over a cold store.
+    #[test]
+    fn exclude_types_holds_for_a_body_that_is_not_in_memory() {
+        let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let store: Arc<dyn ContentStore> = cold.clone();
+        let li = Arc::new(MemoryLocationIndex::new());
+        let peer_id = test_peer_id();
+        let engine = RevisionEngine::new(store.clone(), li.clone(), peer_id.clone());
+        let ph = test_ph(&peer_id, "project/");
+
+        let mut cfg = base_config("project/", true);
+        cfg.exclude_types = vec!["*-draft".to_string()];
+        let cfg_hash = store.put(make_config_entity(&cfg)).unwrap();
+        li.set(&crate::rev_config_path(&peer_id, &ph), cfg_hash);
+
+        let note = entity_ecf::to_ecf(&entity_ecf::text("keep"));
+        let keep = store.put(Entity::new("app/note", note).unwrap()).unwrap();
+        li.set(&format!("/{peer_id}/project/a"), keep);
+        let large = vec![0u8; entity_store::LARGE_BODY_BYTES + 1];
+        let dropped = store
+            .put(Entity::new("app/note-draft", large).unwrap())
+            .unwrap();
+        li.set(&format!("/{peer_id}/project/b"), dropped);
+        assert!(
+            store.get(&dropped).is_none(),
+            "fixture: the draft's body is cold"
+        );
+
+        let tracked = trie::build_trie(
+            store.as_ref(),
+            &std::collections::BTreeMap::from([
+                ("a".to_string(), keep),
+                ("b".to_string(), dropped),
+            ]),
+        )
+        .unwrap();
+        seed_tracked_root(&li, &peer_id, "project/", tracked);
+        engine
+            .on_tree_change(
+                &event_for(&peer_id, "project/a", keep),
+                &mut ExecutionContext::default(),
+            )
+            .unwrap();
+        let head = li.get(&crate::rev_head_path(&peer_id, &ph)).expect("head");
+        let emitted = decode_revision_entry(&store.get(&head).unwrap())
+            .unwrap()
+            .root;
+        let bindings = trie::collect_all_bindings(store.as_ref(), emitted, "");
+        assert!(bindings.contains_key("a"));
+        assert!(
+            !bindings.contains_key("b"),
+            "auto-version: excluded by type, cold or not"
+        );
+
+        let (_, commit_root, _) =
+            crate::commit_logic::perform_commit(store.as_ref(), li.as_ref(), "project/", &peer_id)
+                .unwrap();
+        let committed = trie::collect_all_bindings(store.as_ref(), commit_root, "");
+        assert!(committed.contains_key("a"));
+        assert!(
+            !committed.contains_key("b"),
+            "commit: excluded by type, cold or not"
+        );
     }
 
     #[test]

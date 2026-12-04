@@ -1165,6 +1165,14 @@ impl ContentStore for NotifyingContentStore {
         self.inner.has(hash)
     }
 
+    fn header(&self, hash: &Hash) -> Option<Header> {
+        self.inner.header(hash)
+    }
+
+    fn load<'a>(&'a self, hash: &'a Hash) -> LoadFuture<'a> {
+        self.inner.load(hash)
+    }
+
     fn remove(&self, hash: &Hash) -> bool {
         self.inner.remove(hash)
     }
@@ -1173,6 +1181,36 @@ impl ContentStore for NotifyingContentStore {
         self.inner.len()
     }
 }
+
+/// What an entity is, without its body: its type and how many bytes its body is.
+///
+/// For a caller that needs only to classify or count an entity — a type filter, a
+/// size total — so it never reads, or clones, a body (`DESIGN-2026-11-15-b` §2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Header {
+    pub entity_type: String,
+    /// `entity.data.len()`.
+    pub size: u64,
+}
+
+impl Header {
+    pub fn of(entity: &Entity) -> Self {
+        Self {
+            entity_type: entity.entity_type.clone(),
+            size: entity.data.len() as u64,
+        }
+    }
+}
+
+/// What [`ContentStore::load`] returns: `Send` on native, where handlers are
+/// `Send`; not on wasm, where a store's futures (IndexedDB) cannot be. The same
+/// split as `entity_handler::Handler`.
+#[cfg(not(target_arch = "wasm32"))]
+pub type LoadFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<Entity>> + Send + 'a>>;
+/// What [`ContentStore::load`] returns (wasm: not `Send`).
+#[cfg(target_arch = "wasm32")]
+pub type LoadFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Option<Entity>> + 'a>>;
 
 /// A content-addressed entity store.
 ///
@@ -1187,6 +1225,27 @@ pub trait ContentStore: Send + Sync {
 
     /// Check whether an entity exists.
     fn has(&self, hash: &Hash) -> bool;
+
+    /// The entity's type and size, without its body. Ask this, never
+    /// `get(..).map(|e| e.entity_type)`, when the body is not needed: a store
+    /// that keeps large bodies on disk answers a header from memory and a
+    /// synchronous `get` of a large body with `None`.
+    ///
+    /// The default reads the body; a store that can answer without it does.
+    fn header(&self, hash: &Hash) -> Option<Header> {
+        self.get(hash).map(|e| Header::of(&e))
+    }
+
+    /// Any held body, in memory or not. **The read for a caller that can
+    /// await**: a store that keeps large bodies on disk reads one here, where
+    /// a synchronous `get` of it is `None` (`DESIGN-2026-11-15-b` §2).
+    ///
+    /// The body comes back by value and the caller holds it as long as it
+    /// needs it; nothing is pinned. The default is `get`, which is the whole
+    /// answer for a store that keeps every body in memory.
+    fn load<'a>(&'a self, hash: &'a Hash) -> LoadFuture<'a> {
+        Box::pin(std::future::ready(self.get(hash)))
+    }
 
     /// Remove an entity. Returns true if it was present.
     fn remove(&self, hash: &Hash) -> bool;
@@ -1518,6 +1577,17 @@ impl Default for MemoryContentStore {
 
 impl MemoryContentStore {
     /// Return all stored entities as (hash, entity) pairs.
+    /// The stored size of one entity (`2 + type + data`, the IndexedDB value
+    /// layout) without cloning its body: a removal accounts for the bytes it
+    /// frees, and a clone to measure would copy a 2 MiB chunk to learn its size.
+    pub fn body_len(&self, hash: &Hash) -> Option<usize> {
+        self.entities
+            .read()
+            .unwrap()
+            .get(hash)
+            .map(|e| 2 + e.entity_type.len() + e.data.len())
+    }
+
     pub fn entries(&self) -> Vec<(Hash, Entity)> {
         self.entities
             .read()
@@ -1541,6 +1611,10 @@ impl ContentStore for MemoryContentStore {
 
     fn has(&self, hash: &Hash) -> bool {
         self.entities.read().unwrap().contains_key(hash)
+    }
+
+    fn header(&self, hash: &Hash) -> Option<Header> {
+        self.entities.read().unwrap().get(hash).map(Header::of)
     }
 
     fn remove(&self, hash: &Hash) -> bool {
@@ -1666,11 +1740,22 @@ impl LocationIndex for MemoryLocationIndex {
     }
 }
 
+/// A body over this many bytes is *large*: what a cold-body store keeps on disk
+/// rather than in memory (`DESIGN-2026-11-15-b` §1). Everything else — headers,
+/// small bodies, locations — stays resident, so a synchronous `get` of it is
+/// always answered.
+pub const LARGE_BODY_BYTES: usize = 64 * 1024;
+
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
+
 pub mod retention;
 pub use retention::{
     bound_effect, effect_at, is_bound_anywhere, is_held, AuthorityReader, BoundRetention,
     RetentionEndHook, Retentions,
 };
+
+pub mod flush_policy;
 
 #[cfg(feature = "sqlite")]
 pub mod sqlite;

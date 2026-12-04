@@ -75,9 +75,11 @@ type MessageClosures = Rc<RefCell<Vec<Closure<dyn FnMut(MessageEvent)>>>>;
 /// `MessagePort` pump. See [`attach_inbox`] for why this must exist.
 type Inbox = Rc<RefCell<Vec<Vec<u8>>>>;
 
-/// Plain `Event` listeners on the data channel, retained for the session's
-/// life for the same reason as [`MessageClosures`].
-type ChannelHooks = RefCell<Vec<Closure<dyn FnMut(Event)>>>;
+/// Plain `Event` listeners, retained for the session's life for the same reason
+/// as [`MessageClosures`]. The name is the data channel event the closure was
+/// added for; `None` is the peer connection's `onconnectionstatechange` slot.
+/// [`WebRtcSession`]'s `Drop` needs both to take each one off again.
+type ChannelHooks = RefCell<Vec<(Option<&'static str>, Closure<dyn FnMut(Event)>)>>;
 
 /// The largest single `RTCDataChannel.send()` [`PortPump`] will ever make.
 ///
@@ -757,10 +759,10 @@ impl WebRtcSession {
         self.pumps.borrow_mut().push(port_to_dc);
         self.kept_ports.borrow_mut().push(ours);
         let mut hooks = self.channel_hooks.borrow_mut();
-        hooks.push(on_low);
-        hooks.push(on_error);
-        hooks.push(on_close);
-        hooks.push(on_conn_state);
+        hooks.push((Some("bufferedamountlow"), on_low));
+        hooks.push((Some("error"), on_error));
+        hooks.push((Some("close"), on_close));
+        hooks.push((None, on_conn_state));
         drop(hooks);
 
         Ok(for_worker)
@@ -768,6 +770,39 @@ impl WebRtcSession {
 
     pub(crate) fn close(&self) {
         self.pc.close();
+    }
+}
+
+/// ⛔ **Take every handler off the JS objects before the closures behind them
+/// are freed.** The `RTCPeerConnection`, its data channel and our port outlive
+/// this struct on the JS side, and events already queued for them still fire:
+/// `close()` queues the channel's `close`, gathering keeps queueing
+/// `icecandidate`. A closure freed under a live slot throws *closure invoked
+/// recursively or after being dropped* — measured 2026-11-14 on every peer
+/// departure in `e2e-webrtc-shared-folder` (a failed re-dial: `discard_session`
+/// closes the `pc`, then drops the session). Detached, a late event finds no
+/// listener and does nothing, which is all a discarded session should do.
+///
+/// Not an EOF path: a session is dropped only after `WebRtcClose` or a failed
+/// negotiation, and a live one is retained for the connection's life — so no
+/// connection anybody is using loses its `close` → EOF here.
+impl Drop for WebRtcSession {
+    fn drop(&mut self) {
+        self.pc.set_onicecandidate(None);
+        self.pc.set_ondatachannel(None);
+        self.pc.set_onconnectionstatechange(None);
+        if let Some(dc) = self.channel.borrow().as_ref() {
+            dc.set_onmessage(None);
+            for (event, hook) in self.channel_hooks.borrow().iter() {
+                if let Some(event) = event {
+                    let _ = dc
+                        .remove_event_listener_with_callback(event, hook.as_ref().unchecked_ref());
+                }
+            }
+        }
+        for port in self.kept_ports.borrow().iter() {
+            port.set_onmessage(None);
+        }
     }
 }
 

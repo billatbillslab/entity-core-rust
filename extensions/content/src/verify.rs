@@ -76,6 +76,25 @@ pub fn reassemble(store: &Arc<dyn ContentStore>, blob_hash: &Hash) -> Result<Vec
     Ok(out)
 }
 
+/// [`reassemble`] for a caller that can await: each chunk is read with
+/// `ContentStore::load`, so a chunk the store keeps on disk is read rather
+/// than reported missing (`DESIGN-2026-11-15-b`). The blob entity itself is
+/// small and is read synchronously.
+pub async fn reassemble_async(
+    store: &Arc<dyn ContentStore>,
+    blob_hash: &Hash,
+) -> Result<Vec<u8>, VerifyError> {
+    let (total_size, chunk_hashes) = decode_blob(store, blob_hash)?;
+    let mut out: Vec<u8> = Vec::with_capacity(total_size as usize);
+    for ch in &chunk_hashes {
+        let chunk = store.load(ch).await.ok_or(VerifyError::ChunkMissing(*ch))?;
+        let payload = chunk_payload_bytes(&chunk)
+            .map_err(|e| VerifyError::BadBlob(format!("chunk decode: {}", e)))?;
+        out.extend_from_slice(&payload);
+    }
+    Ok(out)
+}
+
 /// Streaming variant of [`reassemble`] per DOMAIN-LOCAL-FILES v1.3 §5.3
 /// L4 SHOULD. Walks the chunk list in order, fetching one chunk at a
 /// time from the store and writing its payload to the caller's sink.

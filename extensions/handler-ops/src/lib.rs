@@ -501,7 +501,7 @@ impl HandlersHandler {
                 }
             }
             for e in to_persist {
-                if self.content_store.get(&e.content_hash).is_none() {
+                if !self.content_store.has(&e.content_hash) {
                     let _ = self.content_store.put(e);
                 }
             }

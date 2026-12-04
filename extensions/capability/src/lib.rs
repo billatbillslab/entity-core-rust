@@ -984,7 +984,7 @@ impl CapabilityHandler {
         let mut presented_chain: Vec<Entity> = Vec::new();
         if let Some(h) = ctx.capability_hash {
             if let Some(e) = ctx.included.get(&h) {
-                if self.content_store.get(&h).is_none() {
+                if !self.content_store.has(&h) {
                     let _ = self.content_store.put(e.clone());
                 }
             }
@@ -1012,7 +1012,7 @@ impl CapabilityHandler {
                     .ok()
                     .and_then(|t| t.parent);
                 presented_chain.push(link.clone());
-                if self.content_store.get(&h).is_none() {
+                if !self.content_store.has(&h) {
                     let _ = self.content_store.put(link);
                 }
                 cursor = next;
@@ -1022,7 +1022,7 @@ impl CapabilityHandler {
             // so it cannot be fetched by hash.
             for e in ctx.included.values() {
                 if (e.entity_type == "system/signature" || e.entity_type == TYPE_PEER)
-                    && self.content_store.get(&e.content_hash).is_none()
+                    && !self.content_store.has(&e.content_hash)
                 {
                     let _ = self.content_store.put(e.clone());
                 }

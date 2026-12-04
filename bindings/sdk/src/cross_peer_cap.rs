@@ -113,12 +113,7 @@ impl PeerContext {
         // when CollectChainBundle needs it; making the entity
         // reachable from the store here is cheap and removes a
         // bundle-time precondition.
-        if self
-            .shared
-            .content_store
-            .get(&parent_cap.content_hash)
-            .is_none()
-        {
+        if !self.shared.content_store.has(&parent_cap.content_hash) {
             self.shared
                 .content_store
                 .put(parent_cap.clone())

@@ -2806,7 +2806,8 @@ impl RevisionHandler {
 
         for h in &hashes {
             if valid_hashes.contains(h) {
-                if let Some(entity) = self.content_store.get(h) {
+                // `load`: a value may be a large body the store keeps on disk.
+                if let Some(entity) = self.content_store.load(h).await {
                     found.push(entity_ecf::Value::Bytes(h.to_bytes().to_vec()));
                     included.insert(*h, entity);
                 } else {
@@ -3394,18 +3395,19 @@ fn collect_missing_pull_hashes(store: &dyn ContentStore, root: Hash) -> Vec<Hash
         if h.is_zero() || !seen.insert(h) {
             return;
         }
-        let node_ent = match store.get(&h) {
-            Some(e) => e,
-            None => {
-                // Trie node not local yet — request it.
-                missing.push(h);
-                return;
-            }
+        let Some(header) = store.header(&h) else {
+            // Trie node not local yet — request it.
+            missing.push(h);
+            return;
         };
-        if node_ent.entity_type != trie::TYPE_TREE_SNAPSHOT_NODE {
-            // Leaf data entity already present; nothing to walk.
+        if header.entity_type != trie::TYPE_TREE_SNAPSHOT_NODE {
+            // Leaf data entity already present; nothing to walk, and its body
+            // (which may be large) is not read.
             return;
         }
+        let Some(node_ent) = store.get(&h) else {
+            return;
+        };
         let nd = match trie::SnapshotNodeData::from_cbor(&node_ent.data) {
             Some(d) => d,
             None => return,
@@ -3417,7 +3419,7 @@ fn collect_missing_pull_hashes(store: &dyn ContentStore, root: Hash) -> Vec<Hash
             match entry {
                 trie::Entry::Bucket(tuples) => {
                     for (_, value_hash) in tuples {
-                        if !value_hash.is_zero() && store.get(value_hash).is_none() {
+                        if !value_hash.is_zero() && !store.has(value_hash) {
                             missing.push(*value_hash);
                         }
                     }
@@ -3722,7 +3724,9 @@ pub(crate) mod commit_logic {
                         continue;
                     }
                     if !cfg.exclude_types.is_empty() {
-                        if let Some(entity) = content_store.get(hash) {
+                        // The header, not the body: a cold large body is
+                        // `None` to `get`, which would read as *not excluded*.
+                        if let Some(header) = content_store.header(hash) {
                             // REV-GLOB-TYPES-1: §2.4's four forms apply to the
                             // type-name subject too — `app/*` and `*-draft` both
                             // match here. This was an exact comparison, which
@@ -3731,7 +3735,7 @@ pub(crate) mod commit_logic {
                             if cfg
                                 .exclude_types
                                 .iter()
-                                .any(|pat| crate::engine::glob_match(pat, &entity.entity_type))
+                                .any(|pat| crate::engine::glob_match(pat, &header.entity_type))
                             {
                                 continue;
                             }

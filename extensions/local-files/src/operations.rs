@@ -245,7 +245,7 @@ pub(crate) async fn handle_write(h: &LocalFilesHandler, ctx: &HandlerContext) ->
                 Ok((bh, len))
             } else {
                 let bh = content_hash.unwrap();
-                if cs.get(&bh).is_none() {
+                if !cs.has(&bh) {
                     return Err((
                         404,
                         "content_not_found".into(),

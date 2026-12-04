@@ -199,7 +199,22 @@ impl SystemContentHandler {
                 continue;
             }
 
-            let resolved_entity = match self.content_store.get(&h) {
+            // The header first: a body that will not fit the frame is routed
+            // to `missing` without being read, which matters when reading it
+            // is a disk read (a large body kept cold, DESIGN-2026-11-15-b).
+            let held = match self.content_store.header(&h) {
+                Some(header) => {
+                    let next = used.saturating_add(header_entry_cost(&header));
+                    if next > budget && !included.is_empty() {
+                        budget_exhausted = true;
+                        missing.push(h);
+                        continue;
+                    }
+                    self.content_store.load(&h).await
+                }
+                None => None,
+            };
+            let resolved_entity = match held {
                 Some(entity) => Some(entity),
                 None => {
                     // CONTENT v3.7 miss-hook (per
@@ -551,10 +566,16 @@ impl Handler for SystemContentHandler {
 /// would require pre-serializing each entity, doubling the cost of a
 /// `get` call.
 fn included_entry_cost(entity: &Entity) -> u64 {
-    let type_len = entity.entity_type.len() as u64;
-    let data_len = entity.data.len() as u64;
+    header_entry_cost(&entity_store::Header::of(entity))
+}
+
+/// [`included_entry_cost`] from the header alone, so it is known before the
+/// body is read.
+fn header_entry_cost(header: &entity_store::Header) -> u64 {
     // 33 (hash key) + 32 (entry framing + map overhead) + type + data
-    65u64.saturating_add(type_len).saturating_add(data_len)
+    65u64
+        .saturating_add(header.entity_type.len() as u64)
+        .saturating_add(header.size)
 }
 
 fn encode_content_response(found: &[Hash], missing: &[Hash]) -> Vec<u8> {

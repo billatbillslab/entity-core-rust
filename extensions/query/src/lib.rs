@@ -184,7 +184,7 @@ impl QueryHandler {
         }
     }
 
-    fn handle_find(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_find(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         let expr = parse_expression(&ctx.params)?;
         let constraints = parse_constraints(&ctx.matching_grant);
 
@@ -299,8 +299,10 @@ impl QueryHandler {
 
         if expr.include_entities {
             let mut included = HashMap::new();
+            // `load`, not `get`: a large body need not be in memory, and a
+            // synchronous `get` of one is `None`, silently left out (`B-153`).
             for m in &page {
-                if let Some(entity) = self.content_store.get(&m.hash) {
+                if let Some(entity) = self.content_store.load(&m.hash).await {
                     included.insert(m.hash, entity);
                 }
             }
@@ -359,11 +361,12 @@ impl QueryHandler {
                 type_entries
                     .into_iter()
                     .map(|e| {
-                        // Get entity type from the cache via content store lookup
+                        // The type from the header: no body read, and right for a
+                        // large body that is not in memory (`get` answered "").
                         let entity_type = self
                             .content_store
-                            .get(&e.hash)
-                            .map(|ent| ent.entity_type)
+                            .header(&e.hash)
+                            .map(|h| h.entity_type)
                             .unwrap_or_default();
                         QueryMatch {
                             path: e.path,
@@ -432,8 +435,8 @@ impl QueryHandler {
                         .map(|e| {
                             let entity_type = self
                                 .content_store
-                                .get(&e.hash)
-                                .map(|ent| ent.entity_type)
+                                .header(&e.hash)
+                                .map(|h| h.entity_type)
                                 .unwrap_or_default();
                             QueryMatch {
                                 path: e.path,
@@ -653,7 +656,7 @@ impl QueryHandler {
 impl Handler for QueryHandler {
     async fn handle(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         match ctx.operation.as_str() {
-            "find" => self.handle_find(ctx),
+            "find" => self.handle_find(ctx).await,
             "count" => self.handle_count(ctx),
             _ => Ok(HandlerResult::error(
                 STATUS_NOT_SUPPORTED,
@@ -1188,6 +1191,59 @@ mod tests {
         let map = val.as_map().unwrap();
         let has_included = map.iter().any(|(k, _)| k.as_text() == Some("included"));
         assert!(has_included, "envelope should contain included entities");
+    }
+
+    /// A large body need not be in memory (`B-153`): a match still carries its
+    /// type (it came back `""` from a `get`), and `include_entities` still
+    /// includes it (it was silently left out). Over `ColdBodiesStore`, where a
+    /// synchronous `get` of a large body is `None`.
+    #[tokio::test]
+    async fn a_large_body_not_in_memory_is_typed_and_included() {
+        let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let li = Arc::new(MemoryLocationIndex::new());
+        let indexes = Arc::new(QueryIndexes::new());
+        let handler = QueryHandler::new(
+            indexes.clone(),
+            cold.clone() as Arc<dyn ContentStore>,
+            li.clone() as Arc<dyn LocationIndex>,
+            "test_peer".to_string(),
+        );
+        let large = Entity::new(
+            "app/doc",
+            entity_ecf::to_ecf(&entity_ecf::bytes(vec![
+                7;
+                entity_store::LARGE_BODY_BYTES + 1
+            ])),
+        )
+        .unwrap();
+        let hash = cold.put(large.clone()).unwrap();
+        li.set("/test_peer/docs/big", hash);
+        indexes.add_entries_for_entity("/test_peer/docs/big", &large);
+        assert!(
+            cold.get(&hash).is_none(),
+            "the double keeps it out of memory"
+        );
+
+        let ctx = make_find_ctx(entity_ecf::cbor_map! {
+            "type_filter" => entity_ecf::text("app/doc"),
+            "include_entities" => entity_ecf::bool_val(true)
+        });
+        let result = handler.handle(&ctx).await.unwrap();
+        assert_eq!(result.status, STATUS_OK);
+        let envelope: Value = ciborium::from_reader(result.result.data.as_slice()).unwrap();
+        let field = |v: &Value, k: &str| {
+            v.as_map()
+                .unwrap()
+                .iter()
+                .find(|(key, _)| key.as_text() == Some(k))
+                .map(|(_, v)| v.clone())
+        };
+        let included = field(&envelope, "included").expect("the large body is included");
+        assert_eq!(included.as_map().unwrap().len(), 1);
+        let root = field(&field(&envelope, "root").unwrap(), "data").unwrap();
+        let matches = field(&root, "matches").unwrap();
+        let first = &matches.as_array().unwrap()[0];
+        assert_eq!(field(first, "type").unwrap().as_text(), Some("app/doc"));
     }
 
     #[tokio::test]

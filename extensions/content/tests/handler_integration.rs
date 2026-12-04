@@ -298,6 +298,51 @@ fn ingest_envelope_rejects_both_entity_and_envelope() {
     assert_error_kind(&res, STATUS_BAD_REQUEST, "ambiguous_input");
 }
 
+// --- a large body kept out of memory (DESIGN-2026-11-15-b) ---------
+
+/// `get` serves a large body a store keeps on disk: it is read with `load`,
+/// not a synchronous `get` that answers `None` for it. And a body that will
+/// not fit the frame is not read at all — the budget is checked on the header.
+#[test]
+fn get_serves_a_cold_large_body_and_does_not_read_one_that_will_not_fit() {
+    let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    let store: Arc<dyn ContentStore> = cold.clone();
+    let big = entity_store::LARGE_BODY_BYTES * 2;
+    let handler =
+        SystemContentHandler::new(PEER_ID, store.clone()).with_frame_budget(big as u64 + 1024);
+    let first = store
+        .put(Entity::new("system/content/chunk", vec![1u8; big]).unwrap())
+        .unwrap();
+    let second = store
+        .put(Entity::new("system/content/chunk", vec![2u8; big]).unwrap())
+        .unwrap();
+
+    let params = Entity::new(
+        "system/content/get-request",
+        entity_ecf::to_ecf(&cbor_map! {
+            "hashes" => Value::Array(vec![hash_record(&first), hash_record(&second)])
+        }),
+    )
+    .unwrap();
+    let res = run(&handler, "get", params, /*with_resource=*/ true);
+    assert_eq!(res.status, STATUS_OK);
+    assert_eq!(
+        res.included.get(&first).map(|e| e.data.len()),
+        Some(big),
+        "served, though cold"
+    );
+    assert!(
+        !res.included.contains_key(&second),
+        "over the frame: routed to missing"
+    );
+    assert_eq!(cold.cold_misses(), 0, "no synchronous get of a cold body");
+    assert_eq!(
+        cold.loads(),
+        1,
+        "and the one that did not fit was never read"
+    );
+}
+
 // --- frame budget (CONTENT v3.6 §6.2 / §4.2 Amendment 1) -------------
 
 #[test]

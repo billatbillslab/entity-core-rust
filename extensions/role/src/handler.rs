@@ -739,7 +739,7 @@ impl RoleHandler {
         // mint whose bytes this peer already holds takes a later `created_at`.
         let mut token = token;
         let mut cap_entity = token.to_entity().map_err(|e| e.to_string())?;
-        while self.content_store.get(&cap_entity.content_hash).is_some() {
+        while self.content_store.has(&cap_entity.content_hash) {
             token.created_at += 1;
             cap_entity = token.to_entity().map_err(|e| e.to_string())?;
         }

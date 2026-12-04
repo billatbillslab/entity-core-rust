@@ -209,6 +209,45 @@ async fn ensure_closure_skips_already_local_blob() {
 }
 
 #[tokio::test]
+async fn ensure_closure_does_not_refetch_held_cold_chunks() {
+    // A store may hold a large body without keeping it in memory
+    // (DESIGN-2026-11-15-b): `has` is true and a synchronous `get` is
+    // `None`. The closure is complete if every hash is HELD, so a second
+    // pass over a complete closure dispatches nothing.
+    let remote: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+    let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    let local: Arc<dyn ContentStore> = cold.clone();
+
+    // 3 MiB of uniform bytes → chunks well over the 64 KiB line.
+    let payload = vec![0x5Au8; 3 * 1024 * 1024];
+    let blob_hash = build_remote_blob_and_return_hash(&remote, &payload);
+
+    ensure_closure(
+        &RemoteStoreDispatcher::new(remote.clone()),
+        &local,
+        blob_hash,
+        NAMESPACE,
+    )
+    .await
+    .expect("first pass fetches the closure");
+    assert!(
+        cold.cold_misses() == 0,
+        "the first pass never asked get() whether a chunk is held"
+    );
+
+    let again = RemoteStoreDispatcher::new(remote.clone());
+    ensure_closure(&again, &local, blob_hash, NAMESPACE)
+        .await
+        .expect("a held closure is complete");
+    assert_eq!(
+        *again.call_count.lock().unwrap(),
+        0,
+        "held chunks are not fetched again"
+    );
+    assert_eq!(cold.cold_misses(), 0);
+}
+
+#[tokio::test]
 async fn ensure_closure_batches_at_get_batch_size() {
     let remote: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
     let local: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
@@ -377,4 +416,22 @@ async fn ensure_closure_503_response_redrives_at_next_iteration() {
 
     let bytes = entity_content::reassemble(&local, &blob_hash).unwrap();
     assert_eq!(bytes, payload);
+}
+
+#[tokio::test]
+async fn reassemble_async_reads_chunks_the_store_keeps_on_disk() {
+    let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    let local: Arc<dyn ContentStore> = cold.clone();
+    let payload: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let blob_hash = build_remote_blob_and_return_hash(&local, &payload);
+
+    assert!(
+        entity_content::reassemble(&local, &blob_hash).is_err(),
+        "fixture: the sync walk cannot see a cold chunk"
+    );
+    let bytes = entity_content::reassemble_async(&local, &blob_hash)
+        .await
+        .expect("the async walk reads it");
+    assert_eq!(bytes, payload);
+    assert!(cold.loads() >= 2, "every chunk was read from 'disk'");
 }

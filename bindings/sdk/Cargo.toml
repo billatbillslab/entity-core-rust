@@ -91,3 +91,4 @@ js-sys = "0.3"
 # builds only — a dev-dependency's features never reach a consumer.
 [dev-dependencies]
 entity-peer = { path = "../../core/peer", default-features = false, features = ["capability-handler"] }
+entity-store = { workspace = true, features = ["testing"] }

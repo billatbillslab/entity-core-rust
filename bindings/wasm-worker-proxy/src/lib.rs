@@ -87,7 +87,8 @@ pub use web_transport::WebTransport;
 use entity_wasm_worker_protocol::{
     CasFailure, ConnectPeerOk, CreatePeerOk, Event, InitParams, Request, RequestId, Response,
     SubId, WireCaps, WireEntity, WireExecuteOptions, WireHandlerInfo, WireHandlerResult, WireHash,
-    WireListingEntry, WirePeerMetadata, WireQueryResults, WireTypeInfo, PROTOCOL_VERSION,
+    WireListingEntry, WireMemoryStats, WirePeerMetadata, WireQueryResults, WireTypeInfo,
+    PROTOCOL_VERSION,
 };
 use futures::channel::{mpsc, oneshot};
 use futures::StreamExt;
@@ -1200,6 +1201,27 @@ impl<T: Transport> WorkerProxy<T> {
                 request_id: _,
                 result,
             }) => result.map_or(Ok(()), |e| Err(ProxyError::from(e))),
+            Ok(other) => Err(ProxyError::UnexpectedResponse(format!("{:?}", other))),
+            Err(_) => Err(ProxyError::Cancelled),
+        }
+    }
+
+    /// What the worker holds in memory: its WebAssembly heap and each OPFS
+    /// store's figures (`Request::MemoryStats`, v16). The page's own memory
+    /// figures do not include a worker's.
+    pub async fn memory_stats(&self) -> Result<WireMemoryStats, ProxyError> {
+        if self.terminated.get() {
+            return Err(ProxyError::Terminated);
+        }
+        let request_id = self.alloc_id();
+        let rx = self
+            .transport
+            .send_request(Request::MemoryStats { request_id });
+        match rx.await {
+            Ok(Response::MemoryStats {
+                request_id: _,
+                result,
+            }) => result.map_err(ProxyError::from),
             Ok(other) => Err(ProxyError::UnexpectedResponse(format!("{:?}", other))),
             Err(_) => Err(ProxyError::Cancelled),
         }

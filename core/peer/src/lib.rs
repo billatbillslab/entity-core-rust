@@ -541,6 +541,10 @@ pub struct Peer {
     /// to await durability before acknowledging identity/destructive ops.
     #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
     idb_checkpoint: Option<entity_store::idb::IdbCheckpoint>,
+    /// The OPFS content store, typed, present only when the peer was built with
+    /// `.opfs()`: its `health()` is what the Worker arm reports of its memory.
+    #[cfg(all(target_arch = "wasm32", feature = "wasm-persist"))]
+    opfs_store: Option<Arc<entity_store::opfs::OpfsContentStore>>,
 }
 
 impl Peer {
@@ -570,6 +574,13 @@ impl Peer {
     #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
     pub fn idb_checkpoint(&self) -> Option<&entity_store::idb::IdbCheckpoint> {
         self.idb_checkpoint.as_ref()
+    }
+
+    /// What the OPFS store holds, and where: present only when the peer was built
+    /// with `PeerBuilder::opfs()`. The Worker arm's half of `idb_checkpoint().health()`.
+    #[cfg(all(target_arch = "wasm32", feature = "wasm-persist"))]
+    pub fn opfs_health(&self) -> Option<entity_store::opfs::OpfsHealth> {
+        self.opfs_store.as_ref().map(|s| s.health())
     }
 
     pub fn handler_registry(&self) -> &Arc<HandlerRegistry> {
@@ -1298,6 +1309,8 @@ pub struct PeerBuilder {
     /// the SDK/app for identity/destructive-op durability. WASM + IDB only.
     #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
     idb_checkpoint: Option<entity_store::idb::IdbCheckpoint>,
+    #[cfg(all(target_arch = "wasm32", feature = "wasm-persist"))]
+    opfs_store: Option<Arc<entity_store::opfs::OpfsContentStore>>,
 }
 
 impl PeerBuilder {
@@ -1320,6 +1333,8 @@ impl PeerBuilder {
             query_indexes: None,
             #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
             idb_checkpoint: None,
+            #[cfg(all(target_arch = "wasm32", feature = "wasm-persist"))]
+            opfs_store: None,
         }
     }
 
@@ -1649,7 +1664,9 @@ impl PeerBuilder {
             .await
             .map_err(|e| PeerError::BuildError(format!("opfs: {e}")))?;
         let (cs, li) = store.into_parts();
-        self.content_store = Some(Arc::new(cs));
+        let cs = Arc::new(cs);
+        self.opfs_store = Some(cs.clone());
+        self.content_store = Some(cs);
         self.location_index = Some(Arc::new(li));
         // OPFS journals durably (EXTENSION-DURABILITY §4) — self-determine `Stored`.
         self.config.durability_policy.max_self_determinable = durability::DurabilityLevel::Stored;
@@ -3337,6 +3354,8 @@ impl PeerBuilder {
             session_closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
             idb_checkpoint: self.idb_checkpoint,
+            #[cfg(all(target_arch = "wasm32", feature = "wasm-persist"))]
+            opfs_store: self.opfs_store,
         })
     }
 }

@@ -55,7 +55,7 @@ PODMAN_BUILD_CAPS := --memory=$(CAP_MEM) --memory-swap=$(CAP_SWAP) $(_cap_cgp)
 PODMAN_RUN_CAPS   := --memory=$(CAP_MEM) --memory-swap=$(CAP_SWAP) \
                      --pids-limit=$(CAP_PIDS) --cpus=$(CAP_CPUS) $(_cap_cgp)
 
-.PHONY: help build image toolchain test clippy lint fmt check clean wasm godot probe-webkit
+.PHONY: help build image toolchain test clippy clippy-wasm lint fmt check clean wasm godot probe-webkit wasm-test-image test-browser
 
 .DEFAULT_GOAL := help
 
@@ -72,6 +72,8 @@ help:
 	@echo "  check    lint + test + godot (the green gate)"
 	@echo "  clean    remove the build + toolchain images"
 	@echo "  clippy   clippy only · wasm   wasm32 cross-compile check"
+	@echo "  clippy-wasm   clippy on wasm32 for the browser store backends (part of lint)"
+	@echo "  test-browser  the store's browser-only tests in headless Firefox (part of check)"
 	@echo "  godot    clippy + test bindings/godot + the sdk features only it enables"
 	@echo "  probe-webkit  run a browser probe under WebKitGTK (PROBE=<file.html>)"
 
@@ -129,7 +131,16 @@ clippy: toolchain
 # Tier-1 lint = read-only static checks: clippy + rustfmt --check (absorbs the
 # fmt-check that used to live under `fmt`, per ADR-0019).
 lint: toolchain
-	$(call RUN_TOOLCHAIN,cargo clippy --all-targets -- -D warnings && cargo fmt --check)
+	$(call RUN_TOOLCHAIN,cargo clippy --all-targets -- -D warnings && cargo fmt --check \
+	  && cargo clippy --target wasm32-unknown-unknown $(WASM_STORE_CLIPPY) -- -D warnings)
+
+# The browser store backends (`core/store/src/idb.rs`, `opfs.rs`) are
+# `cfg(target_arch = "wasm32")` behind features nothing native turns on, so the
+# native clippy above compiles neither and `make wasm` builds them without
+# linting. This lane is the only thing that reads them for lint.
+WASM_STORE_CLIPPY := -p entity-store --features wasm-idb-persist,wasm-persist,testing --lib --test idb_browser --test opfs_browser
+clippy-wasm: toolchain
+	$(call RUN_TOOLCHAIN,cargo clippy --target wasm32-unknown-unknown $(WASM_STORE_CLIPPY) -- -D warnings)
 
 # Tier-1 fmt = autoformat (writes). Was `cargo fmt --check` (read-only) before
 # ADR-0019 split the write-verb from the check; the --check now lives in lint.
@@ -165,7 +176,7 @@ godot: toolchain
 	$(call RUN_TOOLCHAIN_MEM,$(GODOT_CAP_MEM),cargo clippy -p entity-core-godot --all-targets -- -D warnings && cargo test --release -p entity-core-godot -p entity-sdk)
 
 # Tier-1 check = the green gate (lint + test + the godot lane).
-check: lint test godot
+check: lint test godot test-browser
 
 # ----------------------------------------------------------------------------
 # Per-feature gating sweep — the thing `test` and `clippy` structurally cannot
@@ -204,7 +215,7 @@ features: toolchain
 
 # Tier-1 clean = remove the build artifacts (the runtime + toolchain images).
 clean:
-	-podman rmi $(IMAGE) $(IMAGE)-toolchain
+	-podman rmi $(IMAGE) $(IMAGE)-toolchain $(IMAGE)-wasm-test
 
 # wasm32 cross-compile check. Canonical feature set per CLAUDE.md (excludes
 # websocket — tokio-tungstenite doesn't compile for wasm32-unknown-unknown).
@@ -255,6 +266,33 @@ WASM_SESSION_CRATE := -p entity-session
 WASM_VOCAB_CRATES := -p entity-local-files
 wasm: toolchain
 	$(call RUN_TOOLCHAIN,cargo build --target wasm32-unknown-unknown -p entity-peer --no-default-features --features $(WASM_FEATURES) $(WASM_WORKER_CRATES) $(WASM_SESSION_CRATE) $(WASM_VOCAB_CRATES))
+
+# ----------------------------------------------------------------------------
+# Browser-only tests — a real IndexedDB, in a real Firefox, in the image
+# ----------------------------------------------------------------------------
+# `core/store/tests/idb_browser.rs` is `#![cfg(all(target_arch = "wasm32",
+# feature = "wasm-idb-persist"))]`, so `make test` compiles it to nothing: until
+# this target the IDB backend's durability properties were checked by no gate.
+# The `wasm-test` stage carries the runner (pinned to Cargo.lock's
+# wasm-bindgen), Firefox ESR and geckodriver; the runner launches and kills its
+# own driver, so no Selenium grid, host port or display is involved. Why not a
+# grid: the Dockerfile's `wasm-test` comment. `--shm-size`: Firefox's content
+# processes share memory through /dev/shm, and podman's default is 64 MiB.
+BROWSER_TEST_CRATES := -p entity-store --features wasm-idb-persist,wasm-persist,testing --test idb_browser --test opfs_browser
+wasm-test-image:
+	podman build $(PODMAN_BUILD_CAPS) --target wasm-test -t $(IMAGE)-wasm-test .
+
+test-browser: wasm-test-image
+	mkdir -p $(CARGO_CACHE) $(TARGET_CACHE)
+	podman run --rm $(PODMAN_RUN_CAPS) --shm-size=1g \
+		-e CARGO_TARGET_DIR=/target \
+		-e CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
+		-v $(CURDIR):/work:Z \
+		-v $(CARGO_CACHE):/usr/local/cargo/registry:Z \
+		-v $(TARGET_CACHE):/target:Z \
+		-w /work \
+		$(IMAGE)-wasm-test \
+		sh -c 'cargo test --target wasm32-unknown-unknown $(BROWSER_TEST_CRATES)'
 
 # ----------------------------------------------------------------------------
 # Browser probes — runtime facts a compile cannot establish

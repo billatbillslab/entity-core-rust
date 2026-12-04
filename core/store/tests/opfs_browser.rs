@@ -1,0 +1,409 @@
+//! Real-browser tests for the OPFS backend (`wasm-persist`), the Worker arm's store.
+//!
+//! `FileSystemSyncAccessHandle` exists only in a dedicated worker, so this file runs
+//! in one (`run_in_dedicated_worker`); `idb_browser.rs` runs on a page. `make
+//! test-browser` runs both. Native `cargo test` compiles this file to nothing.
+//!
+//! "Reopen" is a restart: a second `OpfsStore::open` of the same root replays the
+//! journal from disk, as the next boot does.
+
+#![cfg(all(target_arch = "wasm32", feature = "wasm-persist", feature = "testing"))]
+
+use entity_entity::Entity;
+use entity_store::opfs::{OpfsOptions, OpfsStore};
+use entity_store::{ContentStore, LocationIndex};
+use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::JsFuture;
+use wasm_bindgen_test::*;
+use web_sys::{
+    FileSystemDirectoryHandle, FileSystemFileHandle, FileSystemGetDirectoryOptions,
+    FileSystemGetFileOptions, FileSystemReadWriteOptions, FileSystemSyncAccessHandle,
+};
+
+wasm_bindgen_test_configure!(run_in_dedicated_worker);
+
+const PEER: &str = "testPeerAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+/// The line these tests open with: small enough that a test's "large" body is cheap.
+const LINE: usize = 1024;
+
+fn path(suffix: &str) -> String {
+    format!("/{PEER}/{suffix}")
+}
+
+fn entity(label: &str) -> Entity {
+    Entity::new("test/type", entity_ecf::to_ecf(&entity_ecf::text(label))).unwrap()
+}
+
+/// An entity whose body is over [`LINE`].
+fn large(label: &str, len: usize) -> Entity {
+    let mut text = label.to_string();
+    text.push_str(&"x".repeat(len));
+    entity(&text)
+}
+
+/// A store root unique to one test, so a run never reads another test's journal.
+fn root(test: &str) -> String {
+    format!("entity-opfs-test/{test}-{}", js_sys::Date::now() as u64)
+}
+
+async fn open(
+    root: &str,
+) -> (
+    entity_store::opfs::OpfsContentStore,
+    entity_store::opfs::OpfsLocationIndex,
+) {
+    OpfsStore::open_with(
+        root,
+        OpfsOptions {
+            large_body_bytes: LINE,
+        },
+    )
+    .await
+    .expect("open")
+    .into_parts()
+}
+
+// --- raw file access, to plant what a crash or another build leaves behind ---
+
+async fn dir(root: &str) -> FileSystemDirectoryHandle {
+    let global = js_sys::global();
+    let navigator = js_sys::Reflect::get(&global, &"navigator".into()).unwrap();
+    let storage: web_sys::StorageManager = js_sys::Reflect::get(&navigator, &"storage".into())
+        .unwrap()
+        .unchecked_into();
+    let mut current: FileSystemDirectoryHandle = JsFuture::from(storage.get_directory())
+        .await
+        .unwrap()
+        .unchecked_into();
+    for c in root.split('/').filter(|s| !s.is_empty()) {
+        let opts = FileSystemGetDirectoryOptions::new();
+        opts.set_create(true);
+        current = JsFuture::from(current.get_directory_handle_with_options(c, &opts))
+            .await
+            .unwrap()
+            .unchecked_into();
+    }
+    current
+}
+
+/// Run `f` over a sync handle to `file` under `root`, then close it.
+async fn raw<R>(root: &str, file: &str, f: impl FnOnce(&FileSystemSyncAccessHandle) -> R) -> R {
+    let d = dir(root).await;
+    let opts = FileSystemGetFileOptions::new();
+    opts.set_create(true);
+    let fh: FileSystemFileHandle = JsFuture::from(d.get_file_handle_with_options(file, &opts))
+        .await
+        .unwrap()
+        .unchecked_into();
+    let h: FileSystemSyncAccessHandle = JsFuture::from(fh.create_sync_access_handle())
+        .await
+        .unwrap_or_else(|e| panic!("{root}/{file} is still locked: {e:?}"))
+        .unchecked_into();
+    let out = f(&h);
+    h.flush().unwrap();
+    h.close();
+    out
+}
+
+fn append(h: &FileSystemSyncAccessHandle, bytes: &[u8]) {
+    let opts = FileSystemReadWriteOptions::new();
+    opts.set_at(h.get_size().unwrap());
+    let n = h.write_with_u8_array_and_options(bytes, &opts).unwrap();
+    assert_eq!(n as usize, bytes.len());
+}
+
+/// A version-1 put record, as `encode_entity_record` frames it.
+fn put_record(e: &Entity) -> Vec<u8> {
+    let hash = e.content_hash.to_bytes();
+    let ty = e.entity_type.as_bytes();
+    let len = hash.len() + 2 + ty.len() + e.data.len();
+    let mut out = vec![1u8];
+    out.extend_from_slice(&(len as u32).to_be_bytes());
+    out.extend_from_slice(&hash);
+    out.extend_from_slice(&(ty.len() as u16).to_be_bytes());
+    out.extend_from_slice(ty);
+    out.extend_from_slice(&e.data);
+    out
+}
+
+async fn file_size(root: &str, file: &str) -> u64 {
+    raw(root, file, |h| h.get_size().unwrap() as u64).await
+}
+
+fn wasm_memory_bytes() -> f64 {
+    let mem: js_sys::WebAssembly::Memory = wasm_bindgen::memory().unchecked_into();
+    let buf: js_sys::ArrayBuffer = mem.buffer().unchecked_into();
+    buf.byte_length() as f64
+}
+
+// --- tests ---
+
+/// Round trip, and a reopen in the same worker sees what the first open wrote.
+/// ⛔ Red without `Drop for JournalHandle`: the first open's lock outlived it, and
+/// the reopen failed `NoModificationAllowedError`.
+#[wasm_bindgen_test]
+async fn round_trip_survives_reopen() {
+    let root = root("round-trip");
+    let e = entity("hello");
+    {
+        let (cs, li) = open(&root).await;
+        let h = cs.put(e.clone()).expect("put");
+        li.set(&path("a"), h);
+    }
+    let (cs, li) = open(&root).await;
+    let h = li.get(&path("a")).expect("location survives");
+    assert_eq!(cs.get(&h).expect("body survives").data, e.data);
+}
+
+/// A large body is held on disk, not in memory, before and after a restart, and
+/// every way of asking about it answers.
+#[wasm_bindgen_test]
+async fn a_large_body_is_on_disk_not_in_memory() {
+    let root = root("large");
+    let small = entity("small");
+    let big = large("big", 4 * LINE);
+    let (sh, bh);
+    {
+        let (cs, _li) = open(&root).await;
+        sh = cs.put(small.clone()).unwrap();
+        bh = cs.put(big.clone()).unwrap();
+        let h = cs.health();
+        assert_eq!(h.held_large_count, 1);
+        assert_eq!(h.held_large_bytes, big.data.len() as u64);
+        assert_eq!(
+            h.resident_bytes,
+            small.data.len() as u64,
+            "only the small body is in memory"
+        );
+        assert_eq!(
+            cs.get(&bh).unwrap().data,
+            big.data,
+            "read back before a restart"
+        );
+    }
+    let (cs, _li) = open(&root).await;
+    let h = cs.health();
+    assert_eq!(h.held_large_count, 1, "replay indexes the large body");
+    assert_eq!(
+        h.resident_bytes,
+        small.data.len() as u64,
+        "replay did not load the large body"
+    );
+    assert_eq!(h.disk_reads, 0);
+    assert!(cs.has(&bh));
+    assert_eq!(cs.len(), 2);
+    let header = cs.header(&bh).unwrap();
+    assert_eq!(header.entity_type, "test/type");
+    assert_eq!(header.size, big.data.len() as u64);
+    assert_eq!(h.disk_reads, 0, "header and has never read a body");
+    let got = cs.get(&bh).unwrap();
+    assert_eq!(got.data, big.data);
+    assert_eq!(got.content_hash, bh);
+    assert_eq!(cs.load(&bh).await.unwrap().data, big.data);
+    assert_eq!(cs.get(&sh).unwrap().data, small.data);
+    let h = cs.health();
+    assert_eq!(h.disk_reads, 2);
+    assert_eq!(h.disk_read_errors, 0);
+}
+
+/// ⛔ Boot does not read the journal into memory. 48 MiB in one record is planted
+/// straight into the file in 1 MiB pieces (so this test never holds it); opening
+/// the store must grow wasm memory by far less. Red under the old `read_all`
+/// replay, which allocated the whole file.
+#[wasm_bindgen_test]
+async fn boot_reads_headers_not_bodies() {
+    let root = root("boot-memory");
+    const MIB: usize = 1024 * 1024;
+    const BODY: usize = 48 * MIB;
+    // Any valid hash: replay does not verify bodies, and this test only reads headers.
+    let hash = entity("stand-in").content_hash.to_bytes().to_vec();
+    let ty = b"test/type";
+    raw(&root, "entities.log", |h| {
+        let payload_len = hash.len() + 2 + ty.len() + BODY;
+        let mut head = vec![1u8];
+        head.extend_from_slice(&(payload_len as u32).to_be_bytes());
+        head.extend_from_slice(&hash);
+        head.extend_from_slice(&(ty.len() as u16).to_be_bytes());
+        head.extend_from_slice(ty);
+        append(h, &head);
+        let piece = vec![b'x'; MIB];
+        for _ in 0..BODY / MIB {
+            append(h, &piece);
+        }
+    })
+    .await;
+    let before = wasm_memory_bytes();
+    let (cs, _li) = open(&root).await;
+    let grown = wasm_memory_bytes() - before;
+    let h = cs.health();
+    assert_eq!(h.held_large_count, 1);
+    assert_eq!(h.held_large_bytes, BODY as u64);
+    assert!(
+        grown < (8 * MIB) as f64,
+        "opening a 48 MiB journal grew wasm memory by {:.1} MiB",
+        grown / MIB as f64
+    );
+}
+
+/// A put of a held hash writes nothing, small or large, before or after a restart.
+/// (The kernel re-seeds every core type at every boot; the journal grew each time.)
+#[wasm_bindgen_test]
+async fn a_held_hash_is_not_written_again() {
+    let root = root("idempotent-put");
+    let small = entity("again");
+    let big = large("again-big", 2 * LINE);
+    {
+        let (cs, _li) = open(&root).await;
+        cs.put(small.clone()).unwrap();
+        cs.put(big.clone()).unwrap();
+        let size = cs.health().journal_bytes;
+        cs.put(small.clone()).unwrap();
+        cs.put(big.clone()).unwrap();
+        assert_eq!(cs.health().journal_bytes, size, "a re-put appended");
+    }
+    let size = file_size(&root, "entities.log").await;
+    {
+        let (cs, _li) = open(&root).await;
+        cs.put(small.clone()).unwrap();
+        cs.put(big.clone()).unwrap();
+    }
+    assert_eq!(
+        file_size(&root, "entities.log").await,
+        size,
+        "a re-put after a restart appended"
+    );
+}
+
+/// A same-hash location set writes nothing; a changed one does.
+#[wasm_bindgen_test]
+async fn a_same_hash_location_set_is_not_written_again() {
+    let root = root("idempotent-set");
+    let (a, b) = (entity("a"), entity("b"));
+    {
+        let (cs, li) = open(&root).await;
+        let ha = cs.put(a.clone()).unwrap();
+        cs.put(b.clone()).unwrap();
+        li.set(&path("p"), ha);
+    }
+    let size = file_size(&root, "locations.log").await;
+    {
+        let (_cs, li) = open(&root).await;
+        li.set(&path("p"), a.content_hash);
+        li.compare_and_swap(&path("p"), a.content_hash, a.content_hash)
+            .unwrap();
+    }
+    assert_eq!(
+        file_size(&root, "locations.log").await,
+        size,
+        "an unchanged set appended"
+    );
+    {
+        let (_cs, li) = open(&root).await;
+        li.set(&path("p"), b.content_hash);
+    }
+    assert!(
+        file_size(&root, "locations.log").await > size,
+        "a changed set must append"
+    );
+    let (_cs, li) = open(&root).await;
+    assert_eq!(li.get(&path("p")), Some(b.content_hash));
+}
+
+/// ⛔ A remove survives a restart (it used to edit memory only, and the body was
+/// back at the next boot), for a small and a large body; a put after the remove
+/// brings it back, in journal order.
+#[wasm_bindgen_test]
+async fn a_remove_survives_a_restart_and_a_later_put_wins() {
+    let root = root("remove");
+    let small = entity("gone");
+    let big = large("gone-big", 3 * LINE);
+    let keep = entity("kept");
+    {
+        let (cs, _li) = open(&root).await;
+        cs.put(small.clone()).unwrap();
+        cs.put(big.clone()).unwrap();
+        cs.put(keep.clone()).unwrap();
+        assert!(cs.remove(&small.content_hash));
+        assert!(cs.remove(&big.content_hash));
+        assert!(
+            !cs.remove(&big.content_hash),
+            "a second remove removes nothing"
+        );
+        assert_eq!(cs.health().held_large_count, 0);
+        assert_eq!(cs.health().held_large_bytes, 0);
+        assert_eq!(cs.health().resident_bytes, keep.data.len() as u64);
+    }
+    {
+        let (cs, _li) = open(&root).await;
+        assert!(
+            !cs.has(&small.content_hash),
+            "a removed small body came back"
+        );
+        assert!(!cs.has(&big.content_hash), "a removed large body came back");
+        assert!(cs.get(&big.content_hash).is_none());
+        assert!(cs.has(&keep.content_hash));
+        assert_eq!(cs.len(), 1);
+        assert_eq!(cs.health().resident_bytes, keep.data.len() as u64);
+        cs.put(big.clone()).unwrap();
+    }
+    let (cs, _li) = open(&root).await;
+    assert_eq!(
+        cs.get(&big.content_hash).unwrap().data,
+        big.data,
+        "the put after the remove wins"
+    );
+    assert!(!cs.has(&small.content_hash));
+}
+
+/// What a crash or a newer build leaves: a record of an unknown version is
+/// skipped and the records after it still read; a torn tail is cut off, and the
+/// next write lands where it was.
+#[wasm_bindgen_test]
+async fn an_unknown_record_is_skipped_and_a_torn_tail_is_cut() {
+    let root = root("torn");
+    let (a, b, c) = (
+        entity("first"),
+        entity("after-unknown"),
+        entity("after-torn"),
+    );
+    {
+        let (cs, _li) = open(&root).await;
+        cs.put(a.clone()).unwrap();
+    }
+    // What a newer build leaves: a record this build does not know, then a put
+    // record it does. The put after it must not be lost.
+    raw(&root, "entities.log", |h| {
+        append(h, &[9, 0, 0, 0, 3, 1, 2, 3]);
+        append(h, &put_record(&b));
+    })
+    .await;
+    let clean = {
+        let (cs, _li) = open(&root).await;
+        assert_eq!(
+            cs.get(&b.content_hash).map(|e| e.data),
+            Some(b.data.clone())
+        );
+        cs.health().journal_bytes
+    };
+    // A frame that promises 100 bytes and carries 2: a write the crash cut short.
+    raw(&root, "entities.log", |h| {
+        append(h, &[1, 0, 0, 0, 100, 0, 0])
+    })
+    .await;
+    {
+        let (cs, _li) = open(&root).await;
+        assert!(cs.has(&a.content_hash));
+        assert!(
+            cs.has(&b.content_hash),
+            "a record after an unknown version was lost"
+        );
+        cs.put(c.clone()).unwrap();
+    }
+    let (cs, _li) = open(&root).await;
+    assert!(
+        cs.has(&c.content_hash),
+        "the write after a torn tail was lost"
+    );
+    assert!(cs.health().journal_bytes > clean);
+}

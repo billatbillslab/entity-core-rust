@@ -1166,15 +1166,27 @@ mod message_port {
         }
     }
 
-    /// Inbound message queue + retained onmessage closure. Dropping
-    /// this drops the closure, which stops further dispatch from the
-    /// port.
+    /// Inbound message queue + retained onmessage closure.
+    ///
+    /// ⛔ **Dropping a `Closure` does NOT stop the port dispatching to it** —
+    /// the `onmessage` slot still points at the freed function, and the next
+    /// message throws *closure invoked recursively or after being dropped*.
+    /// Measured in a browser (entity-browser-rust, 2026-11-14): a WebRTC
+    /// connection ends on the EOF sentinel, this reader is dropped, and the
+    /// session's inbound pump posts one more frame. So [`Drop`] takes the
+    /// handler off the port first; a late message then finds none.
     struct PortReader {
         rx: SendWrapper<mpsc::UnboundedReceiver<Vec<u8>>>,
-        // Retained for lifetime — when dropped, port stops dispatching.
+        port: SendWrapper<MessagePort>,
         _on_message: SendWrapper<Closure<dyn FnMut(MessageEvent)>>,
         leftover: Vec<u8>,
         pos: usize,
+    }
+
+    impl Drop for PortReader {
+        fn drop(&mut self) {
+            self.port.0.set_onmessage(None);
+        }
     }
 
     impl AsyncRead for PortReader {
@@ -1332,6 +1344,7 @@ mod message_port {
 
         let reader = PortReader {
             rx: SendWrapper(rx),
+            port: SendWrapper(port.clone()),
             _on_message: SendWrapper(on_message),
             leftover: Vec::new(),
             pos: 0,

@@ -440,10 +440,12 @@ impl TreeHandler {
         // regardless of the peer's home content_hash_format (v7.70).
         for info in children.values_mut() {
             if let Some(h) = info.hash {
+                // The header, not the body: a listing would otherwise clone
+                // every bound body to read one type string.
                 if self
                     .content_store
-                    .get(&h)
-                    .is_some_and(|e| e.entity_type == TYPE_DELETION_MARKER)
+                    .header(&h)
+                    .is_some_and(|hd| hd.entity_type == TYPE_DELETION_MARKER)
                 {
                     info.hash = None;
                 }
@@ -949,12 +951,12 @@ fn decode_snapshot_bindings_with_store(
 impl Handler for TreeHandler {
     async fn handle(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         match ctx.operation.as_str() {
-            "get" => self.handle_get(ctx),
+            "get" => self.handle_get(ctx).await,
             "put" => self.handle_put(ctx),
             "snapshot" => self.handle_snapshot(ctx),
             "diff" => self.handle_diff(ctx),
             "merge" => self.handle_merge(ctx),
-            "extract" => self.handle_extract(ctx),
+            "extract" => self.handle_extract(ctx).await,
             // Advertised but unbuilt. Same code SLOT as the fall-through
             // below and therefore the same spelling: §3.3's 501 row says the
             // unit of conformance is the slot, never a token, so "we know this
@@ -1052,7 +1054,7 @@ impl Handler for TreeHandler {
 // ---------------------------------------------------------------------------
 
 impl TreeHandler {
-    fn handle_get(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_get(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         // §5.2's subject rule (0.8.2.20): the subject is `effective_targets[0]`,
         // never `resource.targets[0]`.
         //
@@ -1139,7 +1141,13 @@ impl TreeHandler {
             return self.handle_listing_filtered(ctx, &target_path);
         }
 
-        match self.get(&target_path) {
+        // `load`, not `get`: the body may be a large one the store keeps on
+        // disk, which a synchronous read answers with `None`.
+        let loaded = match self.location_index.get(&target_path) {
+            Some(hash) => self.content_store.load(&hash).await,
+            None => None,
+        };
+        match loaded {
             Some(entity) => {
                 tracing::debug!(
                     path = %target_path,
@@ -2399,7 +2407,7 @@ impl TreeHandler {
         Ok(HandlerResult::ok(result_entity))
     }
 
-    fn handle_extract(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
+    async fn handle_extract(&self, ctx: &HandlerContext) -> Result<HandlerResult, HandlerError> {
         let params = decode_params(ctx);
 
         // Prefix from resource_target (priority) or params. The protocol
@@ -2593,14 +2601,14 @@ impl TreeHandler {
             if bindings.values().any(|bh| bh == h) || *h == snapshot.content_hash {
                 continue;
             }
-            if let Some(entity) = self.content_store.get(h) {
+            if let Some(entity) = self.content_store.load(h).await {
                 envelope.include(entity);
             }
         }
 
-        // Data entities referenced by bindings
+        // Data entities referenced by bindings (`load`: one may be large and cold)
         for hash in bindings.values() {
-            if let Some(entity) = self.content_store.get(hash) {
+            if let Some(entity) = self.content_store.load(hash).await {
                 envelope.include(entity);
             }
         }

@@ -6,6 +6,9 @@ description = "ContentStore + LocationIndex traits and memory implementation"
 
 [features]
 default = []
+# Test doubles for other crates' tests (`testing::ColdBodiesStore`). Never in a
+# shipped build.
+testing = []
 sqlite = ["dep:rusqlite"]
 persist = ["dep:ciborium"]
 # OPFS-backed ContentStore + LocationIndex for WASM (worker context).
@@ -69,6 +72,7 @@ web-sys = { version = "0.3", optional = true, features = [
     "IdbTransactionMode",
     "IdbObjectStore",
     "IdbVersionChangeEvent",
+    "DomStringList",
     "DomException",
     "Event",
     "EventTarget",

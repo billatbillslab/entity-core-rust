@@ -25,4 +25,6 @@ base64.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }
+# `testing::ColdBodiesStore`: a store whose large bodies are not in memory.
+entity-store = { workspace = true, features = ["testing"] }
 entity-crypto.workspace = true

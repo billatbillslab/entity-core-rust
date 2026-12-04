@@ -43,6 +43,13 @@ pub mod conversions;
 
 /// Wire-protocol version. Bumped on any wire-shape change.
 ///
+/// **v16:** `Request::MemoryStats { request_id }` (+ `Response::MemoryStats` with
+/// `WireMemoryStats`): the worker's WebAssembly heap and each OPFS store's
+/// resident / on-disk figures, for the System Monitor (`B-153`, design §7). Not in
+/// `REQUEST_VARIANT_NAMES` (no SDK L1 counterpart). Bumped for the reason v10 was:
+/// the handshake compares for equality, so an unbumped host that has never heard
+/// of the variant would fail at decode instead of at the handshake.
+///
 /// **v15:** `Request::RenewPeer { peer_id, remote_peer_id }` (+ matching
 /// `Response::RenewPeer { result: Result<String, WireError> }`, the renewed
 /// token's hash in hex) — core §4.4 `connect:renew` over the pooled
@@ -236,7 +243,7 @@ pub mod conversions;
 /// `{ "Ok": null }`, the decoder rejects it. `Option<WireError>` round-trips
 /// cleanly (None = success, Some = failure). Documented in the Phase 3
 /// pilot status notes (§#1) with full hex evidence.
-pub const PROTOCOL_VERSION: u32 = 15;
+pub const PROTOCOL_VERSION: u32 = 16;
 
 /// `Request` variants that mirror an L1 SDK method. Ordering must match
 /// `entity_sdk::L1_WORKER_MIRRORED_SURFACE` — the [coverage check](crate)
@@ -880,6 +887,16 @@ pub enum Request {
         enabled: bool,
     },
 
+    // -- Memory (v16+) --
+    //
+    // What the worker holds: its WebAssembly heap and each OPFS store's bodies.
+    // The page cannot see either (a worker's heap is its own), so without this
+    // the System Monitor could only say *"held by the background worker, not
+    // reported"*. Not an SDK method, so not in `REQUEST_VARIANT_NAMES`.
+    MemoryStats {
+        request_id: RequestId,
+    },
+
     // -- Subscriptions --
     //
     // `peer_id` (v6+): the local peer whose dispatch engine the callback
@@ -1080,6 +1097,37 @@ pub enum Response {
         request_id: RequestId,
         result: Option<WireError>,
     },
+
+    MemoryStats {
+        request_id: RequestId,
+        result: Result<WireMemoryStats, WireError>,
+    },
+}
+
+/// What a worker holds in memory (`Request::MemoryStats`, v16).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireMemoryStats {
+    /// The worker's WebAssembly linear memory, in bytes. It only grows, so this
+    /// is the session's peak (`MODEL-BROWSER-WASM-RUNTIME` §3), as on the page.
+    pub wasm_bytes: u64,
+    /// One per peer whose store is OPFS.
+    pub stores: Vec<WireStoreMemory>,
+}
+
+/// One OPFS store's figures (`entity_store::opfs::OpfsHealth`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireStoreMemory {
+    pub peer_id: String,
+    /// Bytes of entity bodies in memory: the small ones.
+    pub resident_bytes: u64,
+    /// Large bodies held on disk and not in memory.
+    pub held_large_count: u64,
+    pub held_large_bytes: u64,
+    /// Reads of a large body from disk, and the ones that failed (should be 0).
+    pub disk_reads: u64,
+    pub disk_read_errors: u64,
+    /// The journal's size on disk, removed entities included (nothing compacts it).
+    pub journal_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1836,8 +1884,10 @@ mod v14_handler_binding {
     /// change bumps it, and this struct changed shape.
     #[wasm_bindgen_test]
     fn the_shape_change_bumped_the_protocol_version() {
-        assert_eq!(
-            PROTOCOL_VERSION, 14,
+        // `>=`, not `==`: it pins that THIS change bumped past 13. An equality here
+        // went stale at v15 unnoticed, because nothing runs this module's tests.
+        assert!(
+            PROTOCOL_VERSION >= 14,
             "`WireHandlerInfo` gained a field; the proxy/host handshake compares versions for \
              equality, so without the bump a cached worker and a new page both report 13 and the \
              mismatch escapes the check to fail at decode instead (the v10 ruling)"
