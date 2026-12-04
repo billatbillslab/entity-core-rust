@@ -3318,3 +3318,109 @@ async fn x12_configure_reads_the_presented_leaf_in_its_granters_frame() {
     assert_eq!(res.status, 200, "arm B′ at configure");
     assert!(handler.location_index.get(&entry_at).is_some());
 }
+
+// ---------------------------------------------------------------------------
+// -K §5.1 / §6.2 `request` step 4 (post-`0.8.3.33` DRAFT 1)
+// ---------------------------------------------------------------------------
+
+fn k_request_ctx(pid: &str, identity_hash: Hash) -> HandlerContext {
+    let req_grants = vec![GrantEntry {
+        readable: true,
+        handlers: PathScope::new(vec!["system/tree".into()]),
+        resources: PathScope::new(vec![canonicalize("data/foo", pid)]),
+        operations: IdScope::new(vec!["get".into()]),
+        peers: None,
+        constraints: None,
+        allowances: None,
+    }];
+    make_ctx(
+        "request",
+        request_params(&req_grants),
+        Some(caller_cap_tree_get_all(pid, identity_hash)),
+        caller_author_hash(),
+        None,
+    )
+}
+
+/// ⛔ **`request` writes the token's issuance record before it returns it**
+/// (§6.2 step 4 as -K amends it): the token in `included` is bound at
+/// `system/capability/issued/{hex(h)}` by the time the handler answers.
+#[tokio::test]
+async fn request_writes_the_issuance_record_before_it_returns_the_token() {
+    let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+    let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+    let kp = Keypair::generate();
+    let identity_entity = kp.peer_entity().unwrap();
+    let identity_hash = identity_entity.content_hash;
+    let pid = kp.peer_id().as_str().to_string();
+    let handler = CapabilityHandler::new(
+        store,
+        li.clone(),
+        pid.clone(),
+        identity_hash,
+        identity_entity,
+        entity_crypto::IdentityKeypair::Ed25519(kp.clone_inner()),
+    );
+    let res = handler
+        .handle(&k_request_ctx(&pid, identity_hash))
+        .await
+        .unwrap();
+    assert_eq!(res.status, STATUS_OK);
+    let token = res
+        .included
+        .values()
+        .find(|e| e.entity_type == "system/capability/token")
+        .expect("the token is returned");
+    assert!(
+        entity_handler::holds_issuance_record(&pid, &token.content_hash, li.as_ref()),
+        "-K: the returned token's issuance record is held"
+    );
+}
+
+/// ⛔ **A `request` whose record write fails delivers no token** (-K §5.1: *"If
+/// the write fails, the operation fails (`500 storage_error`, `507
+/// storage_full`) and delivers nothing"*). Written against an injected store
+/// failure, per -K §8 — never from a kernel's observed behaviour. The pair is
+/// asserted, and `included` carries no token.
+#[tokio::test]
+async fn request_whose_record_write_fails_delivers_no_token() {
+    let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+    let store: Arc<dyn ContentStore> = cold.clone();
+    let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+    let kp = Keypair::generate();
+    let identity_entity = kp.peer_entity().unwrap();
+    let identity_hash = identity_entity.content_hash;
+    let pid = kp.peer_id().as_str().to_string();
+    // The identity is held before the store fills; only the new token is refused.
+    store.put(identity_entity.clone()).unwrap();
+    let handler = CapabilityHandler::new(
+        store,
+        li.clone(),
+        pid.clone(),
+        identity_hash,
+        identity_entity,
+        entity_crypto::IdentityKeypair::Ed25519(kp.clone_inner()),
+    );
+    cold.set_full(true);
+    let res = handler
+        .handle(&k_request_ctx(&pid, identity_hash))
+        .await
+        .unwrap();
+    let code = entity_handler::decode_error_entity(&res.result).and_then(|(c, _)| c);
+    assert_eq!(
+        (res.status, code.as_deref()),
+        (507, Some("storage_full")),
+        "-K: a record that does not land fails the mint"
+    );
+    assert!(
+        !res.included
+            .values()
+            .any(|e| e.entity_type == "system/capability/token"),
+        "-K: and nothing is delivered"
+    );
+    assert!(
+        li.list(&format!("/{pid}/system/capability/issued/"))
+            .is_empty(),
+        "and no record is bound"
+    );
+}

@@ -615,6 +615,16 @@ pub fn revocation_marker_path(local_peer_id: &str, target: &Hash) -> String {
     )
 }
 
+/// -K (post-`0.8.3.33`, DRAFT 1) §5.1 — issuance records. A root this peer
+/// signed is honored here only while `/{peer}/system/capability/issued/{hex(h)}`
+/// is bound to `h`.
+pub const ISSUED_PREFIX: &str = "system/capability/issued/";
+
+/// `/{peer}/system/capability/issued/{hex(root)}` — -K §5.1's record path.
+pub fn issuance_record_path(local_peer_id: &str, root: &Hash) -> String {
+    format!("/{}/{}{}", local_peer_id, ISSUED_PREFIX, root.to_hex())
+}
+
 impl std::fmt::Debug for Hash {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Hash({})", self)

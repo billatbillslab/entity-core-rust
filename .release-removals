@@ -66,3 +66,20 @@ docs/status/STATUS.md
 # the digest in MANIFEST.md rather than the name. This is called a breaking change in
 # the changelog entry for this release; it is declared, not smuggled.
 conformance/vectors-v1.cbor
+
+# ── The durability extension is retired: `extensions/durability` is removed ────
+# EXTENSION-DURABILITY (a request-side `durability_request`, a response-side
+# `durability` verdict, a receiver policy and a published advertisement) has been
+# withdrawn from the specifications. This implementation removed it outright rather
+# than keeping the crate as an inert shim: an EXECUTE's `durability_request` is now
+# an unknown member and is ignored, and no response carries `durability`.
+#
+# Why nothing stayed behind. A crate that still compiles, still exports a policy
+# type and still names three type descriptors reads as a supported surface; leaving
+# it would invite a consumer to build against a contract no peer honours.
+#
+# What a reader loses: the `entity-durability` crate and its re-export
+# `entity_peer::durability`, and the three `system/durability-*` type descriptors.
+# Nothing replaces them. This is called a breaking change in the changelog entry
+# "Removed — EXTENSION-DURABILITY".
+extensions/durability/

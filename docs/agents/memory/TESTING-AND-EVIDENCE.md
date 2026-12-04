@@ -1526,3 +1526,51 @@ positive row can only be red for a reason unrelated to its subject. The workspac
 unifies the feature back on, so the row would *pass there and fail under `-p entity-sdk`*.
 **Enforcement:** the crate's `[dev-dependencies]` enables `entity-peer/capability-handler`, and
 `widen_policy` asserts the handler is registered before writing.
+
+## ⛔ A second reader of the same medium can be ORDERED behind the write you meant to catch
+
+**Mechanism.** To prove *"a `put` that answered is on disk"*, a row opened a second IndexedDB connection on the
+same database after the `put` and read the binding. It passed with the write scope bypassed, which meant the
+answer came back before the commit. IndexedDB queues the second connection's read transaction behind the
+flush's write transaction, so the reader always saw the flush complete. **The instrument was ordered behind
+the event it was meant to race.**
+
+**The rule.** A row whose reader shares the writer's medium must show the race can happen: run it under the
+mutation and see it go red. If it cannot go red, it is vacuous. Withdraw it and say so; don't keep it as
+evidence. The real falsifier for *"answered means kept"* is a kill-and-reload that is outside the medium's
+ordering, which browser-rust's e2e can do.
+
+**Enforcement.** The mutation is run, and both results are recorded in the commit: the two
+`idb_barrier_browser.rs` rows go red with the IndexedDB store's scoped branch bypassed in `set`/`put`, and the
+reopen row did not. **Provenance:** store round, 2026-11-17.
+
+## A process-global counter asserted with `> before` passes under the tests beside it (2026-11-17, K-50)
+
+**Symptom:** a counting row stays green with the counting line deleted.
+
+**Mechanism.** `scope::unscoped_writes()` is one process-wide atomic, and `cargo test` runs rows
+on parallel threads, each writing. `assert!(after > before)` is satisfied by **any** row's write,
+so the row measured the suite, not the store. `an_unscoped_write_is_counted` had the shape from
+the day it was written; its K-50 sibling for `remove` showed it, by passing under the mutation.
+**The rule:** assert an exact delta on a reading only this row can move —
+`scope::unscoped_writes_on_this_thread()` (a deferred store is single-threaded) — and run the
+mutation.
+**Enforcement:** `an_unscoped_remove_is_counted_on_both_stores` (red with either store's
+`note_unscoped_write` removed). **Grep:** `> before` against a global counter.
+
+## A fixture that adds a write "so the path runs" hides the case with no write (2026-11-17, K-49)
+
+**Symptom:** a row is green and the defect it is named for is live, for inputs exactly like its own
+minus one line.
+
+**Mechanism.** The W-B2 row gave its scope an unrelated location write *"so the scope has a commit
+to make"*. Without that write, a scope whose only write was a duplicate had **no** pending entry.
+`commit` answered `Ok` at once, so a dispatch that re-put an unsaved body was answered *kept*. The
+helper write made the row reach the queue-wide wait, and it also kept the row from ever showing the
+empty case.
+**The rule:** when a fixture adds anything to make the code path run, add the sibling row without
+it. The empty case is usually the defect.
+**Enforcement:** `a_scoped_dedup_of_an_unflushed_body_is_not_kept_until_that_body_is` (no write of
+its own; red with `has()`'s reliance removed). **Grep:** `so the scope has` / `so it has a` in a
+row's comments.
+

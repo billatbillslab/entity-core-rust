@@ -109,9 +109,9 @@ impl PeerManager {
     /// multiple IDB-backed peers in one origin MUST use distinct names.
     ///
     /// Async because IDB `open` + the initial replay are request-based
-    /// (exactly like the OPFS worker path). After construction, reach the
-    /// checkpoint handle via the primary [`PeerContext::idb_checkpoint`] and
-    /// `await` it on identity/destructive ops before acknowledging.
+    /// (exactly like the OPFS worker path). A dispatched write is kept before
+    /// it answers; await the primary's [`PeerContext::keep`] on
+    /// identity/destructive ops for what was written outside a dispatch.
     ///
     /// WASM + `wasm-idb-persist` only.
     #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]

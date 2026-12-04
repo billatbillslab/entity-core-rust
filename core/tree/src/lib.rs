@@ -714,9 +714,15 @@ fn build_partial_result(cr: CascadeResult) -> HandlerResult {
             return HandlerResult::error(halt.error_code, entity);
         }
     }
+    // ⛔ **K7: an ERRORED consumer is a halt on the wire too.** §2.7A has one
+    // list, *"consumer(s) that returned non-200"*; `is_error` is our
+    // bookkeeping. Built from `consumers_halted` alone, a store failure in a
+    // consumer (ROLE's sweep, K-46) answered `207` with an empty
+    // `consumers_halted` — partial, and naming nobody.
     let halted_entries: Vec<Value> = cr
         .consumers_halted
         .iter()
+        .chain(cr.consumers_errored.iter())
         .map(|h| {
             Value::Map(vec![
                 (text("name"), text(&h.consumer_name)),
@@ -6150,6 +6156,98 @@ mod tests {
             [(qp("dest/a"), true, true, true)],
             "one keeper call, before the bind, carrying the envelope's entity and the request's, \
              told it binds the first and not the second"
+        );
+    }
+
+    /// ⛔ **K7: a consumer that ERRORED after the commit is a `207` that NAMES
+    /// it** (§2.7A). The errored arm (`is_error: true`, a store failure inside
+    /// a consumer) was answered `207` with an empty `consumers_halted`, since
+    /// the body was built from the halted list alone. Driven through a real
+    /// `put`, so the row sees the call site, not only `build_partial_result`.
+    #[tokio::test]
+    async fn a_consumer_that_errored_after_the_commit_is_a_207_naming_it() {
+        struct Errors;
+        impl entity_store::SyncTreeHook for Errors {
+            fn on_tree_change(
+                &self,
+                _event: &entity_store::TreeChangeEvent,
+                _ctx: &mut entity_store::ExecutionContext,
+            ) -> Result<(), entity_store::CascadeHalt> {
+                Err(entity_store::CascadeHalt {
+                    consumer_name: "probe/errors".into(),
+                    error_code: 500,
+                    wire_code: "storage_error".into(),
+                    error_message: "the body could not be read".into(),
+                    is_error: true,
+                })
+            }
+            fn name(&self) -> &str {
+                "probe/errors"
+            }
+            fn handler_pattern(&self) -> &str {
+                ""
+            }
+        }
+        let inner: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let notifying = Arc::new(entity_store::NotifyingLocationIndex::new(
+            inner.clone(),
+            Arc::new(|_| {}),
+        ));
+        notifying.register_hook(Arc::new(Errors));
+        let tree = TreeHandler::new(
+            Arc::new(MemoryContentStore::new()),
+            notifying,
+            test_peer_id(),
+        );
+        let doc = make_entity("test/doc", "d");
+        let doc_data: ciborium::Value = ciborium::from_reader(doc.data.as_slice()).unwrap();
+        let params = entity_ecf::Value::Map(vec![(
+            entity_ecf::text("entity"),
+            entity_ecf::Value::Map(vec![
+                (
+                    entity_ecf::text("content_hash"),
+                    entity_ecf::Value::Bytes(doc.content_hash.to_bytes()),
+                ),
+                (entity_ecf::text("data"), doc_data),
+                (entity_ecf::text("type"), entity_ecf::text(&doc.entity_type)),
+            ]),
+        )]);
+        let path = qp("docs/a");
+        let res = tree
+            .handle(&make_handler_context(
+                "put",
+                Some(params),
+                Some(vec![path.clone()]),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status, STATUS_MULTI_STATUS,
+            "the binding landed and a consumer did not finish"
+        );
+        assert_eq!(
+            inner.get(&path),
+            Some(doc.content_hash),
+            "207 means the binding stays"
+        );
+        let body: ciborium::Value = ciborium::from_reader(res.result.data.as_slice()).unwrap();
+        let halted = body
+            .as_map()
+            .and_then(|m| {
+                m.iter()
+                    .find(|(k, _)| k.as_text() == Some("consumers_halted"))
+            })
+            .and_then(|(_, v)| v.as_array().cloned())
+            .unwrap_or_default();
+        assert_eq!(
+            halted.len(),
+            1,
+            "the errored consumer is named, not dropped: {body:?}"
+        );
+        let entry = format!("{:?}", halted[0]);
+        assert!(
+            entry.contains("probe/errors") && entry.contains("storage_error"),
+            "named with its code: {entry}"
         );
     }
 

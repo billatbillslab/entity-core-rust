@@ -21,6 +21,11 @@ pub use signature::{
 /// S-7's *"every operation that revokes writes a marker"* — see [`revoke_marker`].
 pub mod revoke_marker;
 pub use revoke_marker::{earliest_chain_expiry, write_revocation_marker};
+pub mod issuance_record;
+pub use issuance_record::{
+    drop_issuance_record, holds_issuance_record, record_issuance, store_refusal,
+    store_refusal_result, STATUS_INSUFFICIENT_STORAGE,
+};
 // ⛔ **`seam_mint` is DELETED — revision 11 withdrew the seam rule**
 // (`entity-core-protocol` `42ee763`). What bounds a mint now is S-15: the
 // **caller's presented capability**, not the handler name the grants mention.
@@ -45,11 +50,9 @@ use thiserror::Error;
 // ---------------------------------------------------------------------------
 
 pub const STATUS_OK: u32 = 200;
-/// Accepted — completion is asynchronous, observed elsewhere (inbox delivery;
-/// also the durability "committed, completes asynchronously" verdict when
-/// EXTENSION-DURABILITY is installed). EXTENSION-INBOX §7.1 owns the inbox-ack
-/// semantics independently of durability; EXTENSION-DURABILITY §5 reuses the
-/// same 202 meaning. V7 v7.46 does not list 202 in its core status table.
+/// Accepted — completion is asynchronous, observed elsewhere (inbox delivery).
+/// EXTENSION-INBOX §7.1 owns the inbox-ack semantics. V7 v7.46 does not list
+/// 202 in its core status table.
 pub const STATUS_ACCEPTED: u32 = 202;
 pub const STATUS_MULTI_STATUS: u32 = 207;
 pub const STATUS_REDIRECT: u32 = 303;
@@ -58,11 +61,6 @@ pub const STATUS_AUTH_FAILED: u32 = 401;
 pub const STATUS_FORBIDDEN: u32 = 403;
 pub const STATUS_NOT_FOUND: u32 = 404;
 pub const STATUS_CONFLICT: u32 = 409;
-/// Precondition failed — a required durability precondition could not be met;
-/// the operation was **not performed** (refused at acceptance). Safe to retry
-/// elsewhere, no double-execution. Only used within EXTENSION-DURABILITY §5/§8;
-/// V7 v7.46 does not reserve 412 at the core level.
-pub const STATUS_PRECONDITION_FAILED: u32 = 412;
 /// Inbound envelope exceeds the peer's configured maximum size — §4.10(a)'s
 /// `payload_too_large`, and a §4.11 **pre-admission refusal**: the peer MUST
 /// put this on the wire before any close, because the caller cannot otherwise

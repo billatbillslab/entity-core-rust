@@ -34,7 +34,7 @@ extensions, language bindings, and command-line tools.
   (mDNS find-and-prompt), `capability` (request/delegate/revoke handler).
 - Compute & ops: `compute` (pure-eval engine), `handler-ops`
   (register/unregister handlers), `type-system` (validation), `encryption`
-  (group/self AEAD modes), `conformance`, `durability` (exploratory).
+  (group/self AEAD modes), `conformance`.
 
 **Bindings** — `ffi` (C cdylib + header), `godot` (GDExtension), `sdk`
 (higher-level peer API), `shell` (cross-frontend verb dispatcher), and the

@@ -13,6 +13,104 @@ release. Published numbers are oracle-pinned and reproducible.
 
 Development lands on `dev`; `master` carries the last release.
 
+### Changed — a write is kept before it is seen, and before anything leaves the peer
+
+**Breaking: yes.** Every root dispatch (an inbound request, and every local execute) now runs in a **write
+scope** (`entity_store::scope`). A store that commits later, such as the browser's IndexedDB store, holds the
+scope's writes until one commit keeps them. No other reader sees them before that, and nothing leaves the peer
+first: the answer, an outbound request, or a change event. A commit that fails is `507 storage_full` (quota) or
+`500 storage_error`, and nothing the dispatch wrote is kept. Stores that commit inside each write (memory,
+SQLite, the journaled store) behave as before.
+
+A consumer that **errors** after a committed write is now named in the `207` result's `consumers_halted`.
+Before, it was left out, and the `207` named no one.
+
+Removed:
+- `entity_sdk::SdkError::NotYetSaved` and `PeerContext::execute_held`: a dispatched write that succeeds has
+  been kept;
+- `entity_store::ContentStore::held_put`;
+- `entity_store::idb::{Refusals, refusals_of, InScope}`.
+
+Added:
+- `entity_store::scope` (`run`, `commit_now`, `after_commit`, `Deferred`, `unscoped_writes`,
+  `unscoped_writes_on_this_thread`);
+- `entity_sdk::PeerContext::keep()`, which waits for the writes every IndexedDB store on the thread took
+  outside a dispatch.
+
+Also in this change:
+- A subscription notification, and the binding-stream callbacks registered with `with_binding_hook`, are
+  delivered only once the write they report is kept, and never for a write whose commit failed.
+- A keepalive ping no longer waits for, or fails on, writes made outside a dispatch. A write refused for
+  quota no longer makes every ping fail and the connected peers go offline.
+- On the IndexedDB store, a write made outside a dispatch after a dispatch's commit is no longer overwritten
+  by that dispatch's earlier value to the same path.
+- A failed commit whose refusal cannot be encoded no longer falls back to the success response.
+- On the IndexedDB store, a dispatch's commit no longer fails because a write made outside a dispatch is
+  failing. Before, one such write refused by the disk (for example on a full quota) made every dispatch
+  answer `507` until it landed. A dispatch now commits in a transaction of its own. When dispatches that
+  committed together fail, each is tried alone, so one dispatch's refusal is not another's. A dispatch that
+  only re-wrote something not yet saved, such as a body or a binding already there, is answered once that is
+  saved. It waits for nothing else.
+- **Breaking:** `entity_store::idb::FlushHealth` has a new public field, `scoped_bytes`: the bytes held by
+  dispatches that have not committed yet. They are now counted in `unsaved_bytes` and against
+  `set_unsaved_limit`, and a dispatch's write past the limit is refused `507`. Code that builds
+  `FlushHealth` with a struct literal must add the field, or use `..Default::default()`.
+
+`PeerContext::idb_checkpoint()` remains: the store's health, and its waits for writes made outside a
+dispatch.
+
+### Removed — EXTENSION-DURABILITY
+
+**Breaking: yes.** The durability extension has been withdrawn from the specifications and is no longer
+implemented. Nothing replaces it: a write's answer reports what the write did. Removed:
+- the `entity-durability` crate (`extensions/durability`) and its re-export `entity_peer::durability`;
+- `PeerConfig.durability_policy`, `PeerBuilder::durability_policy` and `PeerShared.preserved_requests` (the
+  replay index);
+- `ParsedResponse.durability` and `entity_protocol::build_execute_response_full` (use
+  `build_execute_response_with_included`); `entity_peer::connection::build_202_response` takes the request id only;
+- `entity_handler::STATUS_PRECONDITION_FAILED` (`412`), which only this extension emitted;
+- `entity_types::TYPE_DURABILITY_REQUEST` and `TYPE_DURABILITY_RESULT`;
+- the published type descriptors `system/durability-request`, `system/durability-result` and
+  `system/durability-advertisement`, and the members that named them: `durability_request` on
+  `system/protocol/execute` and `durability` on `system/protocol/execute/response`.
+
+Behaviour:
+- An EXECUTE's `durability_request` is an unknown member and is ignored. A well-formed one, an unknown level and a
+  mistyped value each get the same answer as the request without it, and the handler runs.
+- No response carries a `durability` member. The `409` on a replayed durable request and the `412` for an unmet
+  required level are gone, and nothing is preserved at `/{peer}/system/inbox/{request_id}` on their behalf.
+- A peer no longer publishes `/{peer}/system/durability`.
+- A request with `deliver_to` is still answered `202` and delivered as before.
+
+### Changed — a root capability is honored only while this peer holds its issuance record (`-K`)
+
+**Breaking: yes.**
+- `entity_protocol::LocalPeer::new` takes a third argument, `Issuance`: the issuer's record lookup, or
+  `Issuance::TheFramePeers` where a chain is verified in another peer's frame.
+- `ProtocolError` gains `NoIssuanceRecord` (`403 capability_denied`).
+- `PeerError` gains `Storage` (`500 storage_error`, or `507 storage_full`).
+- Behaviour: a token issued before a restart that lost the tree is refused.
+
+Every root capability this peer signs is recorded at `system/capability/issued/{hex(hash)}` before it leaves the
+peer. That covers the `authenticate` and `renew` tokens, the reciprocal grant, `request` tokens, deliver tokens,
+role-derived and controller capabilities, handler grants, and the SDK's owner, chain and delivery capabilities. A
+root this peer signed is honored only while its record is held. A peer that restarts with the same key and an empty
+tree therefore honors nothing it issued before, revoked or not, and the holder re-authenticates.
+- If the record cannot be written, the operation fails and delivers nothing: `500 storage_error`, or
+  `507 storage_full`.
+- A record never un-revokes: a revoked root stays `403 capability_revoked`.
+- A cached handshake token is handed back only while its record is held.
+
+### Changed — an outbound sub-dispatch no longer judges a target-minted credential's own scope or validity (`-I`)
+
+**Breaking: no.**
+
+When a handler sub-dispatches to another peer and presents a credential that peer minted for us, this peer now
+checks only that the credential's chain is well formed, that its root is a single-signature root granted by the
+target, and that we are its grantee. It no longer refuses on the credential's own `handlers`, `operations`, `peers`
+or `resources`, its expiry, or its revocation: the target decides those when the request arrives. The executing
+handler's own grant still bounds all four dimensions.
+
 ### Added — a merge config's custom merge handler is delegated to (`EXTENSION-REVISION` §5.3)
 
 **Breaking: yes** (Rust only): `merge::ConflictInfo` gains `handler`.

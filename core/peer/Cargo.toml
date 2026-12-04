@@ -62,7 +62,6 @@ entity-protocol.workspace = true
 # that gives it a socket, and it is the only one (`core/peer/src/session_link.rs`).
 entity-session.workspace = true
 entity-tree.workspace = true
-entity-durability.workspace = true
 entity-inbox = { workspace = true, optional = true }
 entity-continuation = { workspace = true, optional = true }
 entity-subscription = { workspace = true, optional = true }
@@ -160,6 +159,8 @@ web-sys = { version = "0.3", features = [
 
 [dev-dependencies]
 tempfile = "3"
+# -K rows inject a full store (`ColdBodiesStore::set_full`).
+entity-store = { workspace = true, features = ["testing"] }
 # An INDEPENDENT X.509 parser for `src/tls13/cert.rs`'s hand-written DER — it
 # is not the code that wrote those bytes, which is the whole point. Already in
 # the lock as `rustls`'s own dependency.

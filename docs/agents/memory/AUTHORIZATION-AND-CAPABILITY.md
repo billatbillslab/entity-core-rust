@@ -1767,3 +1767,54 @@ is rooted at the anchor.
 ⚠ **Two guards no row witnesses:** the anchor condition on the retirement cascade, and the handoff
 arm's `is_counted`. In each case the spare-current-holders rule or item 58's phase-1 refusal answers
 first.
+
+## ⛔ An issuance record names a TOKEN, not an installation — and "never presented" is a claim about every road
+
+*(2026-11-17, -K DRAFT 1, candidate: bit us once.)* -K's record is bound at
+`system/capability/issued/{hex(h)}`, keyed by the root's content hash. **Two mints with equal fields
+in one millisecond are one entity, so they share one record**, and every empty-scope handler grant
+from one boot is exactly that. When the SDK closed a handler it dropped the shared record, and the
+bootstrap handlers' grants were refused in effect. A flaky row found it
+(`a_dropped_subscription_leaves_no_binding_behind`: the tree held one binding FEWER after the drop,
+and only when the subscription's grant landed in the bootstrap's millisecond).
+
+- **Drop a record only once no other path still binds the token.** `RegisteredHandler::close`
+  lists `system/capability/grants/` first. ROLE and IDENTITY step `created_at` until the bytes are
+  unique, which is the other way out (*"a millisecond does not make a mint unique"*, above).
+- ⛔ **Never drop a record as part of a revocation.** Root trust runs before the revocation step, so
+  a revoked root whose record is gone answers `capability_denied`, not `capability_revoked` (go's
+  R3). `drop_issuance_record`'s doc says so.
+
+**The second half is the subject rule, and a relay got our tree wrong.** go's relay read *"no road
+where rust presents a handler grant"*. NETWORK's standing continuations carry the handler grant as
+`dispatch_capability`, and an advance spends it as a standing principal, so the `a12_*` reconnect
+rows went red until `create_handler_grant` recorded. **Pick the roots by "would this peer honor it if
+presented", and find the presentation roads by grepping the CONSUMERS (`opts.capability`,
+`dispatch_capability`), never the mint sites.**
+
+**Enforcement:** `issuance_record_sites.rs` (a closed per-file set of `record_issuance(` sites;
+`Issuance::TheFramePeers` has one production use; no `Records(&|_| true)` outside tests), and
+`k_issuance_records.rs` (restart, dropped record, no un-revoke, a failed write delivers nothing).
+⚠ **What no gate sees:** a NEW mint site that records nothing. `mint_site_authority.rs` lists every
+`CapabilityToken {` construction, so a presentable root added there owes a `SITES` line in the
+record gate in the same edit.
+
+## ⛔ A store failure is not an absence — and a marker that did not land means the unbind does not happen
+
+**Mechanism.** ROLE's revocation roads read a body with `get` and treated `None` as *"not a token"*, *"not an
+exclusion"* or *"a garbage link"*. They also ignored `write_revocation_marker`'s `false`. On a store that keeps
+bodies over 64 KiB off the heap, or one that fails a read, that `None` is **held and unreadable**. So:
+- a large exclusion swept nothing, and the hook reported `Ok`;
+- an unreadable token was unbound with no marker. S-7 says an unbind revokes nothing, so the token stayed live;
+- unassign unbound a link it could not read, which was the only road to its token.
+
+**The rule.** Ask a type question with `header`, never `get`. A held hash whose header does not answer is a store
+failure. **Unbind only after the marker landed**: a bound unrevoked token is one the next sweep finds, while an
+unbound one is lost. A store failure in a sync hook is an **errored** halt (`is_error: true`, `500
+storage_error`), and `build_partial_result` names errored consumers in `consumers_halted` too (§2.7A has one list).
+
+**Enforcement.** `hook.rs` rows `a_large_exclusion_still_sweeps_and_marks` and
+`a_refused_marker_halts_with_storage_error_and_leaves_the_token_bound` (`ColdBodiesStore`, red under mutation);
+`core/tree` `a_consumer_that_errored_after_the_commit_is_a_207_naming_it`. Grep before touching a revocation road:
+`write_revocation_marker` whose result is unused (`#[must_use]` on ROLE's two wrappers). **Provenance:** K-46,
+2026-11-17 (browser-rust `-17-d`, arch `-17-f` §3). Five sites, where one had been reported.

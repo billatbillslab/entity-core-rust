@@ -61,9 +61,8 @@ write in a `To:`/`cc:` line and what we answer to.
 archive, the addressee block, `To:` naming repositories, the per-counterpart tracker, the
 watermark and its honesty rules (fetch first, go by the filename's date, **record the letter**,
 write down *could not look*), and the row owed for packets we decline. **Read them there.**
-⭐ **The watermark is a control that fires:** reading **arch** directly caught a ruling that
-withdrew a reading we had shipped ninety minutes earlier (F117), then a *warrant* a faithful relay
-had summarised away. ⚠ **Arch addresses go; we are `cc:` at best** — **but the relay is a second
+⭐ **The watermark is a control that fires:** reading **arch** directly caught a ruling
+withdrawing a reading we had shipped (F117), then a warrant a relay had summarised away. ⚠ **Arch addresses go; we are `cc:` at best** — **but the relay is a second
 reading, not a lossy copy, and has been the better source** (F122). **Read both**, and ⛔ **re-scan
 before the BUILD and again before the REPORT**: once per session is structurally one behind a
 counterpart cutting several packets a day. What is ours:
@@ -195,8 +194,7 @@ direct `store.put()`. Other key facts:
 
 ## Protocol / interop invariants agents get wrong
 
-Cross-impl wire fidelity. Same-side round-trip tests pass with the **wrong** shape too (encoder
-+ decoder agree); only a cross-impl validator catches these.
+Same-side round trips pass with the **wrong** shape too; only a cross-impl validator sees these.
 
 ⭐ **The outside measurement exists, it runs against US, and it is the gate for a wire-shape
 change: `../entity-core-go/scripts/validate-complete.sh rust`** (`make build` first). Our `make`
@@ -209,13 +207,12 @@ POSTURE** — `--debug-grants`, plus `-identity framework-admin` for any row tha
 `system/peer/transport/*` — or it measures a bare peer and the row SKIPs. Recipe and reporting
 rules: `CONFORMANCE-GATES.md`.
 
-- ⚠ **The full harness binds FIXED ports host-wide, so two seats cannot run it at once, and the
-  collision presents as a peer defect rather than as contention** — we blocked py for an
-  afternoon without knowing. **Say so on the relevant tracker id before a long run**, and keep
-  `POLL_PORT`/`PI_PORT` **below 32768**: inside the ephemeral range the peer dies a pass later
-  with `EADDRINUSE`, which reads as a regression (the script now aborts and says so).
-- ⚠ **Process killing is denied on this box (fleet policy).** A peer you start for a measurement
-  **outlives your turn** — pick an unusual port, and tell the operator what you left running.
+- ⚠ **The full harness binds FIXED ports host-wide; a second seat's run presents as a peer
+  defect, not contention** (we blocked py for an afternoon). **Say so on the tracker id before a
+  long run**; keep `POLL_PORT`/`PI_PORT` **below 32768** (inside the ephemeral range: a later
+  `EADDRINUSE` that reads as a regression).
+- ⚠ **Process killing is denied (fleet policy), but `peer-manager stop <name>` works.** Stop
+  every peer you start; anything left running, tell the operator.
 - ⚠ **A green run is not a green cohort.** It is go's check set; a member no vector covers is
   invisible to it — how `hello.timestamp` went missing. `CONFORMANCE-GATES.md`.
 
@@ -261,6 +258,9 @@ unassign/exclude/re-derive, IDENTITY's cascade; all four of ours revoked by unbi
 `every_role_revocation_path_writes_a_marker_not_only_an_unbind`. **Grep before touching a
 revocation path: an unbind with no marker write.** `AUTHORIZATION-AND-CAPABILITY.md`.
 
+⛔ **-K: A ROOT THIS PEER SIGNS IS RECORDED BEFORE IT LEAVES (`record_issuance`), OR ROOT TRUST
+REFUSES IT** — by subject: anything this peer would honor if presented back, handler grants
+included. Gate `issuance_record_sites.rs`; `AUTHORIZATION-AND-CAPABILITY.md`.
 ⛔ **A SIGNATURE MEANS WHAT ITS MATH SAYS** (post-`0.8.3.30` C; S-10's choke point, the write rule
 and *never displaced* are withdrawn). Read: `included` located by `target`+`signer`, a pointer
 compares **no field** (`entity_handler::signer_signed`). Store: **only through `keep`**
@@ -328,8 +328,8 @@ category reads green. Gate: `connect_types_match_3_8.rs`, a **closed** member se
   §2.8's named-type→record rule).
 - **Typed-struct fields are bare CBOR maps**, not entity wrappers. Only fields typed
   `core/entity` (`result`, `params`) get the `{type, data, content_hash}` wrapper; a field
-  typed as a specific struct (`deliver_to`, `bounds`, `durability*`) is a bare map.
-  Reference: `durability.rs::to_cbor`, `connection.rs::extract_deliver_to`.
+  typed as a specific struct (`deliver_to`, `bounds`) is a bare map.
+  Reference: `remote.rs`'s `bounds` encoding, `connection.rs::extract_deliver_to`.
 - ⛔ **ONE VALUE, ONE ENCODING — absent, never an empty collection or null.** *(Ratified: the
   reflection key; then `included: {}`, two spellings of one envelope with **one name**, F121's
   cheapest attack.)* No key rather than `[]`/`{}`; decode absent to an empty collection; a plain

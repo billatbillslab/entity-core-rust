@@ -1663,6 +1663,14 @@ this change.
 
 ## Durability Contract (EXTENSION-DURABILITY v0.1) implementation notes
 
+**RETIRED 2026-11-17 — everything below is history.** The extension was archived
+"do not build" by the specification seat, and this implementation removed it: the
+`entity-durability` crate, the receiver policy, the advertisement, the 409/412
+refusals and the response `durability` member are gone, and an EXECUTE's
+`durability_request` is an unknown member, ignored (ADR-0002). See `CHANGELOG.md`
+"Removed — EXTENSION-DURABILITY". The paths and test names cited below no longer
+exist.
+
 **Update — architecture extraction.** The §10 durability material
 was extracted from EXTENSION-INBOX into a new standalone
 `EXTENSION-DURABILITY.md` (v0.1, **EXPLORATORY / OPTIONAL / NOT ACTIVELY

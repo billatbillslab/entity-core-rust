@@ -556,6 +556,10 @@ impl RemoteEndpoint for RemoteConnection {
     }
     fn dispatch_raw<'a>(&'a self, request_id: String, frame: Vec<u8>) -> DispatchFuture<'a> {
         Box::pin(async move {
+            // ⛔ A frame is output: the write scope it leaves from is kept
+            // first, so nothing it depends on can be lost after a peer heard it
+            // (`PLAN-2026-11-17-b` §1; -K's *recorded before it leaves*).
+            entity_store::scope::commit_now().await?;
             let (tx, rx) = oneshot::channel();
             {
                 // ⛔ **§3a: remember the NAME OF THE ENVELOPE this awaiter sent**
@@ -868,6 +872,10 @@ impl RemoteEndpoint for InboundReentryEndpoint {
     }
     fn dispatch_raw<'a>(&'a self, request_id: String, frame: Vec<u8>) -> DispatchFuture<'a> {
         Box::pin(async move {
+            // ⛔ A frame is output: the write scope it leaves from is kept
+            // first, so nothing it depends on can be lost after a peer heard it
+            // (`PLAN-2026-11-17-b` §1; -K's *recorded before it leaves*).
+            entity_store::scope::commit_now().await?;
             let (tx, rx) = oneshot::channel();
             {
                 // ⛔ **§3a: remember the NAME OF THE ENVELOPE this awaiter sent**
@@ -2986,8 +2994,35 @@ pub async fn perform_connect_with_dispatch(
             &entity_crypto::PeerId::from(remote_peer_id.as_str()),
             entity_capability::wall_clock_ms(),
         );
-        match build_reentry_grant_envelope(keypair, remote_identity_hash, active_format, assembled)
-        {
+        // ⛔ -K §5.1: the reciprocal root is recorded BEFORE it leaves the
+        // peer; a record that does not land sends nothing (the Err arm below).
+        let recorded =
+            build_reentry_grant_envelope(keypair, remote_identity_hash, active_format, assembled)
+                .and_then(|grant| {
+                    let cap = reentry_grant_cap(&grant).ok_or_else(|| {
+                        PeerError::ConnectionError(
+                            "reentry grant carries no unique capability".into(),
+                        )
+                    })?;
+                    entity_handler::record_issuance(
+                        shared.peer_id.as_str(),
+                        &cap,
+                        shared.content_store.as_ref(),
+                        shared.location_index.as_ref(),
+                    )?;
+                    Ok(grant)
+                });
+        // ⛔ …and KEPT before it leaves: the record is a write, and the frame
+        // is output (`PLAN-2026-11-17-b` §1). A record that did not land sends
+        // nothing, exactly as a record refused at `record_issuance` does.
+        let recorded = match recorded {
+            Ok(grant) => entity_store::scope::commit_now()
+                .await
+                .map(|()| grant)
+                .map_err(PeerError::from),
+            Err(e) => Err(e),
+        };
+        match recorded {
             Ok(grant) => {
                 let frame = encode_envelope(&grant);
                 match write_frame(&mut writer, &frame).await {
@@ -3885,7 +3920,7 @@ pub fn build_authenticated_execute_with(
     // entirely — `chain_depth`/`chain_id`/`ttl` were lost at every peer hop, so
     // a cross-peer continuation chain had nothing accumulating (Go finding 2).
     // `system/bounds` is a **typed-struct field → a bare CBOR map** (like
-    // `deliver_to`/`durability`), not a `{type,data}` entity wrapper (AGENTS
+    // `deliver_to`), not a `{type,data}` entity wrapper (AGENTS
     // interop invariant). Optional fields are absent when unset (SHOULD-absent).
     if let Some(b) = bounds {
         let mut bounds_fields: Vec<(entity_ecf::Value, entity_ecf::Value)> = Vec::new();

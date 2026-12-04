@@ -82,6 +82,18 @@ impl Fixture {
         .to_entity()
         .unwrap();
         shared.content_store.put(cap.clone()).unwrap();
+        // -K §5.1: a root this peer issued carries its issuance record, as a
+        // production mint writes it — so the rows below still measure the
+        // signature, the chain and revocation, not a missing record.
+        if a.parent.is_none() && a.granter == self.identity() {
+            entity_handler::record_issuance(
+                self.peer.peer_id().as_str(),
+                &cap,
+                shared.content_store.as_ref(),
+                shared.location_index.as_ref(),
+            )
+            .unwrap();
+        }
         if let Some(signer) = a.signer {
             let id = signer.peer_entity().unwrap();
             shared.content_store.put(id.clone()).unwrap();

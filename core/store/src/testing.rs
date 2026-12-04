@@ -90,10 +90,6 @@ impl ContentStore for ColdBodiesStore {
         self.inner.has(hash)
     }
 
-    fn held_put(&self, hash: &Hash) {
-        self.inner.held_put(hash)
-    }
-
     fn header(&self, hash: &Hash) -> Option<Header> {
         self.inner.header(hash)
     }

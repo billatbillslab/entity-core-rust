@@ -201,9 +201,16 @@ pub fn startup_role_assignment(
     let cap_entity = token
         .to_entity()
         .map_err(|e| StartupError::Encode(e.to_string()))?;
-    let cap_hash = content_store
-        .put(cap_entity.clone())
-        .map_err(|e| StartupError::Store(e.to_string()))?;
+    // ⛔ -K §5.1 (companion: ROLE 2.9, *"at runtime and at startup"*): the
+    // startup root's issuance record, written before it binds.
+    entity_handler::record_issuance(
+        keypair.peer_id().as_str(),
+        &cap_entity,
+        content_store.as_ref(),
+        location_index.as_ref(),
+    )
+    .map_err(|e| StartupError::Store(e.to_string()))?;
+    let cap_hash = cap_entity.content_hash;
     let sig_bytes = keypair.sign(&cap_entity.content_hash.to_bytes());
     let sig_data = to_ecf(&Value::Map(vec![
         (text("signature"), Value::Bytes(sig_bytes.to_vec())),

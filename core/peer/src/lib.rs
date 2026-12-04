@@ -5,7 +5,6 @@
 
 pub mod connection;
 pub mod connection_state;
-pub use entity_durability as durability;
 #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
 pub use entity_local_files as local_files;
 /// The §7.3.1 coordination half — offer/collect at a signaling node. Shared by
@@ -123,11 +122,6 @@ pub struct PeerConfig {
     /// Issue wide-open grants on connection (all handlers/resources/operations).
     /// **Debug only** — bypasses all authorization scoping.
     pub debug_open_grants: bool,
-    /// Receiver durability policy (EXTENSION-DURABILITY §4). The max strength
-    /// this peer can self-determine at acceptance from its store. Defaults to
-    /// `None` (no durable store — e.g. an in-memory store); persistent-store
-    /// builders (`sqlite`, `opfs`) raise it to `Stored`.
-    pub durability_policy: durability::DurabilityPolicy,
     /// Override the configured frame budget the `system/content` handler
     /// applies to `get` responses (CONTENT v3.6 §6.2 / §4.2 Amendment 1
     /// receiver-side MUST). `None` keeps
@@ -199,7 +193,6 @@ impl Default for PeerConfig {
             max_connections: 100,
             connection_timeout_secs: 30,
             debug_open_grants: false,
-            durability_policy: durability::DurabilityPolicy::default(),
             content_get_frame_budget: None,
             home_hash_format: entity_hash::HASH_ALGORITHM_SHA256,
             keepalive: keepalive::KeepaliveConfig::default(),
@@ -373,16 +366,6 @@ pub struct PeerShared {
     /// byte-identical to the pre-seam behavior, which is A14's stated
     /// no-regression property. See [`live_establish::LiveEstablish`].
     pub live_establish: Option<Arc<dyn live_establish::LiveEstablish>>,
-    /// `(author_hash_hex, request_id) → preserved handle` — idempotency
-    /// index for durable requests (EXTENSION-DURABILITY §5 / Amendment 1).
-    /// A replayed durable request whose pair matches a previously preserved
-    /// entry returns 409 with the prior handle echoed; the receiver enforces
-    /// uniqueness over the pair regardless of storage layout. Equivalent to
-    /// Go's `preservedRequests sync.Map` in `core/protocol/dispatch.go`.
-    /// `Arc<Mutex<...>>` so every `Peer::shared()` snapshot references the
-    /// same map — dedup state is per-peer, not per-connection.
-    pub preserved_requests:
-        Arc<std::sync::Mutex<std::collections::HashMap<(String, String), String>>>,
     /// The §6.5 (b) minted-and-delivered grant ledger — see
     /// [`MintedGrantLedger`].
     pub minted_reentry_grants: Arc<std::sync::Mutex<MintedGrantLedger>>,
@@ -449,11 +432,6 @@ pub struct PeerShared {
     /// each snapshot copied would stop admitting on some sessions and not
     /// others, which is the one outcome worse than not having it.
     pub session_closing: Arc<std::sync::atomic::AtomicBool>,
-    /// The IndexedDB store's checkpoint, when the peer was built with `.idb()`:
-    /// a reply to an inbound request that wrote waits for it (K-40,
-    /// `connection::dispatch_with_durability`).
-    #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
-    pub idb_checkpoint: Option<entity_store::idb::IdbCheckpoint>,
 }
 
 /// A running peer instance.
@@ -513,10 +491,6 @@ pub struct Peer {
     /// AttestationIndexHook populates.
     #[cfg(feature = "attestation")]
     attestation_index: Arc<entity_attestation::AttestationIndex>,
-    /// `(author, request_id)` → preserved handle. Shared across all
-    /// `shared()` snapshots so dedup applies peer-wide
-    /// (EXTENSION-DURABILITY §5 / Amendment 1).
-    preserved_requests: Arc<std::sync::Mutex<std::collections::HashMap<(String, String), String>>>,
     /// The §6.5 (b) reentry grants minted and delivered, keyed by cap hash
     /// ([`MintedGrantLedger`]). Shared across all `shared()` snapshots: the mint
     /// happens on the dial task and the supply happens on a spawned dispatch, so
@@ -541,9 +515,9 @@ pub struct Peer {
     discarded_response_frames: Arc<std::sync::atomic::AtomicU64>,
     /// §4.0 *Close* step 1 — see `PeerShared::session_closing`.
     session_closing: Arc<std::sync::atomic::AtomicBool>,
-    /// Shared write-behind checkpoint handle, present only when the peer was
-    /// built with `.idb()`. The SDK/app calls `idb_checkpoint().checkpoint()`
-    /// to await durability before acknowledging identity/destructive ops.
+    /// The IndexedDB store's handle, present only when the peer was built with
+    /// `.idb()`: read for its `health()` (memory, cache, disk errors). ⛔ Not a
+    /// save state: a dispatch is kept before it answers (`entity_store::scope`).
     #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
     idb_checkpoint: Option<entity_store::idb::IdbCheckpoint>,
     /// The OPFS content store, typed, present only when the peer was built with
@@ -573,9 +547,11 @@ impl Peer {
     /// was built with `PeerBuilder::idb()`. Returns `None` for every other
     /// backend (memory, SQLite, OPFS — those are flush-on-write or ephemeral).
     ///
-    /// Call `handle.checkpoint().await` to await durability of all writes
-    /// enqueued so far (identity/destructive ops); `handle.health()` for the
-    /// pending-count / last-flushed / last-error honesty surface.
+    /// Read `handle.health()` for memory and disk errors; its save waits
+    /// (`checkpoint`, `durable_through`) still answer for a write taken outside
+    /// a scope. A dispatched write is kept before it answers;
+    /// `entity_store::scope::commit_now()` waits for what every deferred store
+    /// on this thread took outside a dispatch.
     #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
     pub fn idb_checkpoint(&self) -> Option<&entity_store::idb::IdbCheckpoint> {
         self.idb_checkpoint.as_ref()
@@ -636,15 +612,12 @@ impl Peer {
             retentions: self.retentions.clone(),
             grant_resolver: self.grant_resolver.clone(),
             live_establish: self.live_establish.clone(),
-            preserved_requests: self.preserved_requests.clone(),
             minted_reentry_grants: self.minted_reentry_grants.clone(),
             dispatch_hooks: self.dispatch_hooks.clone(),
             wire_hooks: self.wire_hooks.clone(),
             last_marker_collect_ms: self.last_marker_collect_ms.clone(),
             discarded_response_frames: self.discarded_response_frames.clone(),
             session_closing: self.session_closing.clone(),
-            #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
-            idb_checkpoint: self.idb_checkpoint.clone(),
         })
     }
 
@@ -1269,7 +1242,11 @@ impl SyncTreeHook for BindingObserver {
         event: &TreeChangeEvent,
         _ctx: &mut ExecutionContext,
     ) -> Result<(), CascadeHalt> {
-        (self.f)(event);
+        // ⛔ The binding stream reaches the app (the worker bridge, an SDK
+        // sink): output, so it waits for the write to be kept (K-47's sibling).
+        let f = self.f.clone();
+        let event = event.clone();
+        entity_store::scope::after_commit(Box::new(move || f(&event)));
         Ok(())
     }
 
@@ -1387,15 +1364,6 @@ impl PeerBuilder {
 
     pub fn config(mut self, config: PeerConfig) -> Self {
         self.config = config;
-        self
-    }
-
-    /// Set the receiver durability policy (EXTENSION-DURABILITY §4) — the max
-    /// strength this peer self-determines at acceptance. Overrides the
-    /// store-derived default; call after `sqlite`/`opfs` to override their
-    /// implicit `Stored`.
-    pub fn durability_policy(mut self, policy: durability::DurabilityPolicy) -> Self {
-        self.config.durability_policy = policy;
         self
     }
 
@@ -1646,8 +1614,6 @@ impl PeerBuilder {
                 .map_err(|e| PeerError::BuildError(format!("sqlite query indexes: {e}")))?;
             self.query_indexes = Some(Arc::new(query_idx));
         }
-        // A persistent store can self-determine `Stored` durability (EXTENSION-DURABILITY §4).
-        self.config.durability_policy.max_self_determinable = durability::DurabilityLevel::Stored;
         Ok(self)
     }
 
@@ -1675,8 +1641,6 @@ impl PeerBuilder {
         self.opfs_store = Some(cs.clone());
         self.content_store = Some(cs);
         self.location_index = Some(Arc::new(li));
-        // OPFS journals durably (EXTENSION-DURABILITY §4) — self-determine `Stored`.
-        self.config.durability_policy.max_self_determinable = durability::DurabilityLevel::Stored;
         Ok(self)
     }
 
@@ -1696,8 +1660,6 @@ impl PeerBuilder {
     /// and must be gated by the app's single-writer lock.
     ///
     /// Async because IDB `open` + the initial replay scan are request-based.
-    /// Reuses `DurabilityLevel::Stored` for v1 (the policy does not yet
-    /// distinguish write-behind from flush-on-write — see the reply doc).
     #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
     pub async fn idb(mut self, name: &str) -> Result<Self, PeerError> {
         let store = entity_store::idb::IdbStore::open(name)
@@ -1708,9 +1670,6 @@ impl PeerBuilder {
         let (cs, li) = store.into_parts();
         self.content_store = Some(Arc::new(cs));
         self.location_index = Some(Arc::new(li));
-        // IDB persists durably (best-effort write-behind) — self-determine
-        // `Stored` (EXTENSION-DURABILITY §4).
-        self.config.durability_policy.max_self_determinable = durability::DurabilityLevel::Stored;
         Ok(self)
     }
 
@@ -3266,62 +3225,13 @@ impl PeerBuilder {
             )?;
         }
 
-        // EXTENSION-DURABILITY §3 (MAY) — publish a durability advertisement
-        // at `/{peer_id}/system/durability`. The validator probes for this
-        // path; absence is conformant but elicits a WARN. Mirrors Go's
-        // `core/peer/peer.go:168-178` pattern. Best-effort: failures here
-        // don't block peer startup — the contract (§5/§6) is what's MUSTed,
-        // not the advertisement (§3 is explicitly SHOULD-tier in v0.1,
-        // MAY-tier per Amendment 1 §9.2.6).
-        {
-            let max_self = self.config.durability_policy.max_self_determinable.clone();
-            let levels: Vec<entity_ecf::Value> = match max_self {
-                durability::DurabilityLevel::None => {
-                    vec![entity_ecf::text("none")]
-                }
-                durability::DurabilityLevel::Stored => {
-                    vec![entity_ecf::text("none"), entity_ecf::text("stored")]
-                }
-                durability::DurabilityLevel::Replicated => vec![
-                    entity_ecf::text("none"),
-                    entity_ecf::text("stored"),
-                    entity_ecf::text("replicated"),
-                ],
-                durability::DurabilityLevel::Unknown(_) => {
-                    vec![entity_ecf::text("none")]
-                }
-            };
-            let max_self_str = self
-                .config
-                .durability_policy
-                .max_self_determinable
-                .as_str()
-                .to_string();
-            let ad_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-                (entity_ecf::text("levels"), entity_ecf::Value::Array(levels)),
-                (
-                    entity_ecf::text("max_self_determinable"),
-                    entity_ecf::text(&max_self_str),
-                ),
-            ]));
-            if let Ok(ad_entity) =
-                entity_entity::Entity::new("system/durability-advertisement", ad_data)
-            {
-                if let Ok(hash) = content_store.put(ad_entity) {
-                    let path = format!("/{}/system/durability", pid);
-                    notifying_li.set(&path, hash);
-                }
-            }
-        }
-
         // Arm the published-root publisher LAST. The hook is already
         // registered (position 6, above); what happens here is installing the
         // `system/tree/tracking-config` whose cascade builds the first trie
         // root and mints seq 0. Deferring it to the end of build() keeps
         // startup at a single publish — every bootstrap write above (identity,
-        // handler grants, the RE-2 `ready` status, the durability
-        // advertisement) is already in the tree and folds into that one root
-        // instead of each minting its own head.
+        // handler grants, the RE-2 `ready` status) is already in the tree and
+        // folds into that one root instead of each minting its own head.
         if let (Some(hook), Some(prefix)) = (
             published_root_hook.as_ref(),
             self.published_root_prefix.as_ref(),
@@ -3356,7 +3266,6 @@ impl PeerBuilder {
             sub_engine: Some(sub_engine),
             #[cfg(feature = "network")]
             network_handler,
-            preserved_requests: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             minted_reentry_grants: Arc::new(std::sync::Mutex::new(MintedGrantLedger::default())),
             #[cfg(all(feature = "local-files", not(target_arch = "wasm32")))]
             local_files_handler,
@@ -3715,6 +3624,18 @@ fn create_handler_grant(
             path = %grant_path,
             "handler grant already bound; skipping re-mint (Class I)"
         );
+        // -K §5.1 / K5: *"Authority the peer derives from its own configuration
+        // at every start is issued again by that act, under new records."* A
+        // grant kept across a restart (or from before -K) is re-recorded by
+        // this start. A record cannot un-revoke: a marked grant stays refused.
+        if let Some(existing) = content_store.get(&existing_hash) {
+            entity_handler::record_issuance(
+                peer_id,
+                &existing,
+                content_store.as_ref(),
+                location_index.as_ref(),
+            )?;
+        }
         return Ok(existing_hash);
     }
 
@@ -3738,9 +3659,18 @@ fn create_handler_grant(
     let cap_entity = cap_token
         .to_entity()
         .map_err(|e| PeerError::BuildError(format!("build handler grant: {}", e)))?;
-    let cap_hash = content_store
-        .put(cap_entity.clone())
-        .map_err(|e| PeerError::BuildError(e.to_string()))?;
+    // ⛔ -K §5.1, and go's R1 holds HERE TOO: *"a handler's own grant is never
+    // presented"* is false at this seat. NETWORK's standing continuations
+    // carry the handler grant as their `dispatch_capability`, and an advance
+    // spends it as a standing principal (`standing_principal_verifies`), which
+    // reads root trust. So by the subject rule the grant is recorded.
+    entity_handler::record_issuance(
+        peer_id,
+        &cap_entity,
+        content_store.as_ref(),
+        location_index.as_ref(),
+    )?;
+    let cap_hash = cap_entity.content_hash;
 
     // Sign the grant token (same pattern as connection grant signing)
     let sig_bytes = keypair.sign(&cap_entity.content_hash.to_bytes());
@@ -3813,6 +3743,14 @@ pub enum PeerError {
 
     #[error("connection error: {0}")]
     ConnectionError(String),
+
+    /// ⛔ **A write the operation owed did not land** (core §3.3: `500
+    /// storage_error`, or `507 storage_full` for [`entity_store::StoreError::Full`]).
+    /// -K §5.1's first producer: a handshake or `renew` whose issuance record
+    /// could not be written delivers no token. A distinct variant because it
+    /// is a distinct remedy — the caller's bytes were fine, so never a `400`.
+    #[error("storage: {0}")]
+    Storage(#[from] entity_store::StoreError),
 
     /// Preserves a structured [`entity_protocol::ProtocolError`] across
     /// PeerError-typed boundaries so the wire-response layer can read
@@ -4501,6 +4439,63 @@ mod tests {
             "binding hook should have observed Created event for {path}; got: {:?}",
             *captures
         );
+    }
+
+    /// ⛔ K-47's sibling: the binding stream reaches the app (the worker
+    /// bridge, an SDK sink), so it reports a write only once it is kept, and
+    /// never one a failed commit dropped.
+    #[tokio::test]
+    async fn a_binding_observer_hears_of_a_write_only_once_it_is_kept() {
+        struct Refuses(bool);
+        impl entity_store::scope::Deferred for Refuses {
+            fn commit(&self, _: entity_store::scope::ScopeId) -> entity_store::scope::CommitFuture {
+                let fail = self.0;
+                Box::pin(async move {
+                    if fail {
+                        Err(entity_store::StoreError::Full("refused by a test".into()))
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+            fn discard(&self, _: entity_store::scope::ScopeId) {}
+        }
+        for fail in [false, true] {
+            let heard = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let h2 = heard.clone();
+            let peer = PeerBuilder::new()
+                .keypair(test_keypair())
+                .with_binding_hook("test/k47", move |_| {
+                    h2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                })
+                .build()
+                .unwrap();
+            let path = format!("/{}/test/k47", peer.peer_id());
+            let entity = entity_entity::Entity::new(
+                "test/type",
+                entity_ecf::to_ecf(&entity_ecf::text("k47")),
+            )
+            .unwrap();
+            let deferred: Arc<dyn entity_store::scope::Deferred> = Arc::new(Refuses(fail));
+            let before = heard.load(std::sync::atomic::Ordering::Relaxed);
+            let (_, kept) = entity_store::scope::run(async {
+                entity_store::scope::enlist(&deferred);
+                peer.tree().put(&path, entity).unwrap();
+                assert_eq!(
+                    heard.load(std::sync::atomic::Ordering::Relaxed),
+                    before,
+                    "nothing is said before the commit"
+                );
+            })
+            .await;
+            assert_eq!(kept.is_err(), fail);
+            let after = heard.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(
+                after > before,
+                !fail,
+                "fail={fail}: heard {before} -> {after}"
+            );
+        }
     }
 
     #[test]
@@ -7042,7 +7037,7 @@ mod tests {
 
     #[test]
     fn test_build_202_response() {
-        let response = connection::build_202_response("test-req", None).unwrap();
+        let response = connection::build_202_response("test-req").unwrap();
         // Decode and verify it's a 202 response
         let val: ciborium::Value = ciborium::from_reader(response.root.data.as_slice()).unwrap();
         let map = val.as_map().unwrap();
@@ -10176,6 +10171,15 @@ mod tests {
             "receive",
         )
         .unwrap();
+        // -K §5.1: a root C signs and S presents back to C carries C's
+        // issuance record; production mint sites write it, a hand mint must.
+        entity_handler::record_issuance(
+            client_shared.peer_id.as_str(),
+            &deliver_params.deliver_token,
+            client_shared.content_store.as_ref(),
+            client_shared.location_index.as_ref(),
+        )
+        .unwrap();
 
         let empty_params = entity_entity::Entity::new(
             "system/params",
@@ -10633,34 +10637,64 @@ mod tests {
     /// the foreign target and ALLOWS, so the frame ran to completion. Mutation
     /// (delete the gate): all four rows collapse to the same answer, and the two
     /// foreign rows go red.
-    /// ⛔ K-40: a reply to an inbound EXECUTE that wrote waits for the commit
-    /// holding the write, and a commit that failed is `500 storage_error` — the
-    /// peer was answering `200` while the write existed only in memory. A
-    /// dispatch that wrote nothing waits for nothing. The fake's position is the
-    /// real binding count under the test prefix, so it moves only when the
-    /// dispatched `tree:put` really bound something.
+    /// ⛔ **The answer to an inbound EXECUTE is output, so the dispatch's write
+    /// scope commits before it goes back** (`PLAN-2026-11-17-b` §1; replaces
+    /// K-40's reply wait). A commit that failed is `500 storage_error`, and one
+    /// refused for quota is `507 storage_full`: nothing landed. A read enlists
+    /// no store and commits nothing. Driven through `dispatch_request_on_session`,
+    /// the session's real entry, over an index that enlists a fake deferred
+    /// store on every scoped write.
     #[tokio::test]
-    async fn an_inbound_write_is_answered_only_once_on_disk_and_a_failed_commit_is_storage_error() {
-        struct FakeDisk {
-            li: Arc<dyn LocationIndex>,
-            prefix: String,
-            fail: bool,
-            waited: std::sync::atomic::AtomicBool,
+    async fn an_inbound_write_is_answered_only_once_its_scope_committed_and_a_failed_commit_landed_nothing(
+    ) {
+        use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+        /// 0: commits; 1: refuses (500); 2: refuses for quota (507).
+        #[derive(Default)]
+        struct FailingCommit {
+            mode: AtomicU8,
+            commits: AtomicUsize,
         }
-        impl connection::ReplyDurability for FakeDisk {
-            fn seq(&self) -> u64 {
-                self.li.list(&self.prefix).len() as u64
-            }
-            fn durable_through(&self, _target: u64) -> connection::DurableFuture<'_> {
-                self.waited.store(true, std::sync::atomic::Ordering::SeqCst);
-                let fail = self.fail;
+        impl entity_store::scope::Deferred for FailingCommit {
+            fn commit(
+                &self,
+                _scope: entity_store::scope::ScopeId,
+            ) -> entity_store::scope::CommitFuture {
+                self.commits.fetch_add(1, Ordering::SeqCst);
+                let mode = self.mode.load(Ordering::SeqCst);
                 Box::pin(async move {
-                    if fail {
-                        Err("QuotaExceededError: injected".to_string())
-                    } else {
-                        Ok(())
+                    match mode {
+                        0 => Ok(()),
+                        1 => Err(entity_store::StoreError::Internal("disk said no".into())),
+                        _ => Err(entity_store::StoreError::Full("storage_full: quota".into())),
                     }
                 })
+            }
+            fn discard(&self, _scope: entity_store::scope::ScopeId) {}
+        }
+        struct DeferredIndex {
+            inner: entity_store::MemoryLocationIndex,
+            deferred: Arc<FailingCommit>,
+        }
+        impl LocationIndex for DeferredIndex {
+            fn set(&self, path: &str, hash: entity_hash::Hash) {
+                let d: Arc<dyn entity_store::scope::Deferred> = self.deferred.clone();
+                entity_store::scope::enlist(&d);
+                self.inner.set(path, hash)
+            }
+            fn get(&self, path: &str) -> Option<entity_hash::Hash> {
+                self.inner.get(path)
+            }
+            fn has(&self, path: &str) -> bool {
+                self.inner.has(path)
+            }
+            fn remove(&self, path: &str) -> Option<entity_hash::Hash> {
+                self.inner.remove(path)
+            }
+            fn list(&self, prefix: &str) -> Vec<entity_store::LocationEntry> {
+                self.inner.list(prefix)
+            }
+            fn len_prefix(&self, prefix: &str) -> usize {
+                self.inner.len_prefix(prefix)
             }
         }
         fn status_and_code(env: &entity_entity::Envelope) -> (u32, Option<String>) {
@@ -10669,8 +10703,13 @@ mod tests {
             (r.status, code)
         }
 
+        let commit = Arc::new(FailingCommit::default());
         let peer = PeerBuilder::new()
             .keypair(Keypair::from_seed([94u8; 32]))
+            .location_index(Arc::new(DeferredIndex {
+                inner: entity_store::MemoryLocationIndex::new(),
+                deferred: commit.clone(),
+            }))
             .build()
             .unwrap();
         let shared = peer.shared();
@@ -10708,6 +10747,14 @@ mod tests {
             .find(|e| e.entity_type == entity_types::TYPE_CAP_TOKEN)
             .expect("the bundle carries the capability")
             .clone();
+        // -K §5.1: a hand-minted root this peer signed needs its record.
+        entity_handler::record_issuance(
+            &local_pid,
+            &cap_entity,
+            shared.content_store.as_ref(),
+            shared.location_index.as_ref(),
+        )
+        .unwrap();
         let prefix = format!("/{local_pid}/k40/");
         let put = |path: &str, text: &str, rid: &str| {
             let value =
@@ -10747,55 +10794,45 @@ mod tests {
             )
             .expect("the caller can author the frame")
         };
-        let disk = |fail| FakeDisk {
-            li: shared.location_index.clone(),
-            prefix: prefix.clone(),
-            fail,
-            waited: std::sync::atomic::AtomicBool::new(false),
-        };
+        for (mode, rid, want) in [
+            (1u8, "scope-fail", (500, Some("storage_error".to_string()))),
+            (2, "scope-full", (507, Some("storage_full".to_string()))),
+        ] {
+            commit.mode.store(mode, Ordering::SeqCst);
+            let reply = connection::dispatch_request_on_session(
+                &put(&format!("{prefix}{rid}"), rid, rid),
+                shared.clone(),
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(
+                status_and_code(&reply),
+                want,
+                "{rid}: a write that was not kept was answered as landed"
+            );
+        }
 
-        // A write whose commit fails: not 200.
-        let failing = disk(true);
-        let reply = connection::dispatch_with_durability(
-            &put(&format!("{prefix}a"), "a", "k40-fail"),
+        commit.mode.store(0, Ordering::SeqCst);
+        let reply = connection::dispatch_request_on_session(
+            &put(&format!("{prefix}b"), "b", "scope-ok"),
             shared.clone(),
             None,
             None,
-            Some(&failing),
         )
         .await;
-        assert!(
-            failing.waited.load(std::sync::atomic::Ordering::SeqCst),
-            "the reply did not wait"
-        );
-        assert_eq!(
-            status_and_code(&reply),
-            (500, Some("storage_error".to_string())),
-            "a write not on disk was answered as landed"
-        );
-
-        // A write whose commit lands: 200, after the wait.
-        let landing = disk(false);
-        let reply = connection::dispatch_with_durability(
-            &put(&format!("{prefix}b"), "b", "k40-ok"),
-            shared.clone(),
-            None,
-            None,
-            Some(&landing),
-        )
-        .await;
-        assert!(landing.waited.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(status_and_code(&reply).0, 200);
 
-        // A read writes nothing and waits for nothing, even with the commit failing.
-        let idle = disk(true);
+        // A read enlists nothing and commits nothing, even with the commit failing.
+        commit.mode.store(1, Ordering::SeqCst);
+        let before = commit.commits.load(Ordering::SeqCst);
         let get_path = format!("{prefix}b");
         let get = remote::build_authenticated_execute(
             &caller,
             &cap_entity,
             &bundle,
             &std::collections::HashMap::new(),
-            "k40-read",
+            "scope-read",
             &format!("/{local_pid}/system/tree"),
             local_pid.as_str(),
             "get",
@@ -10815,14 +10852,231 @@ mod tests {
             None,
         )
         .expect("the caller can author the frame");
-        let reply =
-            connection::dispatch_with_durability(&get, shared.clone(), None, None, Some(&idle))
-                .await;
-        assert!(
-            !idle.waited.load(std::sync::atomic::Ordering::SeqCst),
-            "a read waited for a commit"
+        let reply = connection::dispatch_request_on_session(&get, shared.clone(), None, None).await;
+        assert_eq!(
+            commit.commits.load(Ordering::SeqCst),
+            before,
+            "a read committed"
         );
         assert_eq!(status_and_code(&reply).0, 200, "the read answers as it is");
+    }
+
+    /// ⛔ **EXTENSION-DURABILITY IS RETIRED: `durability_request` IS AN UNKNOWN
+    /// EXECUTE MEMBER, AND IT IS IGNORED** (ADR-0002 MUST-ignore; arch
+    /// `ROUTING-2026-11-17-f` §2 — *"the builders' durability policy and its
+    /// advertised level are deleted. Nothing replaces them"*).
+    ///
+    /// Three shapes, each against the SAME request without the key: a
+    /// well-formed `must_have` at a level this in-memory peer could never
+    /// self-determine (the old receiver refused it `412`), an unknown level
+    /// (the old one answered with a `durability` verdict), and a mistyped value
+    /// (a refusal for it is the over-enforcement direction). Each must answer
+    /// the control's `(status, code)`, **run the handler** — the put bound its
+    /// path — and carry no `durability` member on the response. Driven through
+    /// `dispatch_request_on_session`, the session's real entry, and the key is
+    /// signed into the root, so the frame is an authored one and not a carrier's
+    /// splice.
+    #[tokio::test]
+    async fn a_durability_request_is_an_unknown_member_and_ignored() {
+        fn status_and_code(env: &entity_entity::Envelope) -> (u32, Option<String>) {
+            let r = entity_protocol::parse_execute_response(env).expect("an EXECUTE_RESPONSE");
+            let code = entity_handler::decode_error_entity(&r.result).and_then(|(c, _)| c);
+            (r.status, code)
+        }
+
+        let peer = PeerBuilder::new()
+            .keypair(Keypair::from_seed([96u8; 32]))
+            .build()
+            .unwrap();
+        let shared = peer.shared();
+        let local_pid = shared.peer_id.as_str().to_string();
+        let fmt = shared.config.home_hash_format;
+        let caller = IdentityKeypair::from(Keypair::from_seed([97u8; 32]));
+        let caller_identity = caller.peer_entity().expect("caller identity");
+        let grant_env = remote::build_reentry_grant_envelope(
+            &shared.keypair,
+            caller_identity.content_hash,
+            fmt,
+            connection::InboundGrant {
+                grants: vec![entity_capability::GrantEntry {
+                    readable: true,
+                    handlers: entity_capability::PathScope::new(vec!["system/tree".into()]),
+                    resources: entity_capability::PathScope::new(vec!["/*/*".into()]),
+                    operations: entity_capability::IdScope::new(vec!["put".into()]),
+                    peers: Some(entity_capability::IdScope::all()),
+                    constraints: None,
+                    allowances: None,
+                }],
+                expires_at: Some(
+                    entity_capability::wall_clock_ms() + entity_capability::HANDSHAKE_TOKEN_TTL_MS,
+                ),
+            },
+        )
+        .expect("the grant mints");
+        let bundle: std::collections::HashMap<entity_hash::Hash, entity_entity::Entity> = grant_env
+            .included
+            .values()
+            .map(|e| (e.content_hash, e.clone()))
+            .collect();
+        let cap_entity = bundle
+            .values()
+            .find(|e| e.entity_type == entity_types::TYPE_CAP_TOKEN)
+            .expect("the bundle carries the capability")
+            .clone();
+        // -K §5.1: a hand-minted root this peer signed needs its record.
+        entity_handler::record_issuance(
+            &local_pid,
+            &cap_entity,
+            shared.content_store.as_ref(),
+            shared.location_index.as_ref(),
+        )
+        .unwrap();
+
+        let prefix = format!("/{local_pid}/dur/");
+        // An authenticated `tree:put` of `path`; with `extra`, the member
+        // `durability_request` is added to the root and the root RE-SIGNED.
+        let put = |path: &str, rid: &str, extra: Option<Vec<u8>>| {
+            let value =
+                entity_entity::Entity::new("app/dur", entity_ecf::to_ecf(&entity_ecf::text(rid)))
+                    .unwrap();
+            let params = entity_entity::Entity::new(
+                entity_types::TYPE_TREE_PUT_REQ,
+                entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
+                    entity_ecf::text("entity"),
+                    entity_ecf::Value::Map(vec![
+                        (
+                            entity_ecf::text("content_hash"),
+                            entity_ecf::Value::Bytes(value.content_hash.to_bytes()),
+                        ),
+                        (entity_ecf::text("data"), entity_ecf::text(rid)),
+                        (entity_ecf::text("type"), entity_ecf::text("app/dur")),
+                    ]),
+                )])),
+            )
+            .unwrap();
+            let env = remote::build_authenticated_execute(
+                &caller,
+                &cap_entity,
+                &bundle,
+                &std::collections::HashMap::new(),
+                rid,
+                &format!("/{local_pid}/system/tree"),
+                local_pid.as_str(),
+                "put",
+                &params,
+                Some(&entity_capability::ResourceTarget {
+                    targets: vec![path.to_string()],
+                    exclude: vec![],
+                }),
+                None,
+                None,
+            )
+            .expect("the caller can author the frame");
+            let Some(raw) = extra else { return env };
+            let old = env.root.content_hash;
+            let data = entity_wire::cbor_map_set_raw(&env.root.data, "durability_request", &raw)
+                .expect("the member splices");
+            let root = entity_entity::Entity::new(entity_types::TYPE_EXECUTE, data).unwrap();
+            let sig = entity_entity::Entity::new(
+                entity_entity::TYPE_SIGNATURE,
+                entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                    (
+                        entity_ecf::text("signature"),
+                        entity_ecf::Value::Bytes(caller.sign(&root.content_hash.to_bytes())),
+                    ),
+                    (
+                        entity_ecf::text("signer"),
+                        entity_ecf::Value::Bytes(caller_identity.content_hash.to_bytes().to_vec()),
+                    ),
+                    (
+                        entity_ecf::text("target"),
+                        entity_ecf::Value::Bytes(root.content_hash.to_bytes().to_vec()),
+                    ),
+                ])),
+            )
+            .unwrap();
+            let old_bytes = old.to_bytes();
+            let mut out = entity_entity::Envelope::new(root);
+            for e in env.included.values() {
+                let signs_old = e.entity_type == entity_entity::TYPE_SIGNATURE
+                    && e.data
+                        .windows(old_bytes.len())
+                        .any(|w| w == old_bytes.as_slice());
+                if !signs_old {
+                    out.include(e.clone());
+                }
+            }
+            out.include(sig);
+            out
+        };
+
+        // The control: the same request without the key.
+        let control_path = format!("{prefix}control");
+        let reply = connection::dispatch_request_on_session(
+            &put(&control_path, "dur-control", None),
+            shared.clone(),
+            None,
+            None,
+        )
+        .await;
+        let want = status_and_code(&reply);
+        assert_eq!(
+            want,
+            (200, None),
+            "fixture precondition: the control put lands"
+        );
+        assert!(shared.location_index.get(&control_path).is_some());
+
+        let map = |pairs: Vec<(&str, entity_ecf::Value)>| {
+            entity_ecf::to_ecf(&entity_ecf::Value::Map(
+                pairs
+                    .into_iter()
+                    .map(|(k, v)| (entity_ecf::text(k), v))
+                    .collect(),
+            ))
+        };
+        for (rid, raw) in [
+            (
+                "dur-well-formed",
+                map(vec![
+                    ("level", entity_ecf::text("replicated")),
+                    ("must_have", entity_ecf::bool_val(true)),
+                ]),
+            ),
+            (
+                "dur-unknown-level",
+                map(vec![
+                    ("level", entity_ecf::text("galactic")),
+                    ("must_have", entity_ecf::bool_val(false)),
+                ]),
+            ),
+            (
+                "dur-mistyped",
+                entity_ecf::to_ecf(&entity_ecf::Value::Integer(5.into())),
+            ),
+        ] {
+            let path = format!("{prefix}{rid}");
+            let frame = put(&path, rid, Some(raw));
+            assert!(
+                entity_wire::cbor_map_field_raw(&frame.root.data, "durability_request").is_some(),
+                "{rid}: fixture precondition: the frame carries the member"
+            );
+            let reply =
+                connection::dispatch_request_on_session(&frame, shared.clone(), None, None).await;
+            assert_eq!(
+                status_and_code(&reply),
+                want,
+                "{rid}: an unknown member changed the answer"
+            );
+            assert!(
+                shared.location_index.get(&path).is_some(),
+                "{rid}: the handler did not run — the put bound nothing"
+            );
+            assert!(
+                entity_wire::cbor_map_field_raw(&reply.root.data, "durability").is_none(),
+                "{rid}: a response carried a `durability` member"
+            );
+        }
     }
 
     #[tokio::test]

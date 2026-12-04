@@ -175,9 +175,6 @@ pub const TYPE_DELIVERY_SPEC: &str = "system/delivery-spec";
 // dual-kind acceptance window.
 pub const TYPE_INBOX_DELIVERY: &str = "system/inbox/delivery";
 
-// Durability contract (EXTENSION-DURABILITY v0.1)
-pub const TYPE_DURABILITY_REQUEST: &str = "system/durability-request";
-pub const TYPE_DURABILITY_RESULT: &str = "system/durability-result";
 pub const TYPE_SUBSCRIPTION: &str = "system/subscription";
 pub const TYPE_SUBSCRIPTION_REQUEST: &str = "system/subscription/request";
 pub const TYPE_SUBSCRIPTION_REDIRECT: &str = "system/subscription/redirect";

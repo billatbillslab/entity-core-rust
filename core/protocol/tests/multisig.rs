@@ -53,7 +53,11 @@ fn make_identity_from_seed(seed: u8) -> Identity {
 /// hash compare and the frame has to carry both values. Every row below that
 /// used to pass `&alice.peer_id` now passes `&frame(&alice)`.
 fn frame(id: &Identity) -> entity_protocol::LocalPeer<'_> {
-    entity_protocol::LocalPeer::new(&id.peer_id, id.hash)
+    entity_protocol::LocalPeer::new(
+        &id.peer_id,
+        id.hash,
+        entity_protocol::Issuance::Records(&|_| true),
+    )
 }
 
 /// Build a capability entity from a `CapabilityToken`. Uses the public ECF
@@ -1447,4 +1451,154 @@ fn chain_per_link_temporal_denied() {
         matches!(err, ProtocolError::CapabilityNotYetValid),
         "got {err:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// -K §5.5 (post-`0.8.3.33` DRAFT 1) — root trust reads the issuer's record
+// ---------------------------------------------------------------------------
+
+/// The frame with a record lookup that holds exactly `held`.
+fn frame_holding<'a>(
+    id: &'a Identity,
+    held: &'a entity_protocol::IssuanceLookup<'a>,
+) -> entity_protocol::LocalPeer<'a> {
+    entity_protocol::LocalPeer::new(
+        &id.peer_id,
+        id.hash,
+        entity_protocol::Issuance::Records(held),
+    )
+}
+
+/// ⛔ **A single-sig root this peer signed, with no record here, is refused
+/// `NoIssuanceRecord` (`403 capability_denied`); the same root WITH its record
+/// verifies.** The pair is the row: a peer that refused every root would pass
+/// the first half alone.
+#[test]
+fn k_a_single_sig_root_verifies_only_while_its_record_is_held() {
+    let alice = make_identity_from_seed(1);
+    let bob = make_identity_from_seed(2);
+    let token = CapabilityToken {
+        minted_under: None,
+        grants: ms_grants(),
+        granter: Granter::Single(alice.hash),
+        grantee: bob.hash,
+        parent: None,
+        created_at: 0,
+        expires_at: None,
+        not_before: None,
+        delegation_caveats: None,
+    };
+    let cap = make_cap_entity(&token);
+    let sig = sign_entity(&alice.keypair, alice.hash, cap.content_hash);
+    let included = included_btree(vec![alice.entity.clone(), bob.entity, cap.clone(), sig]);
+
+    let root = cap.content_hash;
+    let held = move |h: &Hash| *h == root;
+    let none = |_: &Hash| false;
+    assert!(
+        verify_capability_chain(&cap.content_hash, &included, &frame_holding(&alice, &held))
+            .is_ok()
+    );
+    let refused =
+        verify_capability_chain(&cap.content_hash, &included, &frame_holding(&alice, &none))
+            .expect_err("no record: refused");
+    assert!(
+        matches!(refused, ProtocolError::NoIssuanceRecord),
+        "{refused:?}"
+    );
+    assert_eq!(refused.wire_status_code(), 403);
+    assert_eq!(refused.wire_error_code_or_default(), "capability_denied");
+}
+
+/// **A multi-sig root the local peer co-signed needs the local peer's record
+/// of having signed it** (-K §5.5), and a CHILD is checked at its root: a
+/// lookup holding only the child's hash refuses.
+#[test]
+fn k_a_multisig_root_and_its_child_are_checked_at_the_root_record() {
+    let alice = make_identity_from_seed(1);
+    let cold1 = make_identity_from_seed(2);
+    let cold2 = make_identity_from_seed(3);
+    let bob = make_identity_from_seed(9);
+    let root_token = CapabilityToken {
+        minted_under: None,
+        grants: ms_grants(),
+        granter: Granter::Multi(MultiGranter {
+            signers: vec![alice.hash, cold1.hash, cold2.hash],
+            threshold: 2,
+            audience: Some(alice.hash),
+        }),
+        grantee: alice.hash,
+        parent: None,
+        created_at: 0,
+        expires_at: None,
+        not_before: None,
+        delegation_caveats: None,
+    };
+    let root = make_cap_entity(&root_token);
+    let child_token = CapabilityToken {
+        minted_under: None,
+        grants: ms_grants(),
+        granter: Granter::Single(alice.hash),
+        grantee: bob.hash,
+        parent: Some(root.content_hash),
+        created_at: 0,
+        expires_at: None,
+        not_before: None,
+        delegation_caveats: None,
+    };
+    let child = make_cap_entity(&child_token);
+    let included = included_btree(vec![
+        alice.entity.clone(),
+        cold1.entity.clone(),
+        cold2.entity,
+        bob.entity,
+        sign_entity(&alice.keypair, alice.hash, root.content_hash),
+        sign_entity(&cold1.keypair, cold1.hash, root.content_hash),
+        sign_entity(&alice.keypair, alice.hash, child.content_hash),
+        root.clone(),
+        child.clone(),
+    ]);
+    let (r, c) = (root.content_hash, child.content_hash);
+    let root_held = move |h: &Hash| *h == r;
+    let only_child = move |h: &Hash| *h == c;
+    for leaf in [r, c] {
+        assert!(
+            verify_capability_chain(&leaf, &included, &frame_holding(&alice, &root_held)).is_ok()
+        );
+        let refused =
+            verify_capability_chain(&leaf, &included, &frame_holding(&alice, &only_child))
+                .expect_err("the root's record is not held");
+        assert!(
+            matches!(refused, ProtocolError::NoIssuanceRecord),
+            "{refused:?}"
+        );
+    }
+}
+
+/// **The presented-authority arm verifies in ANOTHER peer's frame and reads no
+/// record** (-K §3.2, `Issuance::TheFramePeers`): the record is the target's.
+#[test]
+fn k_the_frame_peers_record_is_not_read_here() {
+    let alice = make_identity_from_seed(1);
+    let bob = make_identity_from_seed(2);
+    let token = CapabilityToken {
+        minted_under: None,
+        grants: ms_grants(),
+        granter: Granter::Single(alice.hash),
+        grantee: bob.hash,
+        parent: None,
+        created_at: 0,
+        expires_at: None,
+        not_before: None,
+        delegation_caveats: None,
+    };
+    let cap = make_cap_entity(&token);
+    let sig = sign_entity(&alice.keypair, alice.hash, cap.content_hash);
+    let included = included_btree(vec![alice.entity.clone(), bob.entity, cap.clone(), sig]);
+    let frame = entity_protocol::LocalPeer::new(
+        &alice.peer_id,
+        alice.hash,
+        entity_protocol::Issuance::TheFramePeers,
+    );
+    assert!(verify_capability_chain(&cap.content_hash, &included, &frame).is_ok());
 }

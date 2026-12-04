@@ -51,6 +51,13 @@ enum Granted {
     /// file's own header used to say the scaffold *"cannot express the shape
     /// under test."* It can now.
     MultiGranterIncludingTarget,
+    /// **-I (post-`0.8.3.33`).** The real granter A, but the credential's
+    /// own `operations` do not name the sub-dispatched op. The SENDER must not
+    /// judge that: it is A's to decide on arrival.
+    ValidatorOwnOpsDoNotCover,
+    /// **-I.** The real granter A, and the credential expired long ago. Same
+    /// rule: expiry is the target's to judge, never the sender's.
+    ValidatorExpired,
 }
 
 /// What B's `system/validate/dispatch-outbound` **handler grant** covers — the
@@ -364,7 +371,9 @@ async fn dispatch_outbound_roundtrip_op(
     let c_identity_hash = c_peer_entity.content_hash;
 
     let cap_granter = match granted {
-        Granted::Validator => Granter::Single(a_identity_hash),
+        Granted::Validator | Granted::ValidatorOwnOpsDoNotCover | Granted::ValidatorExpired => {
+            Granter::Single(a_identity_hash)
+        }
         // A well-formed hash of a `system/peer` entity that exists nowhere —
         // neither peer's store holds it and nothing carries it in-band.
         Granted::UnresolvableIdentity => Granter::Single(entity_hash::Hash::compute(
@@ -393,7 +402,13 @@ async fn dispatch_outbound_roundtrip_op(
             // probe presents a credential that DOES cover the out-of-scope
             // request, so a refusal is attributable to B's grant and to nothing
             // about the credential.
-            operations: IdScope::new(vec![sub_operation.to_string()]),
+            operations: IdScope::new(vec![
+                if matches!(granted, Granted::ValidatorOwnOpsDoNotCover) {
+                    "not-the-sub-dispatched-op".to_string()
+                } else {
+                    sub_operation.to_string()
+                },
+            ]),
             peers: Some(IdScope::all()),
             constraints: None,
             allowances: None,
@@ -402,11 +417,26 @@ async fn dispatch_outbound_roundtrip_op(
         grantee: b_identity_hash,
         parent: None,
         created_at: 0,
-        expires_at: None,
+        expires_at: matches!(granted, Granted::ValidatorExpired).then_some(1),
         not_before: None,
         delegation_caveats: None,
     };
     let cap_entity = cap.to_entity().expect("cap entity");
+    // -K §5.1: a root A signs carries A's issuance record — A's production
+    // mint sites write it, this hand mint must — so every row below still
+    // measures what it names, not a missing record at A.
+    if !matches!(
+        granted,
+        Granted::SelfNotTarget | Granted::UnresolvableIdentity
+    ) {
+        entity_handler::record_issuance(
+            &a_pid,
+            &cap_entity,
+            a_shared.content_store.as_ref(),
+            a_shared.location_index.as_ref(),
+        )
+        .expect("A records the root it signed");
+    }
 
     // The granter signs it (V7 §5.5 detached signature, signer = granter's
     // identity hash). For the BySelfNotTarget row that is B, so the capability
@@ -954,6 +984,42 @@ async fn a_target_minted_credential_relaxes_dimension_4_and_only_dimension_4() {
          between refused and allowed. Got: {}",
         body
     );
+}
+
+/// ⛔ **-I (post-`0.8.3.33` DRAFT 1; go `-16-i` §1): the SENDER does not judge a
+/// target-minted credential's own dimensions or its validity.** Two rows, one
+/// per removed judgment class: the credential's `operations` miss the op, and
+/// the credential is expired. Under the old arm both relaxed nothing, so B
+/// refused before the dial with *its own* text (`no authority to sub-dispatch`).
+/// Under -I the request is SENT and A decides.
+///
+/// ⚠ **Both answers are `403`, so the status cannot tell the two rules apart**
+/// (`AGENTS.md`: *a row that calls the checked function directly cannot witness
+/// the call site* — here the far side refuses with the same status). What
+/// discriminates is **which site answered**: B's refusal text must be absent.
+/// Red on the pre-`-I` arm: both rows then carry B's text.
+#[tokio::test]
+async fn a_target_minted_credential_is_sent_whatever_its_own_dimensions_and_expiry_say() {
+    for (granted, what) in [
+        (
+            Granted::ValidatorOwnOpsDoNotCover,
+            "own operations miss the op",
+        ),
+        (Granted::ValidatorExpired, "expiry has passed"),
+    ] {
+        let resp =
+            dispatch_outbound_roundtrip_with(granted, HandlerGrant::CoversOpPeersAbsent).await;
+        let (status, body) = downstream(&resp);
+        assert!(
+            !body.contains("no authority to sub-dispatch"),
+            "-I: a target-minted credential whose {what} is the TARGET's to judge; \
+             the sender refused it before the dial. Got: {status} {body}"
+        );
+        assert_eq!(
+            status, 403,
+            "and the target, which does judge it, refuses it ({what}). Got: {body}"
+        );
+    }
 }
 
 /// **A credential is not a grant** — §9.1 (0.8.2.19) — and since **0.8.3.13 the

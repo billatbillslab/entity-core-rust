@@ -632,8 +632,8 @@ pub fn keep_chain(
 
 fn put_if_absent(content_store: &dyn ContentStore, entity: &Entity) -> Result<(), KeepRefusal> {
     if content_store.has(&entity.content_hash) {
-        // Held — but perhaps not yet on disk: it stands for the put (W-B2).
-        content_store.held_put(&entity.content_hash);
+        // Held. A store that keeps later covers it: a write scope's commit
+        // waits for everything queued before it (`entity_store::scope`).
         return Ok(());
     }
     content_store

@@ -1354,13 +1354,25 @@ impl CapabilityHandler {
                 ),
             ));
         }
-        if let Err(e) = self.content_store.put(cap_entity.clone()) {
-            return Ok(HandlerResult::error(
-                STATUS_INTERNAL,
-                error_entity(
-                    "internal_error",
-                    &format!("failed to store token entity: {e}"),
-                ),
+        // ⛔ -K §5.1 / §6.2 `request` step 4: *"The handler writes the token's
+        // issuance record (§5.1) before it returns it."* A ROOT only — a child
+        // (`delegate`, `parent: Some`) is checked at its chain's root. The
+        // record write holds the token in the content store too; a failure
+        // returns nothing (`500 storage_error` / `507 storage_full`).
+        let stored = if parent.is_none() {
+            entity_handler::record_issuance(
+                &self.local_peer_id,
+                &cap_entity,
+                self.content_store.as_ref(),
+                self.location_index.as_ref(),
+            )
+        } else {
+            self.content_store.put(cap_entity.clone()).map(|_| ())
+        };
+        if let Err(e) = stored {
+            return Ok(entity_handler::store_refusal_result(
+                &e,
+                "failed to store token entity",
             ));
         }
         // ⛔ **Nothing is written at an invariant pointer here** (post-`0.8.3.30`

@@ -238,8 +238,16 @@ impl PeerLink for PeerNetworkLink {
         .map_err(|e| e.to_string())?;
         // Persist the token + signature so the subscription engine can
         // resolve them at delivery time (it reads from the tree, not the
-        // subscribe envelope, on re-issue).
-        let _ = self.shared.content_store.put(params.deliver_token.clone());
+        // subscribe envelope, on re-issue). ⛔ -K §5.1: the token is a root
+        // this peer signed and is presented back here, so its issuance record
+        // is written first, and a record that does not land mints nothing.
+        entity_handler::record_issuance(
+            self.local_pid(),
+            &params.deliver_token,
+            self.shared.content_store.as_ref(),
+            self.shared.location_index.as_ref(),
+        )
+        .map_err(|e| format!("deliver token issuance record: {e}"))?;
         let _ = self
             .shared
             .content_store

@@ -428,7 +428,11 @@ fn format_code_interpretation_1_unsupported_format_returns_error() {
 
     let err = verify_request(
         &envelope,
-        &entity_protocol::LocalPeer::new("local-peer", entity_hash::Hash::zero()),
+        &entity_protocol::LocalPeer::new(
+            "local-peer",
+            entity_hash::Hash::zero(),
+            entity_protocol::Issuance::Records(&|_| true),
+        ),
     )
     .expect_err("unallocated format rejected");
     match err {
@@ -532,7 +536,11 @@ fn cap_freeze_1_cross_format_chain_refused() {
     let err = verify_capability_chain(
         &child_hash,
         &included,
-        &entity_protocol::LocalPeer::new("local-peer", entity_hash::Hash::zero()),
+        &entity_protocol::LocalPeer::new(
+            "local-peer",
+            entity_hash::Hash::zero(),
+            entity_protocol::Issuance::Records(&|_| true),
+        ),
     )
     .expect_err("cross-format chain rejected");
     match err {

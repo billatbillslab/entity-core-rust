@@ -212,7 +212,11 @@ fn envelope_presenting(
 }
 
 fn verify(local: &Id, env: &Envelope) -> Result<(), ProtocolError> {
-    let frame = LocalPeer::new(&local.peer_id, local.hash);
+    let frame = LocalPeer::new(
+        &local.peer_id,
+        local.hash,
+        entity_protocol::Issuance::Records(&|_| true),
+    );
     let ctx = entity_protocol::VerifyContext::new(frame);
     entity_protocol::verify_request_staged(env, &ctx).map(|_| ())
 }

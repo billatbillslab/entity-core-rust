@@ -39,7 +39,6 @@ members = [
     "extensions/relay",
     "extensions/route",
     "extensions/network",
-    "extensions/durability",
     "extensions/encryption",
     "extensions/conformance",
     "extensions/type-system",
@@ -170,7 +169,8 @@ default-members = [
     # telling the truth about the set they ran.
     #
     # 407 tests came in with them — sdk 216 · shell 163 · durability 18 ·
-    # wire-conformance 10 — plus compile + clippy coverage for `bindings/ffi`,
+    # wire-conformance 10 (durability's 18 left with the crate, EXTENSION-
+    # DURABILITY retired 2026-11-17) — plus compile + clippy coverage for `bindings/ffi`,
     # which carries no tests but consumes the same core APIs and breaks the same
     # way. (`entity-sdk` has 259; the other 43 are gated behind `identity` /
     # `role` / `quorum` / `attestation` / `compute`, which are off by default and
@@ -182,7 +182,6 @@ default-members = [
     # `bindings/godot` was the sixth and is the one that did NOT come in — see
     # its `members` entry for the measurement and the lane that covers it.
     "cmd/wire-conformance",
-    "extensions/durability",
     "bindings/ffi",
     "bindings/sdk",
     "bindings/shell",
@@ -320,7 +319,6 @@ entity-relay = { path = "extensions/relay" }
 entity-network = { path = "extensions/network" }
 entity-route = { path = "extensions/route" }
 entity-encryption = { path = "extensions/encryption" }
-entity-durability = { path = "extensions/durability" }
 entity-conformance = { path = "extensions/conformance" }
 entity-type-system = { path = "extensions/type-system" }
 entity-content = { path = "extensions/content" }

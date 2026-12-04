@@ -56,7 +56,7 @@ fn signed(
 /// ⚠ **This is the row that earns the splice.** `sign_response` rebuilds the
 /// response root to insert `request`, and the key order is computed — by
 /// encoded-key length then lexicographically, which puts `request` between
-/// `status` and `durability`. A wrong order is non-canonical ECF, which every
+/// `status` and `request_id`. A wrong order is non-canonical ECF, which every
 /// counterpart refuses at the decode boundary with `non_canonical_ecf` — a
 /// failure that would look like *our encoder is broken*, which it would be.
 #[test]

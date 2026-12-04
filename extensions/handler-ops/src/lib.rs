@@ -655,6 +655,28 @@ impl HandlersHandler {
                 ),
             ));
         }
+        // ⛔ -K §5.1, by subject: a grant with no `minted_under` (the peer's
+        // own `register`) is a root this peer signed that verifies if a handler
+        // presents it (a continuation's `dispatch_capability`), so it is
+        // recorded before it binds. A caller-requested grant carries
+        // `minted_under` and is refused whenever presented (B C-10), so it is
+        // never honored as a root and owes no record.
+        if grant_token.minted_under.is_none() {
+            if let Err(e) = entity_handler::record_issuance(
+                &self.local_peer_id,
+                &grant_entity,
+                self.content_store.as_ref(),
+                self.location_index.as_ref(),
+            ) {
+                if let Some(g) = generation {
+                    g.abandon(self.location_index.as_ref(), self.content_store.as_ref());
+                }
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "register: the grant's issuance record",
+                ));
+            }
+        }
         if let Err(e) = self.put_at(&grant_qualified, grant_entity.clone()) {
             if let Some(g) = generation {
                 g.abandon(self.location_index.as_ref(), self.content_store.as_ref());

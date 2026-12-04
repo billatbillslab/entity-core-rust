@@ -372,11 +372,6 @@ fn system_protocol_execute() -> TypeDefinition {
         .field("params", t("core/entity"))
         .field("bounds", opt("system/bounds"))
         .field("deliver_to", opt("system/delivery-spec"))
-        // EXTENSION-DURABILITY §2: optional request-side durability marker.
-        // Extends system/protocol/execute; independent of deliver_to.
-        // (Exploratory extension extracted from EXTENSION-INBOX §10;
-        // absence is conformant against V7 v7.46.)
-        .field("durability_request", opt("system/durability-request"))
         .field("author", opt("system/hash"))
         .field("capability", opt("system/hash"))
         .field("deliver_token", opt("system/hash"))
@@ -419,10 +414,6 @@ fn system_protocol_execute_response() -> TypeDefinition {
         .field("request_id", t("primitive/string"))
         .field("status", t("primitive/uint"))
         .field("result", t("core/entity"))
-        // EXTENSION-DURABILITY §5: the durability verdict. Additive — absent
-        // for requests that carry no durability marker, so durability-unaware
-        // consumers are unaffected.
-        .field("durability", opt("system/durability-result"))
         // ⛔ **`request` — THE CONTENT HASH OF THE EXECUTE THIS ANSWERS**
         // (carried-request DRAFT 3 §3a, ruled 2026-10-15).
         //
@@ -1626,64 +1617,6 @@ fn system_delivery_spec() -> TypeDefinition {
     TypeDefBuilder::new("system/delivery-spec")
         .field("uri", t("system/tree/path"))
         .field("operation", t("primitive/string"))
-        .build()
-}
-
-// ============================================================================
-// Durability contract (EXTENSION-DURABILITY v0.1)
-// ============================================================================
-
-// §2 — optional request-side durability marker. `level` vocabulary is
-// illustrative, not a frozen enum (§7). `must_have` defaults false
-// (best-effort); true means refuse if unmet (412, §5).
-fn system_durability_request() -> TypeDefinition {
-    TypeDefBuilder::new("system/durability-request")
-        .field("level", t("primitive/string"))
-        .field("must_have", opt("primitive/bool"))
-        .build()
-}
-
-// §5 — the pinned response verdict shape. `applied` = durability PHYSICALLY
-// IN PLACE at response time (never a promise). `committed` present ONLY with
-// status 202; `max_available` present ONLY with status 412.
-fn system_durability_result() -> TypeDefinition {
-    TypeDefBuilder::new("system/durability-result")
-        .field("requested", t("primitive/string"))
-        .field("applied", t("primitive/string"))
-        .field("committed", opt("primitive/string"))
-        .field("max_available", opt("primitive/string"))
-        .field("reason", opt("primitive/string"))
-        // §6 / Amendment 1 — absolute tree path where the durable entry can
-        // be read; present when applied != none.
-        //
-        // `system/tree/path`, not `primitive/string`. This field used to be
-        // typed `primitive/string` with a comment claiming it matched Go's
-        // registry declaration for cross-impl hash agreement; Go publishes
-        // `system/tree/path?` and the claim no longer holds (whether it ever
-        // did, or whether Go moved, is not recoverable from here — the note was
-        // simply not re-checked).
-        //
-        // The spec text says `system/path`, which is not a registered type name
-        // anywhere in the ecosystem — the naming-space address type is
-        // `system/tree/path` (ENTITY-SYSTEM-REFERENCE §4, one of the six
-        // bootstrap meta-types). Read as the typo it is, both impls now agree.
-        // Routed to arch as an EXTENSION-DURABILITY §5 wording fix.
-        //
-        // The narrowing is also the honest type: `handle` is a tree path the
-        // sender reads with `tree:get` (§6), and `system/tree/path` extends
-        // `primitive/string`, so this tightens the descriptor without changing
-        // what any conformant value looks like on the wire.
-        .field("handle", opt("system/tree/path"))
-        .build()
-}
-
-// §3 — durability advertisement. The receiver MAY bind one of these at a
-// receiver-chosen path (this peer uses `/{peer_id}/system/durability`) so
-// senders can discover supported levels before issuing a request.
-fn system_durability_advertisement() -> TypeDefinition {
-    TypeDefBuilder::new("system/durability-advertisement")
-        .field("levels", arr(t("primitive/string")))
-        .field("max_self_determinable", t("primitive/string"))
         .build()
 }
 
@@ -3149,10 +3082,6 @@ pub fn all_core_types() -> Vec<TypeDefinition> {
         system_type_compatibility_report(),
         // Delivery
         system_delivery_spec(),
-        // Durability contract (EXTENSION-DURABILITY v0.1, exploratory)
-        system_durability_request(),
-        system_durability_result(),
-        system_durability_advertisement(),
         // Subscription extension
         system_subscription(),
         system_subscription_request(),

@@ -1,8 +1,14 @@
 //! Gate 8's SDK half (`DESIGN-2026-11-16-b` §7, §1b): **a dispatched write
 //! answers only once it is on disk.** A peer over IndexedDB, a `put` and a
 //! `remove` through `PeerContext`, and — at the moment each resolves — nothing
-//! of theirs is still queued. Red with `DiskBarrier::after` neutered: the
-//! write is answered from memory, with its commit still to come.
+//! of theirs is still queued. Since the store round, what holds it is the
+//! dispatch's write scope (`entity_store::scope`): red with the IndexedDB
+//! store's scoped branch bypassed in `set`/`put` (measured 2026-11-17), which
+//! answers from memory with the commit still to come.
+//!
+//! ⚠ A second `IdbStore::open` of the same database is NOT a witness of this:
+//! IndexedDB orders its read after the pending flush, so it passed under the
+//! same mutation. Measured and withdrawn.
 
 #![cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
 
@@ -57,8 +63,7 @@ async fn a_dispatched_put_and_remove_answer_only_once_on_disk() {
 }
 
 /// A rollback writes the restored value, so it answers once that is on disk
-/// too. Red with the barrier removed from `PeerContext::history_rollback`
-/// (found 2026-11-16 (h): it dispatched with neither `room` nor `after`).
+/// too: it dispatches through `make_execute_fn`, whose scope commits first.
 #[wasm_bindgen_test]
 async fn a_history_rollback_answers_only_once_on_disk() {
     let name = format!("sdk-barrier-rollback-{}", js_sys::Math::random());

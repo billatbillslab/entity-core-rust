@@ -90,8 +90,8 @@ use crate::write_behind::{
     BatchView, DiskBody, LargeBodies, LocalFuture, Op, FLAG_INLINE, INDEX_RECORD_V1,
 };
 pub use crate::write_behind::{
-    refusals_of, set_sync_large_get_hook, FlushHealth, IdbCheckpoint, IdbContentStore, IdbError,
-    IdbLocationIndex, InScope, Refusals, WriteBehind,
+    set_sync_large_get_hook, FlushHealth, IdbCheckpoint, IdbContentStore, IdbError,
+    IdbLocationIndex, WriteBehind,
 };
 
 // ---------------------------------------------------------------------------
@@ -766,14 +766,8 @@ impl IdbStore {
             inner.resident_bytes = resident.0;
             inner.resident_large_bytes = resident.1;
         }
-        let content_store = IdbContentStore {
-            small,
-            flusher: checkpoint.clone(),
-        };
-        let location_index = IdbLocationIndex {
-            memory: location_memory,
-            flusher: checkpoint.clone(),
-        };
+        let (content_store, location_index) =
+            crate::write_behind::idb_parts(checkpoint.clone(), small, location_memory);
 
         Ok(Self {
             content_store,
@@ -1224,7 +1218,7 @@ impl crate::write_behind::Backend for IdbBackend {
                 issue_op(&es, &key_js, op, || {
                     Hash::from_bytes(key)
                         .ok()
-                        .and_then(|h| batch.large.get(&h))
+                        .and_then(|h| batch.large_body(&h))
                         .map(entity_value_js)
                 })?;
             }

@@ -189,6 +189,10 @@ pub struct L1SubscriptionHandle {
     /// closes it synchronously so future events matching our subscription
     /// drop on the floor even if the unsubscribe RPC is still in flight.
     registered: RegisteredHandler,
+    /// The delivery grant this subscription minted (-K §5.1): its issuance
+    /// record is dropped when the handle is, so a closed subscription leaves
+    /// no record behind.
+    delivery_grant: Hash,
     /// `Some(pid)` for cross-peer subscriptions (created via
     /// [`PeerContext::subscribe_at`] with a non-self peer-id); the
     /// unsubscribe RPC must dispatch through
@@ -227,6 +231,11 @@ impl Drop for L1SubscriptionHandle {
         // so future events matching our subscription_id drop on the
         // floor even if the unsubscribe RPC is still in flight.
         self.registered.close();
+        entity_handler::drop_issuance_record(
+            self.shared.peer_id.as_str(),
+            &self.delivery_grant,
+            self.shared.location_index.as_ref(),
+        );
 
         // Fire off the unsubscribe RPC. We don't await it — by the time
         // this Drop runs the caller has already discarded interest.
@@ -310,6 +319,9 @@ pub struct RawSubscriptionHandle {
     subscription_id: String,
     shared: Arc<PeerShared>,
     remote_pid: Option<String>,
+    /// As [`L1SubscriptionHandle`]'s: its issuance record is dropped with the
+    /// handle.
+    delivery_grant: Hash,
 }
 
 impl RawSubscriptionHandle {
@@ -333,6 +345,11 @@ impl Drop for RawSubscriptionHandle {
         // Fire-and-forget unsubscribe to the owning engine (remote for
         // cross-peer, local otherwise). No delivery handler to close — the
         // deliver_uri is a caller-owned handler, not an SDK-internal one.
+        entity_handler::drop_issuance_record(
+            self.shared.peer_id.as_str(),
+            &self.delivery_grant,
+            self.shared.location_index.as_ref(),
+        );
         let shared = self.shared.clone();
         let subscription_id = self.subscription_id.clone();
         let unsub_target = match &self.remote_pid {
@@ -771,6 +788,7 @@ impl PeerContext {
                 &deliver_uri,
                 delivering_engine_identity(&shared, remote_pid.as_deref()),
                 peer.content_store(),
+                peer.location_index(),
             )
         };
 
@@ -978,6 +996,7 @@ impl PeerContext {
                 subscription_id,
                 shared,
                 registered,
+                delivery_grant: token_hash,
                 remote_pid,
             })
         }
@@ -1008,6 +1027,7 @@ impl PeerContext {
             &deliver_uri,
             delivering_engine_identity(&shared, remote_pid.as_deref()),
             peer.content_store(),
+            peer.location_index(),
         );
 
         async move {
@@ -1091,6 +1111,7 @@ impl PeerContext {
                 subscription_id,
                 shared,
                 remote_pid,
+                delivery_grant: token_hash,
             })
         }
     }
@@ -1531,6 +1552,7 @@ fn mint_delivery_grant(
     deliver_uri: &str,
     delivering_engine: Hash,
     content_store: &Arc<dyn ContentStore>,
+    location_index: &Arc<dyn entity_store::LocationIndex>,
 ) -> Result<(Entity, Hash), SdkError> {
     // Identity hash: the content hash of the peer's identity entity.
     let peer_entity = keypair
@@ -1569,9 +1591,17 @@ fn mint_delivery_grant(
     let token_entity = token
         .to_entity()
         .map_err(|e| SdkError::HandlerError(format!("encode grant: {}", e)))?;
-    let token_hash = content_store
-        .put(token_entity.clone())
-        .map_err(|e| SdkError::HandlerError(format!("put grant: {}", e)))?;
+    // ⛔ -K §5.1: the delivery grant is a root this peer signs and the
+    // delivering engine presents back to our inbox, so it is recorded before
+    // it leaves in the subscribe params.
+    entity_handler::record_issuance(
+        keypair.peer_id().as_str(),
+        &token_entity,
+        content_store.as_ref(),
+        location_index.as_ref(),
+    )
+    .map_err(|e| SdkError::HandlerError(format!("put grant: {}", e)))?;
+    let token_hash = token_entity.content_hash;
 
     // Sign and store the signature entity.
     let sig_bytes = keypair.sign(&token_entity.content_hash.to_bytes());

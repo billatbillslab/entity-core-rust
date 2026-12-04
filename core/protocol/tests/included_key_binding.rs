@@ -182,7 +182,11 @@ fn an_identity_filed_under_a_foreign_hash_cannot_sign_as_that_identity() {
     let result = verify_capability_chain(
         &leaf_hash,
         &included,
-        &entity_protocol::LocalPeer::new(victim_pid.as_str(), v_hash),
+        &entity_protocol::LocalPeer::new(
+            victim_pid.as_str(),
+            v_hash,
+            entity_protocol::Issuance::Records(&|_| true),
+        ),
     );
     result.expect_err(
         "CAPABILITY FORGERY: a chain verified in which the attacker's own identity entity, \
@@ -233,7 +237,11 @@ fn a_correctly_filed_delegation_chain_still_verifies() {
     verify_capability_chain(
         &leaf_hash,
         &included,
-        &entity_protocol::LocalPeer::new(victim_pid.as_str(), v_hash),
+        &entity_protocol::LocalPeer::new(
+            victim_pid.as_str(),
+            v_hash,
+            entity_protocol::Issuance::Records(&|_| true),
+        ),
     )
     .expect(
         "CONTROL: a genuine V->B->C chain, every entity filed under its own hash, MUST verify \

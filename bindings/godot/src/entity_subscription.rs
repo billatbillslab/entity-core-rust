@@ -35,7 +35,8 @@ pub type EventQueue = Arc<Mutex<VecDeque<(String, Vec<u8>)>>>;
 #[allow(dead_code)]
 enum SubKind {
     L0(SubscriptionHandle),
-    L1(L1SubscriptionHandle),
+    // Boxed: the handle carries its delivery grant (-K) and outgrew `L0`.
+    L1(Box<L1SubscriptionHandle>),
 }
 
 /// Pull-based subscription handle.
@@ -72,7 +73,7 @@ impl EntitySubscription {
         Gd::from_init_fn(|base| Self {
             base,
             queue,
-            handle: SubKind::L1(handle),
+            handle: SubKind::L1(Box::new(handle)),
         })
     }
 }

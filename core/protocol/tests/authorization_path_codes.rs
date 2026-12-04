@@ -60,6 +60,7 @@ fn every_variant() -> Vec<E> {
         E::GranteeMismatch,
         E::ChainTooDeep,
         E::NotLocalPeer,
+        E::NoIssuanceRecord,
         E::MissingCapability,
         E::MissingCapabilityEntity,
         E::CapabilityExpired,
@@ -126,6 +127,7 @@ fn the_two_403_codes_split_by_whose_authority_failed() {
         E::MissingCapabilityEntity,
         E::GranteeMismatch,
         E::NotLocalPeer,
+        E::NoIssuanceRecord,
         E::CapabilityInvalid("probe".into()),
         E::MissingEntity("capability in chain"),
     ];
@@ -217,6 +219,7 @@ fn variant_name(e: &E) -> &'static str {
         E::GranteeMismatch => "GranteeMismatch",
         E::ChainTooDeep => "ChainTooDeep",
         E::NotLocalPeer => "NotLocalPeer",
+        E::NoIssuanceRecord => "NoIssuanceRecord",
         E::MissingCapability => "MissingCapability",
         E::MissingCapabilityEntity => "MissingCapabilityEntity",
         E::CapabilityExpired => "CapabilityExpired",
@@ -273,7 +276,12 @@ fn every_variant_is_listed_here() {
         // withdrawal of S-9 and had never been in this list at all. 29 − 3 = 26
         // listed before, + 1 for the unlisted `PeerRevoked` = 27 in the enum,
         // − 1 for deleting it = **27 arms in `variant_name`, 27 here**.
-        27,
+        //
+        // 27 → 28: `NoIssuanceRecord` ADDED (-K §5.5, post-`0.8.3.33` DRAFT 1)
+        // — a root this peer signed, presented with no issuance record. Same
+        // `403 capability_denied` as `NotLocalPeer`, a different fact: the
+        // holder re-establishes rather than asking another issuer.
+        28,
         "`ProtocolError` gained or lost a variant. Add it to `every_variant()` AND \
          give it an arm in `variant_name` — the compiler already stopped you at the \
          second, which is why you are reading this. The sweep above is only as wide \

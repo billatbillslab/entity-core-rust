@@ -692,10 +692,18 @@ impl IdentityHandler {
             }
             cap_token.created_at += 1;
         };
-        let cap_hash = self
-            .content_store
-            .put(cap_entity.clone())
-            .map_err(|e| e.to_string())?;
+        // ⛔ -K §5.1 (companion: IDENTITY §6.0a): the controller cap is a root
+        // this peer signs and the controller presents back here, so its
+        // issuance record is written before it is bound where the controller
+        // reads it. The record holds the token in the content store too.
+        entity_handler::record_issuance(
+            &self.local_peer_id,
+            &cap_entity,
+            self.content_store.as_ref(),
+            self.location_index.as_ref(),
+        )
+        .map_err(|e| e.to_string())?;
+        let cap_hash = cap_entity.content_hash;
         let sig_bytes = self.keypair.sign(&cap_entity.content_hash.to_bytes());
         let sig_data = to_ecf(&Value::Map(vec![
             (text("signature"), Value::Bytes(sig_bytes)),

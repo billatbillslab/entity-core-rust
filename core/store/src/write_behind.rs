@@ -20,16 +20,18 @@
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use entity_entity::Entity;
 use entity_hash::Hash;
 use futures_channel::oneshot;
 use thiserror::Error;
 
+use crate::scope::{self, CommitFuture, Deferred, ScopeId};
 use crate::{
     CasError, ContentStore, Header, LoadFuture, LoadResult, LocationEntry, LocationIndex,
     MemoryContentStore, MemoryLocationIndex, StoreError, LARGE_BODY_BYTES,
@@ -44,7 +46,7 @@ use crate::{
 /// A future the flusher awaits: single-threaded, so not `Send`.
 pub(crate) type LocalFuture<T> = Pin<Box<dyn Future<Output = T>>>;
 
-/// One batch, as the backend is handed it. `large` resolves an
+/// One batch, as the backend is handed it. [`Self::large_body`] resolves an
 /// [`Op::PutLarge`]: the queued entity, encoded by the backend straight into
 /// its own buffer.
 pub(crate) struct BatchView<'a> {
@@ -54,6 +56,22 @@ pub(crate) struct BatchView<'a> {
     /// iff its entity is, because they commit together (`DESIGN-2026-11-16-b` §2).
     pub headers: &'a BTreeMap<Vec<u8>, Op>,
     pub large: &'a BTreeMap<Hash, Entity>,
+    /// The scopes this batch commits. A large body one of them put is read
+    /// from its writes where they are, never copied into `large` for the
+    /// batch: that was a second whole copy until the commit (K-51).
+    pub(crate) scoped: &'a [Committing],
+}
+
+impl BatchView<'_> {
+    /// The body an [`Op::PutLarge`] for `hash` writes.
+    pub(crate) fn large_body(&self, hash: &Hash) -> Option<&Entity> {
+        self.large.get(hash).or_else(|| {
+            self.scoped
+                .iter()
+                .rev()
+                .find_map(|c| c.pending.entities.get(hash).and_then(Option::as_ref))
+        })
+    }
 }
 
 /// Where the write-behind core's batches go. Every method is called with the
@@ -198,8 +216,12 @@ pub struct FlushHealth {
     /// (`has` is false), so fetching the entity again replaces them; a `load`
     /// of one is `Err`, not absence (`DESIGN-2026-11-16-b` §1). Should be 0.
     pub quarantined: usize,
-    /// Bytes in memory not yet on disk: the queue and the batch in flight.
+    /// Bytes in memory not yet on disk: the queue, the batch in flight, and
+    /// what write scopes hold.
     pub unsaved_bytes: u64,
+    /// Of those, what open and committing write scopes hold: counted against
+    /// the bound, and a scoped put past it is refused like any other (K-51).
+    pub scoped_bytes: u64,
     /// The bound on them, when one is set (`WriteBehind::set_unsaved_limit`).
     pub unsaved_limit_bytes: Option<u64>,
     /// Puts refused at the bound (`storage_full`). Each was an error to its
@@ -447,6 +469,83 @@ pub(crate) enum Op {
     Delete,
 }
 
+/// A write scope's writes to this store, held until it commits
+/// (`crate::scope`). `None` is a delete. Seen by that scope alone.
+#[derive(Default)]
+pub(crate) struct Pending {
+    pub(crate) entities: BTreeMap<Hash, Option<Entity>>,
+    pub(crate) locations: BTreeMap<String, Option<Hash>>,
+    /// The bytes these writes hold in memory, counted in the unsaved bytes and
+    /// against their bound (K-51).
+    bytes: u64,
+    /// ⛔ The `seq` of the newest unscoped write this scope relied on without
+    /// writing it, before it was on disk (W-B2): a body it found held (the
+    /// peer's wrapper asks `has` and does not put a duplicate), or a binding it
+    /// set to the value already there. Its commit waits for that, and for
+    /// nothing else in the queue (K-49). 0: none.
+    relies_on: u64,
+}
+
+/// What one pending entry costs in memory, beyond its key's own bytes.
+const HASH_BYTES: u64 = 33;
+
+impl Pending {
+    fn is_empty(&self) -> bool {
+        self.entities.is_empty() && self.locations.is_empty()
+    }
+
+    fn entity_bytes(op: &Option<Entity>) -> u64 {
+        HASH_BYTES + op.as_ref().map_or(0, |e| e.data.len() as u64)
+    }
+
+    /// Put (`Some`) or remove `hash` in this scope.
+    fn set_entity(&mut self, hash: Hash, op: Option<Entity>) {
+        self.bytes += Self::entity_bytes(&op);
+        if let Some(old) = self.entities.insert(hash, op) {
+            self.bytes = self.bytes.saturating_sub(Self::entity_bytes(&old));
+        }
+    }
+
+    /// Forget this scope's write of `hash`.
+    fn unset_entity(&mut self, hash: &Hash) {
+        if let Some(old) = self.entities.remove(hash) {
+            self.bytes = self.bytes.saturating_sub(Self::entity_bytes(&old));
+        }
+    }
+
+    /// Bind (`Some`) or unbind `path` in this scope.
+    fn set_location(&mut self, path: &str, hash: Option<Hash>) {
+        if self.locations.insert(path.to_string(), hash).is_none() {
+            self.bytes += path.len() as u64 + HASH_BYTES;
+        }
+    }
+
+    /// Forget this scope's write of `path`.
+    fn unset_location(&mut self, path: &str) {
+        if self.locations.remove(path).is_some() {
+            self.bytes = self.bytes.saturating_sub(path.len() as u64 + HASH_BYTES);
+        }
+    }
+}
+
+/// A scope's commit, waiting for the batch that carries it.
+pub(crate) struct Committing {
+    pending: Pending,
+    /// The queue's `seq` when the scope committed: an unscoped write to the
+    /// same path stamped after it is the later write (K-50).
+    seq: u64,
+    tx: oneshot::Sender<Result<(), String>>,
+}
+
+/// What a batch's scoped writes displaced in the queue's maps, so a failed
+/// batch can give the queue back exactly what it had.
+#[derive(Default)]
+struct Shadow {
+    entities: Vec<(Vec<u8>, Option<Op>)>,
+    locations: Vec<(String, Option<Op>)>,
+    headers: Vec<(Vec<u8>, Option<Op>)>,
+}
+
 /// Interior state behind a single `RefCell`. Single-threaded WASM means all
 /// access is uncontended; borrows are never held across an `.await`.
 pub(crate) struct Inner {
@@ -466,6 +565,11 @@ pub(crate) struct Inner {
     pub(crate) entities: BTreeMap<Vec<u8>, Op>,
     /// Coalesced dirty locations, keyed by path.
     pub(crate) locations: BTreeMap<String, Op>,
+    /// The `seq` of the newest unscoped write to each path, until a batch
+    /// covers it. ⛔ **Later wins** (K-50): a scope that committed before an
+    /// unscoped write to the same path must not lay its older value over it,
+    /// on disk or in memory.
+    pub(crate) location_seq: HashMap<String, u64>,
     /// Monotonically increasing enqueue counter — the checkpoint target axis.
     pub(crate) seq: u64,
     /// Highest `seq` durably committed.
@@ -511,6 +615,21 @@ pub(crate) struct Inner {
     pub(crate) room_waiters: Vec<oneshot::Sender<Result<(), String>>>,
     /// Puts refused because they would have taken the unsaved bytes past the bound.
     pub(crate) unsaved_refused: u64,
+    /// ⛔ **Each open write scope's writes, seen by it alone** (`crate::scope`).
+    pub(crate) scoped: HashMap<ScopeId, Pending>,
+    /// Scopes whose commit is waiting for the next batch: group commit.
+    pub(crate) committing: Vec<Committing>,
+    /// The bindings the batch in flight carries for scopes. Not visible yet,
+    /// but a CAS racing them must see them (`reserved_elsewhere`).
+    pub(crate) in_flight_locations: BTreeMap<String, Option<Hash>>,
+    /// The queue's entity keys in the batch in flight: held, not on disk yet.
+    /// A scope that relies on one waits for it (W-B2, K-49).
+    pub(crate) in_flight_entities: BTreeSet<Vec<u8>>,
+    /// Bytes of scopes taken for a batch and not yet answered (K-51).
+    pub(crate) in_flight_scoped_bytes: u64,
+    /// The memory a committed scope's writes are applied to: the content
+    /// store's small bodies and the location index's map ([`idb_parts`]).
+    pub(crate) mirrors: Option<(Rc<MemoryContentStore>, Rc<MemoryLocationIndex>)>,
 }
 
 /// The bytes the encoded records in a queue (or a batch taken from it) hold.
@@ -527,75 +646,6 @@ fn queued_bytes(
     entities.values().map(op).sum::<u64>()
         + locations.values().map(op).sum::<u64>()
         + headers.values().map(op).sum::<u64>()
-}
-
-// ---------------------------------------------------------------------------
-// Refusals, by the work that made them
-// ---------------------------------------------------------------------------
-
-thread_local! {
-    /// The [`Refusals`] of the future being polled, if it is in scope.
-    static SCOPE: RefCell<Option<Rc<std::cell::Cell<u64>>>> = const { RefCell::new(None) };
-}
-
-/// The puts refused at the bound **while one future was being polled**
-/// ([`refusals_of`]) — that future's own, not the store's (W-B3). The store-wide
-/// [`FlushHealth::unsaved_refused`] counts every caller's: compared across an
-/// await, it charges one dispatch with a concurrent one's refusal.
-///
-/// Exact on the single thread a store runs on: a put runs synchronously inside
-/// some future's `poll`, and it is charged to the innermost scope being polled.
-/// ⚠ A task the work *spawns* is polled outside the scope, and its refusals are
-/// not charged to it.
-#[derive(Clone, Default, Debug)]
-pub struct Refusals(Rc<std::cell::Cell<u64>>);
-
-impl Refusals {
-    /// Puts refused while the scoped future was polled.
-    pub fn count(&self) -> u64 {
-        self.0.get()
-    }
-
-    fn charge() {
-        SCOPE.with(|s| {
-            if let Some(c) = &*s.borrow() {
-                c.set(c.get() + 1);
-            }
-        });
-    }
-}
-
-/// `fut`, with the [`Refusals`] it makes while polled.
-pub fn refusals_of<F: Future>(fut: F) -> (InScope<F>, Refusals) {
-    let refusals = Refusals::default();
-    (
-        InScope {
-            fut: Box::pin(fut),
-            refusals: refusals.clone(),
-        },
-        refusals,
-    )
-}
-
-/// A future whose polls run in its [`Refusals`] scope ([`refusals_of`]).
-pub struct InScope<F> {
-    fut: Pin<Box<F>>,
-    refusals: Refusals,
-}
-
-impl<F: Future> Future for InScope<F> {
-    type Output = F::Output;
-
-    fn poll(
-        mut self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<F::Output> {
-        let mine = self.refusals.0.clone();
-        let outer = SCOPE.with(|s| s.replace(Some(mine)));
-        let polled = self.fut.as_mut().poll(cx);
-        SCOPE.with(|s| *s.borrow_mut() = outer);
-        polled
-    }
 }
 
 /// One caller waiting for `target` to be on disk. Resolved Ok once
@@ -625,10 +675,44 @@ impl Inner {
         queued_bytes(&self.entities, &self.locations, &self.headers) + self.large.queued_bytes
     }
 
-    /// What is in memory and not yet on disk: the queue and the batch in flight.
-    /// The quantity [`WriteBehind::set_unsaved_limit`] bounds.
+    /// What is in memory and not yet on disk: the queue, the batch in flight,
+    /// and what write scopes hold. The quantity [`WriteBehind::set_unsaved_limit`] bounds.
     fn unsaved_bytes(&self) -> u64 {
-        self.pending_bytes() + self.in_flight_bytes
+        self.pending_bytes() + self.in_flight_bytes + self.scoped_bytes()
+    }
+
+    /// What open, committing and in-flight write scopes hold (K-51).
+    fn scoped_bytes(&self) -> u64 {
+        self.scoped.values().map(|p| p.bytes).sum::<u64>()
+            + self.committing.iter().map(|c| c.pending.bytes).sum::<u64>()
+            + self.in_flight_scoped_bytes
+    }
+
+    /// Held, but only by the unscoped queue: not on disk yet.
+    fn unflushed(&self, key: &[u8]) -> bool {
+        self.entities.contains_key(key) || self.in_flight_entities.contains(key)
+    }
+
+    /// A batch failed with `msg`. True when the cause is new.
+    fn note_failure(&mut self, msg: &str) -> bool {
+        let cause_changed = self.last_error.as_deref() != Some(msg);
+        self.last_error = Some(msg.to_string());
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.quota_seen |= crate::flush_policy::is_quota_error(msg);
+        cause_changed
+    }
+
+    /// A batch committed, and nothing is held behind a back-off.
+    fn note_recovered(&mut self) {
+        if self.consecutive_failures > 0 {
+            tracing::info!(
+                after_failures = self.consecutive_failures,
+                "idb flush: recovered — the queued writes are on disk"
+            );
+        }
+        self.last_error = None;
+        self.consecutive_failures = 0;
+        self.quota_seen = false;
     }
 
     /// Whether a put of `bytes` more may be queued. With nothing unsaved it may,
@@ -737,6 +821,7 @@ impl WriteBehind {
             large,
             entities: BTreeMap::new(),
             locations: BTreeMap::new(),
+            location_seq: HashMap::new(),
             seq: 0,
             flushed_seq: 0,
             draining: false,
@@ -752,6 +837,12 @@ impl WriteBehind {
             in_flight_bytes: 0,
             room_waiters: Vec::new(),
             unsaved_refused: 0,
+            scoped: HashMap::new(),
+            committing: Vec::new(),
+            in_flight_locations: BTreeMap::new(),
+            in_flight_entities: BTreeSet::new(),
+            in_flight_scoped_bytes: 0,
+            mirrors: None,
         })))
     }
 
@@ -822,6 +913,7 @@ impl WriteBehind {
             disk_read_errors: inner.large.disk_read_errors,
             quarantined: inner.large.quarantined.len(),
             unsaved_bytes: inner.unsaved_bytes(),
+            scoped_bytes: inner.scoped_bytes(),
             unsaved_limit_bytes: inner.unsaved_limit,
             unsaved_refused: inner.unsaved_refused,
         }
@@ -933,6 +1025,8 @@ impl WriteBehind {
         {
             let mut inner = self.0.borrow_mut();
             inner.seq += 1;
+            let seq = inner.seq;
+            inner.location_seq.insert(path.clone(), seq);
             inner.locations.insert(path, Op::Put(hash_bytes));
         }
         self.kick_drain();
@@ -942,18 +1036,21 @@ impl WriteBehind {
         {
             let mut inner = self.0.borrow_mut();
             inner.seq += 1;
+            let seq = inner.seq;
+            inner.location_seq.insert(path.clone(), seq);
             inner.locations.insert(path, Op::Delete);
         }
         self.kick_drain();
     }
 
     /// Start a drain once the caller yields — unless one is about to start, or
-    /// a failed batch's retry is backed off (it drains everything when it
-    /// runs). A running pump picks this write up when its commit completes.
+    /// a failed batch's retry is backed off and no scope is waiting to commit
+    /// (the retry drains the queue when it runs). A running pump picks this
+    /// write up when its commit completes.
     fn kick_drain(&self) {
         {
             let mut inner = self.0.borrow_mut();
-            if inner.kick_pending || inner.retry_pending {
+            if inner.kick_pending || (inner.retry_pending && inner.committing.is_empty()) {
                 return;
             }
             inner.kick_pending = true;
@@ -982,48 +1079,96 @@ impl WriteBehind {
     /// **Never panics** — a failed transaction restores the dirty entries,
     /// records degraded health, fails covered checkpoint waiters, and schedules
     /// a retry. It must never unwind into the caller or the frame loop.
+    ///
+    /// ⛔ **The queue's failure is not a scope's** (K-49). While the queue's
+    /// retry is backed off, scopes commit in batches of their own; a merged
+    /// batch that fails gives the queue back its records and tries its scopes
+    /// again without them ([`Self::commit_scopes`]).
     async fn drain_pump(&self) {
         {
             let mut inner = self.0.borrow_mut();
             if inner.draining {
                 return; // another pump is already running; it will see our work
             }
-            // ⛔ Nor while a failed batch's retry is backed off: the retry clears
-            // the flag before it drains. A kick spawned before the failure and
-            // polled after it would otherwise cut the back-off short and start
-            // a second retry chain — held today only by executor order (W-B10).
-            if inner.retry_pending {
+            // ⛔ Nor the queue while a failed batch's retry is backed off: the
+            // retry clears the flag before it drains. A kick spawned before the
+            // failure and polled after it would otherwise cut the back-off short
+            // and start a second retry chain (W-B10). Scopes still commit.
+            if inner.retry_pending && inner.committing.is_empty() {
                 return;
             }
             inner.draining = true;
         }
 
         loop {
-            // Snapshot a batch (take the dirty maps; record the seq it covers).
-            let (entities, locations, headers, covered) = {
+            // Snapshot a batch (take the dirty maps; record the seq it covers),
+            // or, with the queue empty or backed off, only the scopes.
+            let batch = {
                 let mut inner = self.0.borrow_mut();
-                if inner.entities.is_empty() && inner.locations.is_empty() {
-                    // Nothing to write, and nothing in flight (this is the pump):
-                    // everything up to `seq` is on disk — a `touch` included,
-                    // whose bytes rode an earlier batch. Resolve and stop.
-                    inner.flushed_seq = inner.seq;
-                    inner.resolve_durable();
-                    inner.resolve_room(None);
+                let queue_empty = inner.entities.is_empty() && inner.locations.is_empty();
+                let queue_held = queue_empty || inner.retry_pending;
+                if queue_held && inner.committing.is_empty() {
+                    if !inner.retry_pending {
+                        // Nothing to write, and nothing in flight (this is the
+                        // pump): everything up to `seq` is on disk — a `touch`
+                        // included, whose bytes rode an earlier batch.
+                        inner.flushed_seq = inner.seq;
+                        inner.resolve_durable();
+                        inner.resolve_room(None);
+                    }
                     inner.draining = false;
                     return;
                 }
-                let entities = std::mem::take(&mut inner.entities);
-                let locations = std::mem::take(&mut inner.locations);
-                let headers = std::mem::take(&mut inner.headers);
-                let covered = inner.seq;
-                inner.in_flight_bytes = queued_bytes(&entities, &locations, &headers);
-                (entities, locations, headers, covered)
+                let scoped = std::mem::take(&mut inner.committing);
+                inner.in_flight_scoped_bytes += scoped.iter().map(|c| c.pending.bytes).sum::<u64>();
+                if queue_held {
+                    Err(scoped)
+                } else {
+                    let entities = std::mem::take(&mut inner.entities);
+                    let locations = std::mem::take(&mut inner.locations);
+                    let headers = std::mem::take(&mut inner.headers);
+                    let covered = inner.seq;
+                    inner.in_flight_bytes = queued_bytes(&entities, &locations, &headers);
+                    inner.in_flight_entities = entities.keys().cloned().collect();
+                    inner.in_flight_locations = in_flight_locations(&scoped);
+                    Ok((entities, locations, headers, covered, scoped))
+                }
+            };
+            let (mut entities, mut locations, mut headers, covered, scoped) = match batch {
+                Err(scoped) => {
+                    self.commit_scopes(scoped).await;
+                    continue;
+                }
+                Ok(batch) => batch,
+            };
+            // The scopes' writes ride this batch after the queue's: later wins.
+            let shadow = {
+                let inner = self.0.borrow();
+                merge_scoped(
+                    &inner.large,
+                    &inner.location_seq,
+                    &scoped,
+                    &mut entities,
+                    &mut locations,
+                    &mut headers,
+                )
             };
 
-            match self.write_batch(&entities, &locations, &headers).await {
+            let result = self
+                .write_batch(&entities, &locations, &headers, &scoped)
+                .await;
+            {
+                let mut inner = self.0.borrow_mut();
+                inner.in_flight_locations.clear();
+                inner.in_flight_entities.clear();
+            }
+            match result {
                 Ok(()) => {
+                    self.apply_committed(scoped);
                     {
                         let mut inner = self.0.borrow_mut();
+                        // Every scope still to commit stamps a `seq` past these.
+                        inner.location_seq.retain(|_, s| *s > covered);
                         // A large body written in this batch is on disk now, and may
                         // leave memory — unless it was written AGAIN during the
                         // transaction, which queued it again: then it waits for that.
@@ -1038,18 +1183,7 @@ impl WriteBehind {
                         }
                         inner.in_flight_bytes = 0;
                         inner.flushed_seq = inner.flushed_seq.max(covered);
-                        if inner.consecutive_failures > 0 {
-                            tracing::info!(
-                                after_failures = inner.consecutive_failures,
-                                "idb flush: recovered — the queued writes are on disk"
-                            );
-                        }
-                        inner.last_error = None;
-                        inner.consecutive_failures = 0;
-                        inner.quota_seen = false;
-                    }
-                    {
-                        let mut inner = self.0.borrow_mut();
+                        inner.note_recovered();
                         inner.resolve_durable();
                         inner.resolve_room(None);
                     }
@@ -1057,60 +1191,177 @@ impl WriteBehind {
                 }
                 Err(e) => {
                     let msg = e.to_string();
-                    let mut inner = self.0.borrow_mut();
-                    // Restore taken records, but never clobber a newer write that
-                    // landed for the same key during the failed transaction.
-                    inner.in_flight_bytes = 0;
-                    restore(&mut inner.entities, entities);
-                    restore(&mut inner.locations, locations);
-                    restore(&mut inner.headers, headers);
-                    // A new cause is news; the same one again is an echo.
-                    let cause_changed = inner.last_error.as_deref() != Some(msg.as_str());
-                    inner.last_error = Some(msg.clone());
-                    inner.consecutive_failures = inner.consecutive_failures.saturating_add(1);
-                    inner.quota_seen |= crate::flush_policy::is_quota_error(&msg);
-                    // Every waiter so far, not only the batch's: what was queued
-                    // during it is behind the same back-off, and a waiter that
-                    // arrives now is answered at once (`wait_for`). One answer.
-                    let _ = covered;
-                    let all = inner.seq;
-                    inner.fail_covered(all, &msg);
-                    let full = inner.full_message();
-                    inner.resolve_room(Some(&full));
-                    inner.draining = false;
-                    // Schedule a retry; the records are still queued. Backed off,
-                    // because a full disk does not empty in 500 ms, and said out
-                    // loud the first time, whenever the cause changes, and every
-                    // tenth, so the log shows it without a line per retry.
-                    let failures = inner.consecutive_failures;
-                    let delay = crate::flush_policy::retry_delay_ms(failures);
-                    if failures == 1 || cause_changed || failures.is_multiple_of(10) {
-                        tracing::error!(
-                            error = %msg,
-                            failures,
-                            pending = inner.pending_count(),
-                            pending_bytes = inner.pending_bytes(),
-                            quota = inner.quota_seen,
-                            retry_ms = delay,
-                            "idb flush FAILED — the writes are held in memory and will be retried"
-                        );
-                    }
-                    drop(inner);
+                    let delay = {
+                        let mut inner = self.0.borrow_mut();
+                        // The scopes' writes leave the queue's records exactly
+                        // as they were, and are tried below without them.
+                        unmerge_scoped(shadow, &mut entities, &mut locations, &mut headers);
+                        // Restore taken records, but never clobber a newer write that
+                        // landed for the same key during the failed transaction.
+                        inner.in_flight_bytes = 0;
+                        restore(&mut inner.entities, entities);
+                        restore(&mut inner.locations, locations);
+                        restore(&mut inner.headers, headers);
+                        // A new cause is news; the same one again is an echo.
+                        let cause_changed = inner.note_failure(&msg);
+                        // Every waiter so far, not only the batch's: what was queued
+                        // during it is behind the same back-off, and a waiter that
+                        // arrives now is answered at once (`wait_for`). One answer.
+                        let _ = covered;
+                        let all = inner.seq;
+                        inner.fail_covered(all, &msg);
+                        let full = inner.full_message();
+                        inner.resolve_room(Some(&full));
+                        // Schedule a retry; the records are still queued. Backed off,
+                        // because a full disk does not empty in 500 ms, and said out
+                        // loud the first time, whenever the cause changes, and every
+                        // tenth, so the log shows it without a line per retry.
+                        let failures = inner.consecutive_failures;
+                        let delay = crate::flush_policy::retry_delay_ms(failures);
+                        if failures == 1 || cause_changed || failures.is_multiple_of(10) {
+                            tracing::error!(
+                                error = %msg,
+                                failures,
+                                pending = inner.pending_count(),
+                                pending_bytes = inner.pending_bytes(),
+                                quota = inner.quota_seen,
+                                retry_ms = delay,
+                                "idb flush FAILED — the writes are held in memory and will be retried"
+                            );
+                        }
+                        delay
+                    };
                     self.schedule_retry(delay);
-                    return;
+                    // ⛔ K-49: a scope in this batch is not refused for the
+                    // queue's records. It is tried again on its own.
+                    self.commit_scopes(scoped).await;
                 }
             }
         }
     }
 
+    /// ⛔ Commit `scoped` in a batch of their own, never with the queue (K-49).
+    /// When a batch of several fails, each is tried again alone, in commit
+    /// order, so one scope's refusal is its own and not every scope's.
+    async fn commit_scopes(&self, scoped: Vec<Committing>) {
+        if scoped.is_empty() {
+            return;
+        }
+        let several = scoped.len() > 1;
+        let msg = match self.write_scopes(&scoped).await {
+            Ok(()) => return self.scopes_landed(scoped),
+            Err(msg) if !several => msg,
+            Err(_) => {
+                let mut rest: std::collections::VecDeque<Committing> = scoped.into();
+                while let Some(c) = rest.pop_front() {
+                    let one = vec![c];
+                    // The ones not yet tried still reserve their paths.
+                    let reserve = in_flight_locations(rest.make_contiguous());
+                    match self.write_scopes_reserving(&one, reserve).await {
+                        Ok(()) => self.scopes_landed(one),
+                        Err(msg) => self.scopes_refused(one, &msg),
+                    }
+                }
+                return;
+            }
+        };
+        self.scopes_refused(scoped, &msg);
+    }
+
+    /// One batch holding `scoped`'s writes and nothing else.
+    async fn write_scopes(&self, scoped: &[Committing]) -> Result<(), String> {
+        self.write_scopes_reserving(scoped, BTreeMap::new()).await
+    }
+
+    /// [`Self::write_scopes`], while `reserved` — scopes waiting their turn —
+    /// is also visible to a racing CAS.
+    async fn write_scopes_reserving(
+        &self,
+        scoped: &[Committing],
+        mut reserved: BTreeMap<String, Option<Hash>>,
+    ) -> Result<(), String> {
+        let (mut entities, mut locations, mut headers) = Default::default();
+        {
+            let mut inner = self.0.borrow_mut();
+            reserved.extend(in_flight_locations(scoped));
+            inner.in_flight_locations = reserved;
+            let inner = &*inner;
+            merge_scoped(
+                &inner.large,
+                &inner.location_seq,
+                scoped,
+                &mut entities,
+                &mut locations,
+                &mut headers,
+            );
+        }
+        let result = self
+            .write_batch(&entities, &locations, &headers, scoped)
+            .await;
+        let mut inner = self.0.borrow_mut();
+        inner.in_flight_locations.clear();
+        result.map_err(|e| {
+            let msg = e.to_string();
+            inner.note_failure(&msg);
+            tracing::warn!(error = %msg, "idb: a scope's commit failed; nothing it wrote landed");
+            msg
+        })
+    }
+
+    /// `scoped`'s batch committed. Written ahead of the queue, each scope is the
+    /// later write to its keys: what the queue still holds under them must not
+    /// land after it (K-49), unless an unscoped write stamped after the scope's
+    /// commit is the later one (K-50).
+    fn scopes_landed(&self, scoped: Vec<Committing>) {
+        {
+            let mut inner = self.0.borrow_mut();
+            for c in &scoped {
+                for (hash, op) in &c.pending.entities {
+                    let key = hash.to_bytes().to_vec();
+                    if inner.entities.remove(&key).is_some() {
+                        inner.headers.remove(&key);
+                        if op.is_some() {
+                            inner.large.flushed(hash);
+                        }
+                    }
+                }
+                for path in c.pending.locations.keys() {
+                    if inner.location_seq.get(path).is_none_or(|s| *s <= c.seq) {
+                        inner.locations.remove(path);
+                        inner.location_seq.remove(path);
+                    }
+                }
+            }
+        }
+        self.apply_committed(scoped);
+        let mut inner = self.0.borrow_mut();
+        if !inner.retry_pending {
+            inner.note_recovered();
+        }
+        inner.resolve_room(None);
+    }
+
+    /// `scoped`'s batch failed: nothing they wrote landed, and nothing
+    /// retries it behind their backs.
+    fn scopes_refused(&self, scoped: Vec<Committing>, msg: &str) {
+        let mut inner = self.0.borrow_mut();
+        for c in scoped {
+            inner.in_flight_scoped_bytes =
+                inner.in_flight_scoped_bytes.saturating_sub(c.pending.bytes);
+            let _ = c.tx.send(Err(msg.to_string()));
+        }
+        inner.resolve_room(None);
+    }
+
     /// One batch, atomic across entities, locations and headers: issued while the store's
-    /// borrow is held (a large body is encoded straight from the queue, never
-    /// copied out of it), then awaited without it.
+    /// borrow is held (a large body is encoded straight from the queue or the
+    /// scope that holds it, never copied out), then awaited without it.
     async fn write_batch(
         &self,
         entities: &BTreeMap<Vec<u8>, Op>,
         locations: &BTreeMap<String, Op>,
         headers: &BTreeMap<Vec<u8>, Op>,
+        scoped: &[Committing],
     ) -> Result<(), IdbError> {
         let commit = {
             let inner = self.0.borrow();
@@ -1119,6 +1370,7 @@ impl WriteBehind {
                 locations,
                 headers,
                 large: &inner.large.queued,
+                scoped,
             })?
         };
         commit.await
@@ -1134,6 +1386,327 @@ impl WriteBehind {
     fn sleep(&self, ms: u32) -> LocalFuture<()> {
         self.0.borrow().exec.sleep(ms)
     }
+}
+
+// ---------------------------------------------------------------------------
+// The write scope (`crate::scope`, `PLAN-2026-11-17-b` §1)
+// ---------------------------------------------------------------------------
+
+/// The bindings `scoped` would write: reserved against a racing CAS while they
+/// wait for, or ride, a batch (`reserved_elsewhere`).
+fn in_flight_locations(scoped: &[Committing]) -> BTreeMap<String, Option<Hash>> {
+    scoped
+        .iter()
+        .flat_map(|c| c.pending.locations.iter().map(|(k, v)| (k.clone(), *v)))
+        .collect()
+}
+
+/// Put the scopes' writes into a batch's maps, in commit order, recording what
+/// each displaced so [`unmerge_scoped`] can undo it. A large body stays in the
+/// scope's writes; the backend reads it there ([`BatchView::large_body`]).
+fn merge_scoped(
+    large: &LargeBodies,
+    location_seq: &HashMap<String, u64>,
+    scoped: &[Committing],
+    entities: &mut BTreeMap<Vec<u8>, Op>,
+    locations: &mut BTreeMap<String, Op>,
+    headers: &mut BTreeMap<Vec<u8>, Op>,
+) -> Shadow {
+    let mut shadow = Shadow::default();
+    for c in scoped {
+        for (hash, op) in &c.pending.entities {
+            let key = hash.to_bytes().to_vec();
+            let (entity_op, header_op) = match op {
+                Some(e) if large.is_large(e.data.len()) => {
+                    (Op::PutLarge, Op::Put(encode_index_record(e, false)))
+                }
+                Some(e) => (
+                    Op::Put(encode_entity_value(e)),
+                    Op::Put(encode_index_record(e, true)),
+                ),
+                None => (Op::Delete, Op::Delete),
+            };
+            shadow
+                .entities
+                .push((key.clone(), entities.insert(key.clone(), entity_op)));
+            shadow
+                .headers
+                .push((key.clone(), headers.insert(key, header_op)));
+        }
+        for (path, hash) in &c.pending.locations {
+            // An unscoped write to this path after the scope committed is in
+            // this batch: it is the later write, and stays.
+            if locations.contains_key(path) && location_seq.get(path).is_some_and(|s| *s > c.seq) {
+                continue;
+            }
+            let op = match hash {
+                Some(h) => Op::Put(h.to_bytes().to_vec()),
+                None => Op::Delete,
+            };
+            shadow
+                .locations
+                .push((path.clone(), locations.insert(path.clone(), op)));
+        }
+    }
+    shadow
+}
+
+/// Undo [`merge_scoped`], newest first, so the queue's maps hold exactly what
+/// they held before the batch.
+fn unmerge_scoped(
+    shadow: Shadow,
+    entities: &mut BTreeMap<Vec<u8>, Op>,
+    locations: &mut BTreeMap<String, Op>,
+    headers: &mut BTreeMap<Vec<u8>, Op>,
+) {
+    fn undo<K: Ord>(m: &mut BTreeMap<K, Op>, log: Vec<(K, Option<Op>)>) {
+        for (k, old) in log.into_iter().rev() {
+            match old {
+                Some(op) => {
+                    m.insert(k, op);
+                }
+                None => {
+                    m.remove(&k);
+                }
+            }
+        }
+    }
+    undo(entities, shadow.entities);
+    undo(headers, shadow.headers);
+    undo(locations, shadow.locations);
+}
+
+impl WriteBehind {
+    /// The batch holding these scopes committed: their writes become visible,
+    /// in commit order, and each commit is answered.
+    fn apply_committed(&self, scoped: Vec<Committing>) {
+        if scoped.is_empty() {
+            return;
+        }
+        let Some((small, memory)) = self.0.borrow().mirrors.clone() else {
+            return self.scopes_refused(scoped, "the store has no memory to apply to");
+        };
+        for c in scoped {
+            {
+                let mut inner = self.0.borrow_mut();
+                inner.in_flight_scoped_bytes =
+                    inner.in_flight_scoped_bytes.saturating_sub(c.pending.bytes);
+            }
+            for (hash, op) in c.pending.entities {
+                match op {
+                    Some(e) => {
+                        let mut inner = self.0.borrow_mut();
+                        inner.large.quarantined.remove(&hash);
+                        if inner.large.is_large(e.data.len()) {
+                            // On disk now: held, and the scope's copy is the
+                            // cache's — the only one in memory.
+                            inner.large.hold(hash, Header::of(&e));
+                            inner.large.cache.insert(e);
+                        } else {
+                            drop(inner);
+                            let size = e.data.len();
+                            let before = small.len();
+                            // On disk already: a mirror that refuses it is
+                            // a read miss until reload, said (K-53 d).
+                            if let Err(err) = small.put(e) {
+                                tracing::error!(%hash, %err, "idb: a committed write is on disk and not in the memory mirror");
+                            }
+                            if small.len() > before {
+                                self.note_resident(size, true);
+                            }
+                        }
+                    }
+                    None => {
+                        let size = small.body_len(&hash);
+                        if small.remove(&hash) {
+                            if let Some(n) = size {
+                                self.note_resident(n, false);
+                            }
+                        } else {
+                            self.0.borrow_mut().large.forget(&hash);
+                        }
+                    }
+                }
+            }
+            for (path, hash) in c.pending.locations {
+                // Memory already holds a later unscoped write to this path.
+                if self
+                    .0
+                    .borrow()
+                    .location_seq
+                    .get(&path)
+                    .is_some_and(|s| *s > c.seq)
+                {
+                    continue;
+                }
+                match hash {
+                    Some(h) => memory.set(&path, h),
+                    None => {
+                        memory.remove(&path);
+                    }
+                }
+            }
+            let _ = c.tx.send(Ok(()));
+        }
+    }
+
+    /// The scope being polled's pending writes, made if absent, after
+    /// enlisting `deferred` with it. `None` outside a scope.
+    fn with_scope<R>(
+        &self,
+        deferred: &Arc<dyn Deferred>,
+        f: impl FnOnce(&mut Pending) -> R,
+    ) -> Option<R> {
+        let id = scope::current()?;
+        scope::enlist(deferred);
+        let mut inner = self.0.borrow_mut();
+        Some(f(inner.scoped.entry(id).or_default()))
+    }
+
+    /// Read the scope being polled's pending writes, if it has any.
+    fn peek_scope<R>(&self, f: impl FnOnce(&Pending) -> Option<R>) -> Option<R> {
+        let id = scope::current()?;
+        let inner = self.0.borrow();
+        inner.scoped.get(&id).and_then(f)
+    }
+
+    /// What ANOTHER open or committing scope holds pending at `path`: a CAS
+    /// there answers as if that scope had committed first. `Some(None)`: a
+    /// pending delete.
+    fn reserved_elsewhere(&self, path: &str) -> Option<Option<Hash>> {
+        let me = scope::current();
+        let inner = self.0.borrow();
+        inner
+            .scoped
+            .iter()
+            .filter(|(id, _)| Some(**id) != me)
+            .map(|(_, p)| p)
+            .chain(inner.committing.iter().map(|c| &c.pending))
+            .find_map(|p| p.locations.get(path).copied())
+            .or_else(|| inner.in_flight_locations.get(path).copied())
+    }
+}
+
+/// A store's error from a commit's message: the quota is `Full` (`507`).
+fn commit_error(msg: String) -> StoreError {
+    if crate::flush_policy::is_quota_error(&msg) {
+        StoreError::Full(format!("storage_full: {msg}"))
+    } else {
+        StoreError::Internal(format!("the commit failed; nothing landed: {msg}"))
+    }
+}
+
+impl Deferred for WriteBehind {
+    fn commit(&self, scope: ScopeId) -> CommitFuture {
+        let (rx, relies_on) = {
+            let mut inner = self.0.borrow_mut();
+            let Some(pending) = inner.scoped.remove(&scope) else {
+                return Box::pin(std::future::ready(Ok(())));
+            };
+            let relies_on = pending.relies_on;
+            if pending.is_empty() {
+                (None, relies_on)
+            } else {
+                // ⛔ K-49: not refused while the QUEUE's retry is backed off.
+                // R-5 lets a store refuse; refusing a scope for another
+                // writer's records is the K-49 defect. It commits alone.
+                let (tx, rx) = oneshot::channel();
+                let seq = inner.seq;
+                inner.committing.push(Committing { pending, seq, tx });
+                (Some(rx), relies_on)
+            }
+        };
+        if rx.is_none() && relies_on == 0 {
+            return Box::pin(std::future::ready(Ok(())));
+        }
+        if rx.is_some() {
+            self.kick_drain();
+        }
+        let me = self.clone();
+        Box::pin(SendOnWasm(Box::pin(async move {
+            if let Some(rx) = rx {
+                match rx.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => return Err(commit_error(e)),
+                    Err(_) => {
+                        return Err(StoreError::Internal(
+                            "the store went away before the commit".into(),
+                        ))
+                    }
+                }
+            }
+            // ⛔ What the scope relied on and did not write — a held body, or a
+            // binding set to the value already there, unflushed — is kept too
+            // before it answers (W-B2). Only that: not the whole queue (K-49).
+            if relies_on > 0 {
+                me.durable_through(relies_on)
+                    .await
+                    .map_err(|e| commit_error(e.to_string()))?;
+            }
+            Ok(())
+        })))
+    }
+
+    fn discard(&self, scope: ScopeId) {
+        let mut inner = self.0.borrow_mut();
+        inner.scoped.remove(&scope);
+        inner.resolve_room(None);
+    }
+
+    fn checkpoint(&self) -> CommitFuture {
+        let me = self.clone();
+        let target = me.seq();
+        let wait = SendOnWasm(Box::pin(async move {
+            me.durable_through(target)
+                .await
+                .map_err(|e| commit_error(e.to_string()))
+        }));
+        Box::pin(wait)
+    }
+}
+
+/// A single-threaded future handed out where a `Send` one is named. The store
+/// is `Rc`-based and runs on one thread (wasm32, and this module's native
+/// tests); see `WriteBehind`'s `Send`.
+struct SendOnWasm<F>(Pin<Box<F>>);
+
+// SAFETY: as for `WriteBehind` — there is no other thread.
+unsafe impl<F> Send for SendOnWasm<F> {}
+
+impl<F: Future> Future for SendOnWasm<F> {
+    type Output = F::Output;
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<F::Output> {
+        self.0.as_mut().poll(cx)
+    }
+}
+
+/// The two halves of an IndexedDB store over one flusher, its memory shared
+/// with the flusher so a committed scope's writes land in it.
+pub(crate) fn idb_parts(
+    flusher: WriteBehind,
+    small: MemoryContentStore,
+    memory: MemoryLocationIndex,
+) -> (IdbContentStore, IdbLocationIndex) {
+    let small = Rc::new(small);
+    let memory = Rc::new(memory);
+    flusher.0.borrow_mut().mirrors = Some((small.clone(), memory.clone()));
+    let deferred: Arc<dyn Deferred> = Arc::new(flusher.clone());
+    scope::register(&deferred);
+    (
+        IdbContentStore {
+            small,
+            flusher: flusher.clone(),
+            deferred: deferred.clone(),
+        },
+        IdbLocationIndex {
+            memory,
+            flusher,
+            deferred,
+        },
+    )
 }
 
 /// Re-insert `taken` records that failed to flush, without overwriting a newer
@@ -1161,9 +1734,11 @@ pub(crate) enum DiskBody {
 /// write-behind flusher.
 pub struct IdbContentStore {
     /// Small bodies, every one: a synchronous `get` of one is always answered.
-    pub(crate) small: MemoryContentStore,
+    pub(crate) small: Rc<MemoryContentStore>,
     /// The flusher, which also holds the large bodies' state (`Inner::large`).
     pub(crate) flusher: WriteBehind,
+    /// The flusher as a scope's participant ([`idb_parts`]).
+    pub(crate) deferred: Arc<dyn Deferred>,
 }
 
 // SAFETY: see `WriteBehind` — single-threaded WASM.
@@ -1184,9 +1759,66 @@ pub(crate) fn log_sync_large_get(n: u64, header: &Header, answered: bool) {
     }
 }
 
+impl IdbContentStore {
+    /// Held in COMMITTED state: what every scope but a writing one sees.
+    fn held_committed(&self, hash: &Hash) -> bool {
+        self.small.has(hash) || self.flusher.0.borrow().large.headers.contains_key(hash)
+    }
+
+    /// A held body only the unscoped queue holds, not on disk yet: the `seq`
+    /// a commit relying on it waits for. Any write still queued or in flight is
+    /// in the next batch to commit, so the queue's newest `seq` is that batch's.
+    fn relied_on(&self, hash: &Hash) -> Option<u64> {
+        let inner = self.flusher.0.borrow();
+        inner
+            .unflushed(hash.to_bytes().as_slice())
+            .then_some(inner.seq)
+    }
+
+    /// The scope being polled's own write of `hash`: `Some(Some(e))` put,
+    /// `Some(None)` removed, `None` it has not touched it.
+    fn scoped(&self, hash: &Hash) -> Option<Option<Entity>> {
+        self.flusher.peek_scope(|p| p.entities.get(hash).cloned())
+    }
+}
+
 impl ContentStore for IdbContentStore {
     fn put(&self, entity: Entity) -> Result<Hash, StoreError> {
         let hash = entity.content_hash;
+        // ⛔ In a scope a write is pending, kept when the scope commits and
+        // seen by nobody else before (`crate::scope`).
+        if scope::current().is_some() {
+            let held = self.held_committed(&hash);
+            if matches!(self.scoped(&hash), Some(Some(_))) {
+                return Ok(hash);
+            }
+            if !held {
+                // K-51: a scope's bytes are held in memory too, under the bound.
+                let mut inner = self.flusher.0.borrow_mut();
+                if !inner.admits(HASH_BYTES + entity.data.len() as u64) {
+                    inner.unsaved_refused += 1;
+                    let why = inner.full_message();
+                    if inner.unsaved_refused == 1 || inner.unsaved_refused.is_multiple_of(100) {
+                        tracing::warn!(refused = inner.unsaved_refused, "{why}");
+                    }
+                    return Err(StoreError::Full(why));
+                }
+            }
+            let relied = held.then(|| self.relied_on(&hash)).flatten();
+            self.flusher.with_scope(&self.deferred, |p| {
+                if held {
+                    // Cancels this scope's own remove, if it made one.
+                    p.unset_entity(&hash);
+                    if let Some(seq) = relied {
+                        p.relies_on = p.relies_on.max(seq);
+                    }
+                } else {
+                    p.set_entity(hash, Some(entity));
+                }
+            });
+            return Ok(hash);
+        }
+        scope::note_unscoped_write();
         let key = hash.to_bytes();
         let large = {
             let mut inner = self.flusher.0.borrow_mut();
@@ -1216,7 +1848,6 @@ impl ContentStore for IdbContentStore {
                 record.len() as u64 + value.as_ref().map_or(entity.data.len(), Vec::len) as u64;
             if !inner.admits(bytes) {
                 inner.unsaved_refused += 1;
-                Refusals::charge();
                 let why = inner.full_message();
                 if inner.unsaved_refused == 1 || inner.unsaved_refused.is_multiple_of(100) {
                     tracing::warn!(refused = inner.unsaved_refused, "{why}");
@@ -1251,6 +1882,9 @@ impl ContentStore for IdbContentStore {
     }
 
     fn get(&self, hash: &Hash) -> Option<Entity> {
+        if let Some(mine) = self.scoped(hash) {
+            return mine;
+        }
         if let Some(e) = self.small.get(hash) {
             return Some(e);
         }
@@ -1277,16 +1911,37 @@ impl ContentStore for IdbContentStore {
     }
 
     fn has(&self, hash: &Hash) -> bool {
-        self.small.has(hash) || self.flusher.0.borrow().large.headers.contains_key(hash)
+        if let Some(mine) = self.scoped(hash) {
+            return mine.is_some();
+        }
+        let held = self.held_committed(hash);
+        // ⛔ W-B2: the peer's wrapper skips the put of a body this answers
+        // `true` for. In a scope, a `true` that only the unscoped queue makes
+        // is relied on: the commit is kept only once that body is (K-49: and
+        // only once that, never the whole queue).
+        if held && scope::current().is_some() {
+            if let Some(seq) = self.relied_on(hash) {
+                self.flusher.with_scope(&self.deferred, |p| {
+                    p.relies_on = p.relies_on.max(seq);
+                });
+            }
+        }
+        held
     }
 
     fn header(&self, hash: &Hash) -> Option<Header> {
+        if let Some(mine) = self.scoped(hash) {
+            return mine.as_ref().map(Header::of);
+        }
         self.small
             .header(hash)
             .or_else(|| self.flusher.0.borrow().large.headers.get(hash).cloned())
     }
 
     fn load<'a>(&'a self, hash: &'a Hash) -> LoadFuture<'a> {
+        if let Some(mine) = self.scoped(hash) {
+            return Box::pin(std::future::ready(Ok(mine)));
+        }
         if let Some(e) = self.small.get(hash) {
             return Box::pin(std::future::ready(Ok(Some(e))));
         }
@@ -1313,13 +1968,20 @@ impl ContentStore for IdbContentStore {
         load_future(read_large(read, *hash, flusher))
     }
 
-    /// A wrapper answered a put of a held hash without calling `put`: the
-    /// same as `put`'s own held branch (§11 R1, W-B2).
-    fn held_put(&self, _hash: &Hash) {
-        self.flusher.0.borrow_mut().touch();
-    }
-
     fn remove(&self, hash: &Hash) -> bool {
+        if scope::current().is_some() {
+            let held = self.held_committed(hash);
+            // Not `has`: a remove supersedes the body, it does not rely on it.
+            let existed = self.scoped(hash).map_or(held, |mine| mine.is_some());
+            self.flusher.with_scope(&self.deferred, |p| {
+                if held {
+                    p.set_entity(*hash, None);
+                } else {
+                    p.unset_entity(hash);
+                }
+            });
+            return existed;
+        }
         let size = self.small.body_len(hash);
         let existed = if self.small.remove(hash) {
             if let Some(n) = size {
@@ -1333,6 +1995,7 @@ impl ContentStore for IdbContentStore {
             inner.large.forget(hash) || inner.large.quarantined.remove(hash)
         };
         if existed {
+            scope::note_unscoped_write();
             self.flusher.enqueue_entity_delete(hash.to_bytes());
         }
         existed
@@ -1427,18 +2090,61 @@ pub(crate) async fn read_large(
 /// the sync mirror — single-threaded WASM makes the in-memory check-and-set
 /// atomic — then the resulting change is enqueued.
 pub struct IdbLocationIndex {
-    pub(crate) memory: MemoryLocationIndex,
+    pub(crate) memory: Rc<MemoryLocationIndex>,
     pub(crate) flusher: WriteBehind,
+    /// The flusher as a scope's participant ([`idb_parts`]).
+    pub(crate) deferred: Arc<dyn Deferred>,
 }
 
 // SAFETY: see `WriteBehind` — single-threaded WASM.
 unsafe impl Send for IdbLocationIndex {}
 unsafe impl Sync for IdbLocationIndex {}
 
+impl IdbLocationIndex {
+    /// The scope being polled's own binding of `path`: `Some(None)` removed.
+    fn scoped(&self, path: &str) -> Option<Option<Hash>> {
+        self.flusher.peek_scope(|p| p.locations.get(path).copied())
+    }
+
+    /// Bind (`Some`) or unbind `path` in the scope being polled.
+    fn scoped_write(&self, path: &str, hash: Option<Hash>) {
+        let committed = self.memory.get(path);
+        // The value already there may be an unscoped write not yet on disk.
+        let unflushed = self.flusher.0.borrow().location_seq.get(path).copied();
+        self.flusher.with_scope(&self.deferred, |p| {
+            if hash == committed {
+                p.unset_location(path);
+                if let Some(seq) = unflushed {
+                    p.relies_on = p.relies_on.max(seq);
+                }
+            } else {
+                p.set_location(path, hash);
+            }
+        });
+    }
+
+    /// What a CAS at `path` compares against: this scope's own write, else
+    /// another scope's pending one (as if it had committed first), else memory.
+    fn cas_view(&self, path: &str) -> Option<Hash> {
+        if let Some(mine) = self.scoped(path) {
+            return mine;
+        }
+        if let Some(theirs) = self.flusher.reserved_elsewhere(path) {
+            return theirs;
+        }
+        self.memory.get(path)
+    }
+}
+
 impl LocationIndex for IdbLocationIndex {
     /// A same-hash set writes nothing: memory is what is on disk or queued for
     /// it (a failed flush keeps its records queued), so it is already there.
     fn set(&self, path: &str, hash: Hash) {
+        if scope::current().is_some() {
+            self.scoped_write(path, Some(hash));
+            return;
+        }
+        scope::note_unscoped_write();
         if self.memory.get(path) == Some(hash) {
             self.flusher.0.borrow_mut().touch();
             return;
@@ -1449,30 +2155,93 @@ impl LocationIndex for IdbLocationIndex {
     }
 
     fn get(&self, path: &str) -> Option<Hash> {
+        if let Some(mine) = self.scoped(path) {
+            return mine;
+        }
         self.memory.get(path)
     }
 
     fn has(&self, path: &str) -> bool {
-        self.memory.has(path)
+        self.get(path).is_some()
     }
 
     fn remove(&self, path: &str) -> Option<Hash> {
+        if scope::current().is_some() {
+            let current = self.get(path);
+            if current.is_some() {
+                self.scoped_write(path, None);
+            }
+            return current;
+        }
         let removed = self.memory.remove(path);
         if removed.is_some() {
+            scope::note_unscoped_write();
             self.flusher.enqueue_location_delete(path.to_string());
         }
         removed
     }
 
     fn list(&self, prefix: &str) -> Vec<LocationEntry> {
-        self.memory.list(prefix)
+        let mine: Vec<(String, Option<Hash>)> = self
+            .flusher
+            .peek_scope(|p| {
+                let v: Vec<_> = p
+                    .locations
+                    .iter()
+                    .filter(|(k, _)| k.starts_with(prefix))
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect();
+                (!v.is_empty()).then_some(v)
+            })
+            .unwrap_or_default();
+        let committed = self.memory.list(prefix);
+        if mine.is_empty() {
+            return committed;
+        }
+        let mut view: BTreeMap<String, Hash> =
+            committed.into_iter().map(|e| (e.path, e.hash)).collect();
+        for (path, hash) in mine {
+            match hash {
+                Some(h) => {
+                    view.insert(path, h);
+                }
+                None => {
+                    view.remove(&path);
+                }
+            }
+        }
+        view.into_iter()
+            .map(|(path, hash)| LocationEntry { path, hash })
+            .collect()
     }
 
     fn len_prefix(&self, prefix: &str) -> usize {
+        if self
+            .flusher
+            .peek_scope(|p| {
+                p.locations
+                    .keys()
+                    .any(|k| k.starts_with(prefix))
+                    .then_some(())
+            })
+            .is_some()
+        {
+            return self.list(prefix).len();
+        }
         self.memory.len_prefix(prefix)
     }
 
     fn compare_and_swap(&self, path: &str, expected: Hash, new_hash: Hash) -> Result<(), CasError> {
+        if scope::current().is_some() {
+            match self.cas_view(path) {
+                None => return Err(CasError::NotFound),
+                Some(h) if h != expected => return Err(CasError::Mismatch(h)),
+                Some(_) => {}
+            }
+            self.scoped_write(path, Some(new_hash));
+            return Ok(());
+        }
+        scope::note_unscoped_write();
         self.memory.compare_and_swap(path, expected, new_hash)?;
         if expected != new_hash {
             self.flusher
@@ -1485,12 +2254,31 @@ impl LocationIndex for IdbLocationIndex {
     }
 
     fn compare_and_remove(&self, path: &str, expected: Hash) -> Result<Hash, CasError> {
+        if scope::current().is_some() {
+            match self.cas_view(path) {
+                None => return Err(CasError::NotFound),
+                Some(h) if h != expected => return Err(CasError::Mismatch(h)),
+                Some(h) => {
+                    self.scoped_write(path, None);
+                    return Ok(h);
+                }
+            }
+        }
+        scope::note_unscoped_write();
         let removed = self.memory.compare_and_remove(path, expected)?;
         self.flusher.enqueue_location_delete(path.to_string());
         Ok(removed)
     }
 
     fn compare_and_create(&self, path: &str, new_hash: Hash) -> Result<(), CasError> {
+        if scope::current().is_some() {
+            if let Some(h) = self.cas_view(path) {
+                return Err(CasError::Mismatch(h));
+            }
+            self.scoped_write(path, Some(new_hash));
+            return Ok(());
+        }
+        scope::note_unscoped_write();
         self.memory.compare_and_create(path, new_hash)?;
         self.flusher
             .enqueue_location_put(path.to_string(), new_hash.to_bytes().to_vec());
@@ -1611,7 +2399,7 @@ pub(crate) mod fake {
             }
             let mut ops = Owned::new();
             for (k, op) in batch.entities {
-                let large = Hash::from_bytes(k).ok().and_then(|h| batch.large.get(&h));
+                let large = Hash::from_bytes(k).ok().and_then(|h| batch.large_body(&h));
                 owned_ops(&mut ops, 0, k.clone(), op, large);
             }
             for (p, op) in batch.locations {
@@ -1676,7 +2464,7 @@ pub(crate) mod fake {
         pub backend: Rc<FakeBackend>,
         pub exec: Rc<TestExec>,
         pub content: std::sync::Arc<IdbContentStore>,
-        pub locations: IdbLocationIndex,
+        pub locations: std::sync::Arc<IdbLocationIndex>,
         pub flusher: WriteBehind,
     }
 
@@ -1706,16 +2494,11 @@ pub(crate) mod fake {
                 }
             }
             let flusher = WriteBehind::new(backend.clone(), exec.clone(), large);
+            let (content, locations) = idb_parts(flusher.clone(), small, memory);
             Self {
                 pool,
-                content: std::sync::Arc::new(IdbContentStore {
-                    small,
-                    flusher: flusher.clone(),
-                }),
-                locations: IdbLocationIndex {
-                    memory,
-                    flusher: flusher.clone(),
-                },
+                content: std::sync::Arc::new(content),
+                locations: std::sync::Arc::new(locations),
                 flusher,
                 backend,
                 exec,
@@ -2009,30 +2792,41 @@ mod tests {
         assert!(r.durable(n).is_err(), "never Ok before a commit holds it");
     }
 
-    /// ⛔ W-B2: R1 through the wrapper the peer installs. `NotifyingContentStore`
-    /// answers a held hash from `has()` and never called `put`, so `touch` never
-    /// ran: `seq` stood still, and the SDK's barrier reads an unmoved `seq` as
-    /// *this dispatch wrote nothing* — saved, while the first copy's commit was
-    /// failing. The row above drives `IdbContentStore` directly and cannot see it.
+    /// ⛔ W-B2, re-taken for K-49: a SCOPED put through the peer's wrapper of a
+    /// body the unscoped queue holds unflushed writes nothing (the wrapper sees
+    /// it held), so the commit relies on that body and is not kept until it
+    /// is. **The scope makes no write of its own**: such a scope committed
+    /// nothing and was answered kept at once, the body not on disk. (The row
+    /// this replaces gave the scope a write so it had a commit to make, and
+    /// could not see that.) A scope that relies on nothing is not held by the
+    /// queue at all: `scope_tests::a_scope_commits_while_the_queues_retry_is_backed_off`.
     #[test]
-    fn a_dedup_put_through_the_peers_wrapper_waits_for_the_commit_that_holds_it() {
+    fn a_scoped_dedup_of_an_unflushed_body_is_not_kept_until_that_body_is() {
         let mut r = rig();
         r.backend
             .batch_faults
             .borrow_mut()
             .push_back(abort("UnknownError: x"));
-        let store =
-            crate::NotifyingContentStore::new(r.content.clone(), std::sync::Arc::new(|_| {}));
+        let store = std::sync::Arc::new(crate::NotifyingContentStore::new(
+            r.content.clone(),
+            std::sync::Arc::new(|_| {}),
+        ));
         let e = small(1);
-        store.put(e.clone()).unwrap();
-        let from = r.flusher.seq();
-        store.put(e).unwrap();
-        let to = r.flusher.seq();
+        store.put(e.clone()).unwrap(); // unscoped: queued, its first batch fails
+        r.pool.run_until_stalled();
+        let res = r.pool.run_until(scope::run(async {
+            store.put(e.clone()).unwrap();
+        }));
         assert!(
-            to > from,
-            "a dedup put through the wrapper did not move seq: the barrier would say saved"
+            res.1.is_err(),
+            "the scope relied on a body not yet on disk and was answered as kept"
         );
-        assert!(r.durable(to).is_err(), "never Ok before a commit holds it");
+        // Once the body is on disk, the same dedup is kept.
+        r.settle();
+        let res = r.pool.run_until(scope::run(async {
+            store.put(e).unwrap();
+        }));
+        assert!(res.1.is_ok(), "{:?}", res.1);
     }
 
     /// W-B2's location half: a compare-and-swap to the hash already bound changes
@@ -2351,42 +3145,6 @@ mod unsaved_bound_tests {
 
     const LIMIT: u64 = 16 * 1024;
 
-    /// ⛔ W-B3: a refusal is charged to the work that made it. Two dispatches
-    /// interleave on one executor; only one puts, and is refused. The SDK used
-    /// to compare the store-wide count across each dispatch's await, which
-    /// charged the other one too — and relabelled its own 500 as 507.
-    #[test]
-    fn a_refusal_is_charged_to_the_future_that_made_it_not_to_one_polled_beside_it() {
-        let mut r = Rig::open(refusing_disk(100), 1024, 0);
-        r.flusher.set_unsaved_limit(Some(LIMIT));
-        let mut n = 0;
-        while r.content.put(big(n)).is_ok() {
-            r.pool.run_until_stalled();
-            n += 1;
-        }
-        let before = r.flusher.health().unsaved_refused;
-        let (gate_tx, gate_rx) = oneshot::channel::<()>();
-        let (reader, reader_refused) = refusals_of(async move {
-            let _ = gate_rx.await; // across the other's refusal
-        });
-        let content = r.content.clone();
-        let (writer, writer_refused) = refusals_of(async move {
-            assert!(matches!(content.put(big(200)), Err(StoreError::Full(_))));
-            let _ = gate_tx.send(());
-        });
-        let spawner = r.pool.spawner();
-        spawner.spawn_local(reader).unwrap();
-        spawner.spawn_local(writer).unwrap();
-        r.pool.run_until_stalled();
-        assert_eq!(r.flusher.health().unsaved_refused, before + 1);
-        assert_eq!(writer_refused.count(), 1, "the writer's own refusal");
-        assert_eq!(
-            reader_refused.count(),
-            0,
-            "a refusal made beside a dispatch was charged to it"
-        );
-    }
-
     #[test]
     fn with_no_bound_a_refusing_disk_holds_every_write_in_memory() {
         let mut r = Rig::open(refusing_disk(100), 1024, 0);
@@ -2529,5 +3287,584 @@ mod unsaved_bound_tests {
         release.send(()).unwrap();
         r.pool.run_until_stalled();
         assert_eq!(r.flusher.health().unsaved_bytes, 0);
+    }
+}
+
+/// ⛔ **The write scope on the IndexedDB store** (`PLAN-2026-11-17-b` §1): a
+/// scope's writes are seen by it alone until the batch holding them commits,
+/// and a failed batch lands none of them.
+#[cfg(test)]
+mod scope_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use futures::task::LocalSpawnExt;
+
+    use super::fake::{FakeBackend, Fault, Rig};
+    use super::*;
+
+    fn small(n: u8) -> Entity {
+        Entity::new("test/small", vec![n; 8]).unwrap()
+    }
+
+    fn big(n: u8) -> Entity {
+        Entity::new("test/large", vec![n; 4096]).unwrap()
+    }
+
+    fn rig() -> Rig {
+        Rig::open(Rc::new(FakeBackend::default()), 1024, 1 << 20)
+    }
+
+    type Slot = Rc<RefCell<Option<Result<(), StoreError>>>>;
+
+    /// Spawn a scope that puts `e`, and record its commit's answer.
+    fn spawn_put(r: &Rig, e: Entity) -> Slot {
+        let slot: Slot = Rc::default();
+        let (c, out) = (r.content.clone(), slot.clone());
+        r.pool
+            .spawner()
+            .spawn_local(async move {
+                let (_, res) = scope::run(async {
+                    c.put(e).unwrap();
+                })
+                .await;
+                *out.borrow_mut() = Some(res);
+            })
+            .unwrap();
+        slot
+    }
+
+    #[test]
+    fn a_scoped_write_is_seen_by_nobody_else_until_its_commit_lands() {
+        let mut r = rig();
+        let (release, stall) = futures_channel::oneshot::channel();
+        *r.backend.stall.borrow_mut() = Some(stall);
+        let e = small(1);
+        let h = e.content_hash;
+        let slot = spawn_put(&r, e);
+        r.pool.run_until_stalled();
+        assert!(slot.borrow().is_none(), "the commit is in flight");
+        assert!(
+            !r.content.has(&h),
+            "outside the scope, nothing before the commit"
+        );
+        assert!(r.backend.disk.borrow().entities.is_empty());
+        release.send(()).unwrap();
+        r.pool.run_until_stalled();
+        assert!(matches!(*slot.borrow(), Some(Ok(()))));
+        assert!(r.content.has(&h), "visible once kept");
+        assert!(r
+            .backend
+            .disk
+            .borrow()
+            .entities
+            .contains_key(h.to_bytes().as_slice()));
+        assert_eq!(scope::current(), None);
+    }
+
+    #[test]
+    fn a_scope_reads_its_own_writes_through_every_read() {
+        let mut r = rig();
+        let e = small(2);
+        let h = e.content_hash;
+        let content = r.content.clone();
+        let locations = &r.locations;
+        let (seen, res) = r.pool.run_until(scope::run(async {
+            content.put(e).unwrap();
+            locations.set("/p/a", h);
+            locations.set("/p/b", h);
+            locations.remove("/p/b");
+            (
+                content.get(&h).is_some(),
+                content.header(&h).is_some(),
+                locations.get("/p/a"),
+                locations.list("/p/").len(),
+                locations.len_prefix("/p/"),
+            )
+        }));
+        assert!(res.is_ok());
+        assert_eq!(seen, (true, true, Some(h), 1, 1));
+        assert_eq!(r.locations.get("/p/a"), Some(h), "and it is committed");
+        assert_eq!(r.locations.get("/p/b"), None);
+    }
+
+    #[test]
+    fn a_failed_commit_lands_nothing_and_is_not_retried() {
+        let mut r = rig();
+        r.backend
+            .batch_faults
+            .borrow_mut()
+            .push_back(Some(Fault::Abort("disk said no".into())));
+        let e = small(3);
+        let h = e.content_hash;
+        let slot = spawn_put(&r, e);
+        r.settle();
+        assert!(
+            matches!(*slot.borrow(), Some(Err(StoreError::Internal(_)))),
+            "a refused commit is the scope's answer"
+        );
+        assert!(!r.content.has(&h), "nothing it wrote is visible");
+        assert!(r.backend.disk.borrow().entities.is_empty());
+        assert_eq!(
+            r.backend.batches_begun.get(),
+            1,
+            "and nothing retries it behind its back"
+        );
+    }
+
+    #[test]
+    fn a_quota_refusal_is_full() {
+        let mut r = rig();
+        r.backend
+            .batch_faults
+            .borrow_mut()
+            .push_back(Some(Fault::Abort("QuotaExceededError".into())));
+        let slot = spawn_put(&r, small(4));
+        r.settle();
+        assert!(
+            matches!(*slot.borrow(), Some(Err(StoreError::Full(_)))),
+            "507, not 500"
+        );
+    }
+
+    #[test]
+    fn scopes_that_commit_together_share_one_batch() {
+        let mut r = rig();
+        let a = spawn_put(&r, small(5));
+        let b = spawn_put(&r, small(6));
+        r.settle();
+        assert!(matches!(*a.borrow(), Some(Ok(()))));
+        assert!(matches!(*b.borrow(), Some(Ok(()))));
+        assert_eq!(r.backend.batches_committed.get(), 1, "group commit");
+    }
+
+    #[test]
+    fn a_cas_on_another_scopes_pending_path_answers_as_if_it_had_committed() {
+        let mut r = rig();
+        let old = Hash::compute("t", b"old");
+        let theirs = Hash::compute("t", b"theirs");
+        r.locations.set("/p/x", old);
+        r.settle();
+        // Another scope's write to /p/x, its batch held in flight.
+        let (release, stall) = futures_channel::oneshot::channel();
+        *r.backend.stall.borrow_mut() = Some(stall);
+        let flusher = r.flusher.clone();
+        let deferred = r.locations.deferred.clone();
+        r.pool
+            .spawner()
+            .spawn_local(async move {
+                let _ = scope::run(async {
+                    flusher.with_scope(&deferred, |p| {
+                        p.locations.insert("/p/x".into(), Some(theirs));
+                    });
+                })
+                .await;
+            })
+            .unwrap();
+        r.pool.run_until_stalled();
+        assert_eq!(
+            r.locations.get("/p/x"),
+            Some(old),
+            "theirs is not visible yet"
+        );
+        let locations = &r.locations;
+        let (cas, res) = r.pool.run_until(scope::run(async {
+            locations.compare_and_swap("/p/x", old, Hash::compute("t", b"mine"))
+        }));
+        assert_eq!(
+            cas,
+            Err(CasError::Mismatch(theirs)),
+            "a CAS racing a write in flight answers as if it had landed, never a double write"
+        );
+        assert!(res.is_ok());
+        release.send(()).unwrap();
+        r.settle();
+        assert_eq!(r.locations.get("/p/x"), Some(theirs));
+    }
+
+    #[test]
+    fn a_large_body_committed_by_a_scope_is_held_on_disk_and_leaves_memory() {
+        let mut r = rig();
+        let e = big(7);
+        let h = e.content_hash;
+        let slot = spawn_put(&r, e);
+        r.settle();
+        assert!(matches!(*slot.borrow(), Some(Ok(()))));
+        assert!(r.content.has(&h));
+        assert_eq!(r.content.header(&h).map(|x| x.size), Some(4096));
+        assert!(r
+            .backend
+            .disk
+            .borrow()
+            .entities
+            .contains_key(h.to_bytes().as_slice()));
+        assert_eq!(
+            r.flusher.0.borrow().large.queued_bytes,
+            0,
+            "not held in the queue once on disk"
+        );
+    }
+
+    #[test]
+    fn an_unscoped_write_is_counted() {
+        let r = rig();
+        let before = scope::unscoped_writes_on_this_thread();
+        r.content.put(small(8)).unwrap();
+        assert_eq!(scope::unscoped_writes_on_this_thread(), before + 1);
+    }
+
+    /// K-50 (a): a remove is a write. Uncounted, a zero gate on the counter
+    /// passes over every unscoped delete. (Counted on this thread: the global
+    /// counter moves under every test running beside this one.)
+    #[test]
+    fn an_unscoped_remove_is_counted_on_both_stores() {
+        let r = rig();
+        let h = r.content.put(small(8)).unwrap();
+        r.locations.set("/p/counted", h);
+        let before = scope::unscoped_writes_on_this_thread();
+        assert!(r.content.remove(&h));
+        assert_eq!(
+            scope::unscoped_writes_on_this_thread(),
+            before + 1,
+            "the content store's remove"
+        );
+        assert!(r.locations.remove("/p/counted").is_some());
+        assert_eq!(
+            scope::unscoped_writes_on_this_thread(),
+            before + 2,
+            "the location index's remove"
+        );
+    }
+
+    /// ⛔ K-50 (c): **later wins.** A scope commits `/p/x -> a` while a batch
+    /// is in flight; an unscoped write then sets `/p/x -> b`. The next batch
+    /// carries both, and the scope's older value must not land over `b`, on
+    /// disk or in memory.
+    #[test]
+    fn an_unscoped_write_after_a_scopes_commit_is_not_overwritten_by_it() {
+        let mut r = rig();
+        let (release, stall) = futures_channel::oneshot::channel();
+        *r.backend.stall.borrow_mut() = Some(stall);
+        r.content.put(small(9)).unwrap();
+        r.pool.run_until_stalled(); // a batch in flight, held
+        let (a, b) = (small(1).content_hash, small(2).content_hash);
+        let slot: Slot = Rc::default();
+        let (l, out) = (r.locations.clone(), slot.clone());
+        r.pool
+            .spawner()
+            .spawn_local(async move {
+                let (_, res) = scope::run(async { LocationIndex::set(&*l, "/p/x", a) }).await;
+                *out.borrow_mut() = Some(res);
+            })
+            .unwrap();
+        r.pool.run_until_stalled();
+        assert!(slot.borrow().is_none(), "the scope waits for its batch");
+        r.locations.set("/p/x", b);
+        release.send(()).unwrap();
+        r.settle();
+        assert!(matches!(*slot.borrow(), Some(Ok(()))));
+        assert_eq!(
+            r.backend
+                .disk
+                .borrow()
+                .locations
+                .get("/p/x")
+                .map(Vec::as_slice),
+            Some(b.to_bytes().as_slice()),
+            "on disk, the later write"
+        );
+        assert_eq!(
+            r.locations.get("/p/x"),
+            Some(b),
+            "in memory, the later write"
+        );
+    }
+
+    fn fail(why: &str) -> Option<Fault> {
+        Some(Fault::Abort(why.into()))
+    }
+
+    fn on_disk(r: &Rig, path: &str) -> Option<Hash> {
+        r.backend
+            .disk
+            .borrow()
+            .locations
+            .get(path)
+            .map(|v| Hash::from_bytes(v).unwrap())
+    }
+
+    /// Spawn a scope that binds `path` to `hash`, and record its commit's answer.
+    fn spawn_set(r: &Rig, path: &'static str, hash: Hash) -> Slot {
+        let slot: Slot = Rc::default();
+        let (l, out) = (r.locations.clone(), slot.clone());
+        r.pool
+            .spawner()
+            .spawn_local(async move {
+                let (_, res) = scope::run(async { LocationIndex::set(&*l, path, hash) }).await;
+                *out.borrow_mut() = Some(res);
+            })
+            .unwrap();
+        slot
+    }
+
+    /// An unscoped write to `path` whose batch the disk refuses: the queue is
+    /// left backed off, holding it.
+    fn stuck_unscoped_write(r: &mut Rig, path: &str, hash: Hash) {
+        r.backend
+            .batch_faults
+            .borrow_mut()
+            .push_back(fail("UnknownError: stuck"));
+        r.locations.set(path, hash);
+        r.pool.run_until_stalled();
+        assert!(
+            r.flusher.0.borrow().retry_pending,
+            "the queue is backed off"
+        );
+    }
+
+    /// ⛔ K-49: a stuck unscoped write does not refuse a scope's commit. It was
+    /// refused at once for the whole back-off (up to 30 s), so one L0 write on
+    /// a full quota made every dispatch `507`.
+    #[test]
+    fn a_scope_commits_while_the_queues_retry_is_backed_off() {
+        let mut r = rig();
+        let (stuck, mine) = (small(1).content_hash, small(2).content_hash);
+        stuck_unscoped_write(&mut r, "/p/stuck", stuck);
+        let slot = spawn_set(&r, "/p/mine", mine);
+        r.pool.run_until_stalled();
+        assert!(
+            matches!(*slot.borrow(), Some(Ok(()))),
+            "refused for another writer's record: {:?}",
+            slot.borrow()
+        );
+        assert_eq!(on_disk(&r, "/p/mine"), Some(mine), "and it is on disk");
+        assert_eq!(on_disk(&r, "/p/stuck"), None, "the queue's write is not");
+        assert!(
+            r.flusher.0.borrow().retry_pending,
+            "whose retry is untouched"
+        );
+    }
+
+    /// ⛔ K-49: a batch that carries the queue and a scope, and fails, gives the
+    /// queue back its records and commits the scope without them.
+    #[test]
+    fn a_merged_batch_that_fails_commits_its_scopes_again_alone() {
+        let mut r = rig();
+        let (release, stall) = futures_channel::oneshot::channel();
+        *r.backend.stall.borrow_mut() = Some(stall);
+        {
+            let mut faults = r.backend.batch_faults.borrow_mut();
+            faults.push_back(None); // the first unscoped batch, held in flight
+            faults.push_back(fail("UnknownError: the queue's")); // queue + scope
+            faults.push_back(None); // the scope, alone
+        }
+        r.locations.set("/p/first", small(1).content_hash);
+        r.pool.run_until_stalled();
+        // Behind the batch in flight: an unscoped write, and a scope's commit.
+        r.locations.set("/p/queued", small(2).content_hash);
+        let mine = small(3).content_hash;
+        let slot = spawn_set(&r, "/p/mine", mine);
+        r.pool.run_until_stalled();
+        assert!(slot.borrow().is_none(), "waiting for the next batch");
+        release.send(()).unwrap();
+        r.pool.run_until_stalled();
+        assert_eq!(
+            r.backend.batches_begun.get(),
+            3,
+            "the merged batch, then the scope alone"
+        );
+        assert!(
+            matches!(*slot.borrow(), Some(Ok(()))),
+            "the queue's failure was the scope's answer: {:?}",
+            slot.borrow()
+        );
+        assert_eq!(on_disk(&r, "/p/mine"), Some(mine));
+        assert_eq!(on_disk(&r, "/p/queued"), None);
+        assert!(r.flusher.0.borrow().retry_pending);
+    }
+
+    /// ⛔ K-49: scopes that shared a failed batch are tried one by one, so one
+    /// scope's refusal is its own.
+    #[test]
+    fn one_scopes_refusal_is_not_every_scope_in_its_batch() {
+        let mut r = rig();
+        {
+            let mut faults = r.backend.batch_faults.borrow_mut();
+            faults.push_back(fail("QuotaExceededError: together"));
+            faults.push_back(fail("QuotaExceededError: a alone"));
+            faults.push_back(None); // b alone
+        }
+        let (a, b) = (small(5), small(6));
+        let (ha, hb) = (a.content_hash, b.content_hash);
+        let sa = spawn_put(&r, a);
+        let sb = spawn_put(&r, b);
+        r.settle();
+        assert!(matches!(*sa.borrow(), Some(Err(StoreError::Full(_)))));
+        assert!(
+            matches!(*sb.borrow(), Some(Ok(()))),
+            "refused for another scope's bytes: {:?}",
+            sb.borrow()
+        );
+        assert!(!r.content.has(&ha));
+        assert!(r.content.has(&hb));
+        let disk = r.backend.disk.borrow();
+        assert!(!disk.entities.contains_key(ha.to_bytes().as_slice()));
+        assert!(disk.entities.contains_key(hb.to_bytes().as_slice()));
+    }
+
+    /// ⛔ K-49's ordering: a scope that commits ahead of a stuck queue is the
+    /// later write. When the queue's retry lands, its older value at the same
+    /// path must not land over the scope's, on disk or in memory.
+    #[test]
+    fn a_queued_write_does_not_land_over_a_scope_that_committed_ahead_of_it() {
+        let mut r = rig();
+        let (older, newer) = (small(1).content_hash, small(2).content_hash);
+        stuck_unscoped_write(&mut r, "/p/x", older);
+        let slot = spawn_set(&r, "/p/x", newer);
+        r.pool.run_until_stalled();
+        assert!(matches!(*slot.borrow(), Some(Ok(()))));
+        r.settle(); // the queue's retry runs, and succeeds
+        assert!(!r.flusher.0.borrow().retry_pending);
+        assert_eq!(on_disk(&r, "/p/x"), Some(newer), "on disk, the scope's");
+        assert_eq!(
+            r.locations.get("/p/x"),
+            Some(newer),
+            "in memory, the scope's"
+        );
+    }
+
+    /// The same for an entity: a scope's remove committed ahead of a stuck
+    /// unscoped put of it is not undone by the put's retry.
+    #[test]
+    fn a_queued_put_does_not_resurrect_what_a_scope_removed_ahead_of_it() {
+        let mut r = rig();
+        r.backend
+            .batch_faults
+            .borrow_mut()
+            .push_back(fail("UnknownError: stuck"));
+        let e = small(4);
+        let h = e.content_hash;
+        r.content.put(e).unwrap();
+        r.pool.run_until_stalled();
+        assert!(r.flusher.0.borrow().retry_pending);
+        let content = r.content.clone();
+        let (_, res) = r.pool.run_until(scope::run(async {
+            assert!(content.remove(&h));
+        }));
+        assert!(res.is_ok(), "{res:?}");
+        r.settle();
+        assert!(!r.content.has(&h));
+        assert!(
+            !r.backend
+                .disk
+                .borrow()
+                .entities
+                .contains_key(h.to_bytes().as_slice()),
+            "the queue's older put landed after the scope's remove"
+        );
+        let r = r.reopen();
+        assert!(!r.content.has(&h), "and a reload does not bring it back");
+    }
+
+    /// W-B2's location half on the scope: a binding set to the value already
+    /// there, while that value is an unscoped write not yet on disk, relied on
+    /// it. Not kept until it is — and that is all the commit waits for.
+    #[test]
+    fn a_scopes_no_op_binding_waits_for_the_unscoped_write_it_relied_on() {
+        let mut r = rig();
+        let h = small(1).content_hash;
+        stuck_unscoped_write(&mut r, "/p/a", h);
+        let locations = r.locations.clone();
+        let (cas, res) = r.pool.run_until(scope::run(async {
+            locations.compare_and_swap("/p/a", h, h)
+        }));
+        assert_eq!(cas, Ok(()));
+        assert!(
+            res.is_err(),
+            "answered as kept while the binding it relied on is not on disk"
+        );
+        // With the binding on disk, the same no-op is kept at once.
+        r.settle();
+        let (_, res) = r.pool.run_until(scope::run(async {
+            locations.compare_and_swap("/p/a", h, h)
+        }));
+        assert!(res.is_ok(), "{res:?}");
+    }
+
+    /// ⛔ K-51: what a scope holds is counted in `health()` and against the
+    /// bound, refused at it, and released when the scope commits or is dropped.
+    #[test]
+    fn a_scopes_bytes_are_counted_bounded_and_released() {
+        let mut r = rig();
+        r.flusher.set_unsaved_limit(Some(200));
+        let flusher = r.flusher.clone();
+        let content = r.content.clone();
+        let (seen, res) = r.pool.run_until(scope::run(async {
+            content.put(small(1)).unwrap();
+            let one = flusher.health();
+            let refused = content.put(Entity::new("test/small", vec![9; 300]).unwrap());
+            (one, refused)
+        }));
+        assert!(res.is_ok());
+        let (one, refused) = seen;
+        assert_eq!(
+            one.scoped_bytes,
+            HASH_BYTES + 8,
+            "the scope's put is counted"
+        );
+        assert_eq!(one.unsaved_bytes, HASH_BYTES + 8, "as unsaved");
+        assert!(
+            matches!(refused, Err(StoreError::Full(_))),
+            "a scoped put past the bound is refused: {refused:?}"
+        );
+        let after = r.flusher.health();
+        assert_eq!(after.scoped_bytes, 0, "released by the commit");
+        assert_eq!(after.unsaved_refused, 1);
+
+        // A scope dropped before it commits releases what it held.
+        let content = r.content.clone();
+        let mut open = Box::pin(scope::run(async move {
+            content.put(small(2)).unwrap();
+            futures::future::pending::<()>().await;
+        }));
+        r.pool.run_until(async {
+            assert!(futures::poll!(&mut open).is_pending());
+        });
+        assert_eq!(r.flusher.health().scoped_bytes, HASH_BYTES + 8);
+        drop(open);
+        assert_eq!(
+            r.flusher.health().scoped_bytes,
+            0,
+            "released by the discard"
+        );
+    }
+
+    /// K-51: a large body a scope commits is not copied for its batch: it is
+    /// read where the scope holds it, and on disk byte for byte.
+    #[test]
+    fn a_scopes_large_body_is_not_copied_into_the_queue_for_its_batch() {
+        let mut r = rig();
+        let (release, stall) = futures_channel::oneshot::channel();
+        *r.backend.stall.borrow_mut() = Some(stall);
+        let e = big(8);
+        let (h, bytes) = (e.content_hash, encode_entity_value(&e));
+        let slot = spawn_put(&r, e);
+        r.pool.run_until_stalled();
+        assert_eq!(
+            r.flusher.0.borrow().large.queued_bytes,
+            0,
+            "a second whole copy of the body while its batch is in flight"
+        );
+        release.send(()).unwrap();
+        r.settle();
+        assert!(matches!(*slot.borrow(), Some(Ok(()))));
+        assert_eq!(
+            r.backend
+                .disk
+                .borrow()
+                .entities
+                .get(h.to_bytes().as_slice()),
+            Some(&bytes)
+        );
     }
 }

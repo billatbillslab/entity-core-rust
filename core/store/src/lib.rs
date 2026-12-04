@@ -599,7 +599,9 @@ impl NotifyingLocationIndex {
             context: Some(ctx.clone()),
             ..event
         };
-        (self.on_change_broadcast)(settled_event);
+        // ⛔ Phase 2 is output: announced once the write is kept (`scope::after_commit`).
+        let broadcast = self.on_change_broadcast.clone();
+        scope::after_commit(Box::new(move || broadcast(settled_event)));
 
         CascadeResult::success(completed, ctx.cascade_depth)
         // _guard drops here, decrementing cascade_depth
@@ -1135,9 +1137,6 @@ impl ContentStore for NotifyingContentStore {
         // is semantically equivalent; on SQLite-backed inner stores this
         // avoids an INSERT OR REPLACE roundtrip on every dedup. H-G3 Layer 1.
         if self.inner.has(&hash) {
-            // ⛔ Not a write — but it stands for one: a store that commits
-            // later must make a durability wait cover the copy in flight.
-            self.inner.held_put(&hash);
             return Ok(hash);
         }
 
@@ -1173,7 +1172,8 @@ impl ContentStore for NotifyingContentStore {
         }
 
         // Phase 2: async broadcast.
-        (self.on_store_broadcast)(event);
+        let broadcast = self.on_store_broadcast.clone();
+        scope::after_commit(Box::new(move || broadcast(event)));
 
         Ok(result)
     }
@@ -1192,10 +1192,6 @@ impl ContentStore for NotifyingContentStore {
 
     fn load<'a>(&'a self, hash: &'a Hash) -> LoadFuture<'a> {
         self.inner.load(hash)
-    }
-
-    fn held_put(&self, hash: &Hash) {
-        self.inner.held_put(hash)
     }
 
     fn remove(&self, hash: &Hash) -> bool {
@@ -1294,15 +1290,6 @@ pub trait ContentStore: Send + Sync {
     fn load<'a>(&'a self, hash: &'a Hash) -> LoadFuture<'a> {
         Box::pin(std::future::ready(Ok(self.get(hash))))
     }
-
-    /// A `put` of `hash`, which this store already holds, answered by a wrapper
-    /// that checked [`has`](Self::has) first and did not call [`put`](Self::put).
-    /// ⛔ A store whose writes reach the disk after `put` returns MUST treat
-    /// this as the put it stands for: a caller that waits for durability after
-    /// it waits for the commit holding those bytes, which may still be in flight
-    /// or failing (W-B2). The default does nothing — a store that writes inside
-    /// `put` has nothing in flight. A wrapper forwards it.
-    fn held_put(&self, _hash: &Hash) {}
 
     /// Remove an entity. Returns true if it was present.
     fn remove(&self, hash: &Hash) -> bool;
@@ -1807,6 +1794,8 @@ pub const LARGE_BODY_BYTES: usize = 64 * 1024;
 pub mod testing;
 
 pub mod retention;
+/// The write scope: a write is kept before it is seen (`scope::run`).
+pub mod scope;
 pub use retention::{
     bound_effect, effect_at, is_bound_anywhere, is_held, AuthorityReader, BoundRetention,
     RetentionEndHook, Retentions,

@@ -417,7 +417,11 @@ impl RoleHandler {
             &context,
             &assignee,
         ) {
-            self.rollback_role_derived_cap(&context, &assignee, &role_name, token_hash, true);
+            if !self.rollback_role_derived_cap(&context, &assignee, &role_name, token_hash, true) {
+                return Ok(marker_not_written(
+                    "exclusion landed during :assign and the rollback's marker did not land",
+                ));
+            }
             self.location_index.remove(&assignment_path);
             return Ok(error(
                 STATUS_FORBIDDEN,
@@ -462,11 +466,16 @@ impl RoleHandler {
         let mut revoked: Vec<Hash> = Vec::new();
         match &role_name {
             Some(rn) => {
+                // The revoke first: a store failure in it then leaves the
+                // assignment, the link and the token as they were, and a retry
+                // finds all three (K-46).
+                match self.revoke_via_linkage(&context, &assignee, rn) {
+                    Ok(Some(h)) => revoked.push(h),
+                    Ok(None) => {}
+                    Err(why) => return Ok(marker_not_written(&why)),
+                }
                 let assignment_path = self.qualify(&path_role_assignment(&context, &assignee, rn));
                 self.location_index.remove(&assignment_path);
-                if let Some(h) = self.revoke_via_linkage(&context, &assignee, rn) {
-                    revoked.push(h);
-                }
             }
             None => {
                 // Walk all linkage entities for this peer to revoke the
@@ -475,8 +484,10 @@ impl RoleHandler {
                     self.qualify(&prefix_role_derived_links_peer(&context, &assignee));
                 for link_entry in self.location_index.list(&link_prefix) {
                     let role_seg = link_entry.path.rsplit('/').next().unwrap_or("").to_string();
-                    if let Some(h) = self.revoke_via_linkage(&context, &assignee, &role_seg) {
-                        revoked.push(h);
+                    match self.revoke_via_linkage(&context, &assignee, &role_seg) {
+                        Ok(Some(h)) => revoked.push(h),
+                        Ok(None) => {}
+                        Err(why) => return Ok(marker_not_written(&why)),
                     }
                 }
                 let assn_prefix = self.qualify(&prefix_role_assignment_peer(&context, &assignee));
@@ -505,7 +516,10 @@ impl RoleHandler {
     /// R-h): *"a marker this peer writes on its own decision … names this
     /// peer."* The parameter stays `Option` at this call site because an
     /// operation **with** a caller records the caller.
-    fn write_revocation_marker_for(&self, token: Hash, revoked_by: Option<Hash>) {
+    /// `false`: the store refused the marker, and nothing is revoked — so a
+    /// caller that unbinds only after `true` (K-46).
+    #[must_use]
+    fn write_revocation_marker_for(&self, token: Hash, revoked_by: Option<Hash>) -> bool {
         let expires_at = entity_handler::earliest_chain_expiry(&token, self.content_store.as_ref());
         entity_handler::write_revocation_marker(
             &self.local_peer_id,
@@ -518,7 +532,7 @@ impl RoleHandler {
                 .as_millis() as u64,
             self.content_store.as_ref(),
             self.location_index.as_ref(),
-        );
+        )
     }
 
     /// The token the linkage for `(context, peer, role)` names, if any.
@@ -536,26 +550,31 @@ impl RoleHandler {
     /// unbind it at the R4 path, and remove the linkage entity itself. Returns
     /// the revoked cap hash if a token was actually unbound. Silent no-op if no
     /// linkage exists.
+    ///
+    /// ⛔ **`Err`: a store failure, and NOTHING was unbound** (K-46). A link
+    /// that is bound and does not read used to be unbound here as if it were
+    /// garbage — and the link is the only road to its token, so the token was
+    /// left live with no marker and nothing left that could find it.
     fn revoke_via_linkage(
         &self,
         context: &str,
         peer_id_hex: &str,
         role_name: &str,
-    ) -> Option<Hash> {
+    ) -> Result<Option<Hash>, String> {
         let link_path = self.qualify(&path_role_derived_link(context, peer_id_hex, role_name));
-        let link_hash = self.location_index.get(&link_path)?;
-        let link_entity = match self.content_store.get(&link_hash) {
-            Some(e) => e,
-            None => {
-                self.location_index.remove(&link_path);
-                return None;
-            }
+        let Some(link_hash) = self.location_index.get(&link_path) else {
+            return Ok(None);
+        };
+        let Some(link_entity) = self.content_store.get(&link_hash) else {
+            return Err(format!(
+                "the role link at {link_path} is bound and could not be read"
+            ));
         };
         let link = match RoleDerivedTokenLinkData::from_entity(&link_entity) {
             Ok(l) => l,
             Err(_) => {
                 self.location_index.remove(&link_path);
-                return None;
+                return Ok(None);
             }
         };
         let token_path = self.qualify(&path_role_derived_token(
@@ -566,14 +585,19 @@ impl RoleHandler {
         // ⛔ **The MARKER is the revocation; the unbind is housekeeping.**
         // S-7 deletes the path-binding rule, so removing `token_path` alone
         // revokes nothing — see `write_revocation_marker_for`.
-        self.write_revocation_marker_for(link.token_hash, None);
+        if !self.write_revocation_marker_for(link.token_hash, None) {
+            return Err(format!(
+                "the revocation marker for {} did not land",
+                link.token_hash
+            ));
+        }
         let removed = self.location_index.remove(&token_path);
         // ⚠ **The signature is NOT unbound.** S-10: *a verified binding is
         // never displaced*, and S-7's `unregister` ruling settles the question
         // this site used to answer the other way — *"a signature is not
         // authority (markers are), and an orphaned signature is harmless"*.
         self.location_index.remove(&link_path);
-        removed
+        Ok(removed)
     }
 
     // -------------------------------------------------------------------
@@ -621,9 +645,16 @@ impl RoleHandler {
             Ok(e) => e,
             Err(e) => return Ok(error(STATUS_BAD_REQUEST, "encode_failed", &e.to_string())),
         };
+        // A store that refused the write is §3.3's `507`/`500`, never a `400`:
+        // the caller's request was fine.
         let exclusion_hash = match self.content_store.put(entity) {
             Ok(h) => h,
-            Err(e) => return Ok(error(STATUS_BAD_REQUEST, "store_failed", &e.to_string())),
+            Err(e) => {
+                return Ok(entity_handler::store_refusal_result(
+                    &e,
+                    "the exclusion was not stored",
+                ))
+            }
         };
         let exclusion_path = self.qualify(&path);
         // The resource path may already be peer-qualified; if so, qualify()
@@ -635,8 +666,16 @@ impl RoleHandler {
         };
         self.location_index.set(&exclusion_path, exclusion_hash);
 
-        // R7 layer 1: sweep role-derived tokens for the excluded peer.
-        let revoked = self.sweep_role_derived(&context, &peer_id);
+        // R7 layer 1: sweep role-derived tokens for the excluded peer. The
+        // exclusion is bound, so layer 2 refuses at use whatever happens here.
+        let revoked = match self.sweep_role_derived(&context, &peer_id) {
+            Ok(r) => r,
+            Err(token) => {
+                return Ok(marker_not_written(&format!(
+                    "the exclusion is bound; the revocation marker for {token} did not land"
+                )))
+            }
+        };
 
         Ok(exclude_result(&exclusion_path, &revoked))
     }
@@ -743,10 +782,24 @@ impl RoleHandler {
             token.created_at += 1;
             cap_entity = token.to_entity().map_err(|e| e.to_string())?;
         }
-        let cap_hash = self
-            .content_store
-            .put(cap_entity.clone())
+        // ⛔ -K §5.1 (companion: ROLE 2.9): a role-derived ROOT is presented
+        // back here by its assignee, so its issuance record is written before
+        // it binds where the assignee reads it. A child (`delegate`, `parent:
+        // Some`) is checked at its chain's root and is only stored.
+        let cap_hash = if parent.is_none() {
+            entity_handler::record_issuance(
+                &self.local_peer_id,
+                &cap_entity,
+                self.content_store.as_ref(),
+                self.location_index.as_ref(),
+            )
             .map_err(|e| e.to_string())?;
+            cap_entity.content_hash
+        } else {
+            self.content_store
+                .put(cap_entity.clone())
+                .map_err(|e| e.to_string())?
+        };
 
         // Sign the cap so chain validation accepts it (V7 §5.5).
         let sig_bytes = self.keypair.sign(&cap_entity.content_hash.to_bytes());
@@ -831,7 +884,7 @@ impl RoleHandler {
         role_name: &str,
         cap_hash: Hash,
         delete_link: bool,
-    ) {
+    ) -> bool {
         let cap_path = self.qualify(&path_role_derived_token(
             context,
             peer_id_hex,
@@ -840,12 +893,18 @@ impl RoleHandler {
         // A rollback the caller may already hold is a revocation, so it gets
         // a marker too: the race this undoes is *the cap landed after an
         // `:exclude` swept*, and by then it has been returned.
-        self.write_revocation_marker_for(cap_hash, None);
+        // ⛔ Without its marker the cap stays BOUND (K-46): an unbind alone
+        // revokes nothing, and a bound cap is one the next sweep still finds.
+        if !self.write_revocation_marker_for(cap_hash, None) {
+            tracing::warn!(cap = %cap_hash, "rollback: the revocation marker did not land; the cap stays bound");
+            return false;
+        }
         self.location_index.remove(&cap_path);
         if delete_link {
             let link_path = self.qualify(&path_role_derived_link(context, peer_id_hex, role_name));
             self.location_index.remove(&link_path);
         }
+        true
     }
 
     // -------------------------------------------------------------------
@@ -981,6 +1040,11 @@ impl RoleHandler {
             &ctx.included,
             ctx.author,
         )?;
+        if let Some(token) = re_derived.marker_not_written {
+            return Ok(marker_not_written(&format!(
+                "the definition is bound; the re-derive stopped where the marker for {token} did not land"
+            )));
+        }
 
         Ok(define_result(&role_def_path, re_derived))
     }
@@ -1055,6 +1119,11 @@ impl RoleHandler {
             &ctx.included,
             ctx.author,
         )?;
+        if let Some(token) = summary.marker_not_written {
+            return Ok(marker_not_written(&format!(
+                "the re-derive stopped where the marker for {token} did not land"
+            )));
+        }
         Ok(re_derive_result(summary))
     }
 
@@ -1356,13 +1425,17 @@ impl RoleHandler {
             &context,
             &delegate_segment,
         ) {
-            self.rollback_role_derived_cap(
+            if !self.rollback_role_derived_cap(
                 &context,
                 &delegate_segment,
                 &role_name,
                 cap_hash,
                 false,
-            );
+            ) {
+                return Ok(marker_not_written(
+                    "exclusion landed during :delegate and the rollback's marker did not land",
+                ));
+            }
             return Ok(error(
                 STATUS_FORBIDDEN,
                 "delegate_excluded",
@@ -1558,13 +1631,16 @@ impl RoleHandler {
                 context,
                 &assignee_hex,
             ) {
-                self.rollback_role_derived_cap(
+                if !self.rollback_role_derived_cap(
                     context,
                     &assignee_hex,
                     role_name,
                     new_token_hash,
                     true,
-                );
+                ) {
+                    summary.marker_not_written = Some(new_token_hash);
+                    return Ok(summary);
+                }
                 summary.skipped_grantees.push(grantee_hash);
                 continue;
             }
@@ -1577,7 +1653,12 @@ impl RoleHandler {
             // (go `-06-g` §2.1). A re-derive that reproduced the same bytes
             // names one token for both — nothing to revoke.
             if let Some(old) = t_old.filter(|h| *h != new_token_hash) {
-                self.write_revocation_marker_for(old, None);
+                // ⛔ K-46: T_old may be WIDER, and without its marker it is live.
+                // Stop here, T_old still bound; both callers answer `500`.
+                if !self.write_revocation_marker_for(old, None) {
+                    summary.marker_not_written = Some(old);
+                    return Ok(summary);
+                }
                 let old_path = self.qualify(&path_role_derived_token(
                     context,
                     &assignee_hex,
@@ -1594,8 +1675,9 @@ impl RoleHandler {
 
     /// Layer-1 sweep: mark and unbind every role-derived token for
     /// (context, peer_id) — [`crate::helpers::sweep_role_derived_tokens`], the
-    /// one statement the sync hook shares. Returns the swept hashes.
-    fn sweep_role_derived(&self, context: &str, peer_id: &str) -> Vec<Hash> {
+    /// one statement the sync hook shares. Returns the swept hashes, or the
+    /// first token whose marker did not land.
+    fn sweep_role_derived(&self, context: &str, peer_id: &str) -> Result<Vec<Hash>, Hash> {
         crate::helpers::sweep_role_derived_tokens(
             self.content_store.as_ref(),
             self.location_index.as_ref(),
@@ -1721,6 +1803,13 @@ fn scope_contains_template(scope: &[GrantEntry]) -> bool {
 
 fn error(status: u32, code: &str, message: &str) -> HandlerResult {
     HandlerResult::error(status, error_entity(code, message))
+}
+
+/// ⛔ K-46: a revocation this operation owed did not land, because the store
+/// refused a read or the marker. §3.3's `500 storage_error`, never a success
+/// and never a `403` that claims the rollback happened.
+fn marker_not_written(why: &str) -> HandlerResult {
+    error(entity_handler::STATUS_INTERNAL_ERROR, "storage_error", why)
 }
 
 fn assign_result(path: &str, derived_tokens: &[Hash]) -> HandlerResult {
@@ -1860,6 +1949,9 @@ fn re_derive_result(summary: ReDeriveSummary) -> HandlerResult {
 /// `re-derive-result.skipped_grantees` as `array_of system/hash`.
 #[derive(Default)]
 struct ReDeriveSummary {
+    /// A T_old whose marker the store refused: the cascade stopped there,
+    /// T_old still bound and live, and the operation answers `500` (K-46).
+    marker_not_written: Option<Hash>,
     re_derived_count: u64,
     skipped_excluded: u64,
     revoked_token_hashes: Vec<Hash>,

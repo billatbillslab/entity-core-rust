@@ -38,7 +38,14 @@ pub fn is_excluded(
 /// ⛔ **Layer 1's sweep — the ONE statement of it** (§6.5, S-7): every
 /// role-derived token at `role-derived/{context}/{peer_id}/` gets a revocation
 /// **marker** naming this peer (rev 8 R-h), then its path is unbound as
-/// bookkeeping. Returns the swept token hashes.
+/// bookkeeping. Returns the swept token hashes, or **`Err(token)`: the first
+/// token whose marker did not land**, still bound.
+///
+/// ⛔ **K-46: a store failure is never an answer of absence** (-K K8;
+/// arch `-17-f` §3). An entry whose header cannot be read is swept as a token —
+/// a marker over a hash that is not one is harmless, a missing one over a
+/// token is a live revoked cap — and a marker that did not land leaves its
+/// binding where it is, since an unbind alone revokes nothing (S-7).
 ///
 /// Both roads in call this: the handler's `exclude` and the
 /// `RoleExclusionSweepHook` an exclusion arriving by sync fires. The hook used
@@ -52,7 +59,7 @@ pub(crate) fn sweep_role_derived_tokens(
     identity_hash: Hash,
     context: &str,
     peer_id: &str,
-) -> Vec<Hash> {
+) -> Result<Vec<Hash>, Hash> {
     let prefix = format!(
         "/{}/{}",
         local_peer_id,
@@ -62,35 +69,40 @@ pub(crate) fn sweep_role_derived_tokens(
     for entry in location_index.list(&prefix) {
         // Each swept cap's signature stays bound: *"a signature is not
         // authority (markers are), and an orphaned signature is harmless"*.
+        // `header`, not `get`: a body a store keeps off the heap reads `None`
+        // from `get`, and that `None` read as *"not a token"* swept nothing.
         let is_cap = content_store
-            .get(&entry.hash)
-            .map(|e| e.entity_type == "system/capability/token")
-            .unwrap_or(false);
-        if is_cap {
-            write_marker(
+            .header(&entry.hash)
+            .is_none_or(|h| h.entity_type == "system/capability/token");
+        if is_cap
+            && !write_marker(
                 content_store,
                 location_index,
                 local_peer_id,
                 identity_hash,
                 entry.hash,
-            );
+            )
+        {
+            return Err(entry.hash);
         }
         if location_index.remove(&entry.path).is_some() && is_cap {
             revoked.push(entry.hash);
         }
     }
-    revoked
+    Ok(revoked)
 }
 
 /// Write `token`'s revocation marker, `revoked_by` this peer, expiring with the
 /// token's chain. Idempotent (`entity_handler::write_revocation_marker`).
+/// `false`: the store refused it, and nothing is revoked.
+#[must_use]
 pub(crate) fn write_marker(
     content_store: &dyn ContentStore,
     location_index: &dyn LocationIndex,
     local_peer_id: &str,
     revoked_by: Hash,
     token: Hash,
-) {
+) -> bool {
     let expires_at = entity_handler::earliest_chain_expiry(&token, content_store);
     entity_handler::write_revocation_marker(
         local_peer_id,
@@ -103,7 +115,7 @@ pub(crate) fn write_marker(
             .as_millis() as u64,
         content_store,
         location_index,
-    );
+    )
 }
 
 /// Resolve `{context}` and `{peer_id}` template variables in every path

@@ -158,7 +158,14 @@ async fn sub_dispatch(
             &entity_hash::invariant_signature_path(&pid, &cap.content_hash),
             sig_hash,
         );
-        shared.content_store.put(cap.clone()).unwrap();
+        // -K §5.1: and its issuance record, as a production mint writes it.
+        entity_handler::record_issuance(
+            &pid,
+            &cap,
+            shared.content_store.as_ref(),
+            shared.location_index.as_ref(),
+        )
+        .unwrap();
         cap
     });
     let opts = entity_handler::ExecuteOptions {

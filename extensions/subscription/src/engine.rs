@@ -721,17 +721,12 @@ impl SyncTreeHook for Engine {
             // notification entity is built and before delivery is queued,
             // observer-only; cannot affect dispatch.
             let emit_hooks = self.snapshot_emit_hooks();
-            if !emit_hooks.is_empty() {
-                let emit_event = EmitEvent {
-                    subscription_id: sub_id.clone(),
-                    source_change_uri: event.path.clone(),
-                    notification_hash,
-                    timestamp_ms: crate::chain_error::capture_failure_timestamp_ms(),
-                };
-                for (_name, hook) in &emit_hooks {
-                    hook(&emit_event);
-                }
-            }
+            let emit_event = (!emit_hooks.is_empty()).then(|| EmitEvent {
+                subscription_id: sub_id.clone(),
+                source_change_uri: event.path.clone(),
+                notification_hash,
+                timestamp_ms: crate::chain_error::capture_failure_timestamp_ms(),
+            });
 
             tracing::debug!(
                 subscription_id = %sub_id,
@@ -750,8 +745,16 @@ impl SyncTreeHook for Engine {
             // chain_id is propagated from the source change's
             // ExecutionContext per §4.5 so that terminal delivery failures
             // can bind a §4.7 chain-error marker at the correct path.
+            //
+            // ⛔ **A notification is output, so it waits for the write it
+            // reports to be kept** (`entity_store::scope::after_commit`, K-47).
+            // This hook runs at write time, inside the writer's scope: queued
+            // directly, the worker could deliver a change a failed commit then
+            // drops. The emit event rides with it — it says the notification
+            // left.
             let shard = shard_for(&sub_id);
-            let _ = self.delivery_txs[shard].send(DeliveryWork {
+            let tx = self.delivery_txs[shard].clone();
+            let work = DeliveryWork {
                 subscription_id: sub_id,
                 request,
                 chain_id: ctx.chain_id.clone().unwrap_or_default(),
@@ -761,7 +764,15 @@ impl SyncTreeHook for Engine {
                 author: ctx.author,
                 caller_capability: ctx.caller_capability,
                 request_id: ctx.request_id.clone(),
-            });
+            };
+            entity_store::scope::after_commit(Box::new(move || {
+                if let Some(emit_event) = emit_event {
+                    for (_name, hook) in &emit_hooks {
+                        hook(&emit_event);
+                    }
+                }
+                let _ = tx.send(work);
+            }));
         }
 
         // Terminate subscriptions outside the matching loop (avoids lock contention).
@@ -1177,6 +1188,93 @@ mod tests {
         assert_eq!(evts.len(), 1, "exactly one emit event expected");
         assert_eq!(evts[0].subscription_id, "sub-emit-1");
         assert_eq!(evts[0].source_change_uri, "app/data");
+    }
+
+    /// A store whose commit is deferred, and refused on demand.
+    struct DeferredProbe(bool);
+
+    impl entity_store::scope::Deferred for DeferredProbe {
+        fn commit(
+            &self,
+            _scope: entity_store::scope::ScopeId,
+        ) -> entity_store::scope::CommitFuture {
+            let fail = self.0;
+            Box::pin(async move {
+                if fail {
+                    Err(entity_store::StoreError::Full("refused by a test".into()))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+        fn discard(&self, _scope: entity_store::scope::ScopeId) {}
+    }
+
+    /// ⛔ K-47: the hook runs at write time inside the writer's scope, so a
+    /// notification queued there could reach a subscriber for a write the
+    /// commit then drops. It leaves once the scope commits, never if it fails —
+    /// and the emit event, which says it left, with it.
+    #[tokio::test]
+    async fn a_notification_leaves_only_once_its_write_is_kept_and_never_if_the_commit_fails() {
+        for fail in [false, true] {
+            let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+            let index: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+            let engine = Arc::new(Engine::new(store.clone(), index, "peer1".to_string()));
+            let token = Entity::new(
+                "system/capability/token",
+                entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
+                    (
+                        entity_ecf::text("granter"),
+                        entity_ecf::Value::Bytes(Hash::zero().to_bytes().to_vec()),
+                    ),
+                    (
+                        entity_ecf::text("grantee"),
+                        entity_ecf::Value::Bytes(Hash::zero().to_bytes().to_vec()),
+                    ),
+                ])),
+            )
+            .unwrap();
+            let mut sub = make_sub_data("sub-k47", "app/*");
+            sub.deliver_token = store.put(token).unwrap();
+            engine.register(sub);
+            let emitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let e2 = emitted.clone();
+            engine.add_emit_hook("test/k47", move |_| {
+                e2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            });
+
+            let changed = Hash::compute("app/data", b"x");
+            let event = TreeChangeEvent {
+                path: "app/data".to_string(),
+                hash: changed,
+                previous_hash: None,
+                new_hash: Some(changed),
+                change_type: ChangeType::Created,
+                context: None,
+            };
+            let deferred: Arc<dyn entity_store::scope::Deferred> = Arc::new(DeferredProbe(fail));
+            let (_, kept) = entity_store::scope::run(async {
+                entity_store::scope::enlist(&deferred);
+                let mut ctx = ExecutionContext::default();
+                engine.on_tree_change(&event, &mut ctx).unwrap();
+                assert_eq!(
+                    emitted.load(std::sync::atomic::Ordering::Relaxed),
+                    0,
+                    "nothing is said before the write it reports is kept"
+                );
+            })
+            .await;
+            assert_eq!(kept.is_err(), fail);
+            let works = drain_all(&engine);
+            let said = emitted.load(std::sync::atomic::Ordering::Relaxed);
+            if fail {
+                assert!(works.is_empty(), "a dropped write is delivered to nobody");
+                assert_eq!(said, 0, "nor is it said to have been emitted");
+            } else {
+                assert_eq!(works.len(), 1, "a kept write is delivered");
+                assert_eq!(said, 1);
+            }
+        }
     }
 
     #[tokio::test]

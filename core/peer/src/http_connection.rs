@@ -167,6 +167,10 @@ impl RemoteEndpoint for HttpConnection {
     }
     fn dispatch_raw<'a>(&'a self, _request_id: String, frame: Vec<u8>) -> DispatchFuture<'a> {
         Box::pin(async move {
+            // ⛔ A frame is output: the write scope it leaves from is kept
+            // first, so nothing it depends on can be lost after a peer heard it
+            // (`PLAN-2026-11-17-b` §1; -K's *recorded before it leaves*).
+            entity_store::scope::commit_now().await?;
             let body = frame;
             let resp = self
                 .client

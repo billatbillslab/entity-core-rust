@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::durability;
 use crate::transport::Connection as TransportConnection;
 use crate::{PeerError, PeerShared};
 use entity_entity::{EntityUri, Envelope};
@@ -13,7 +12,7 @@ use entity_handler::{
     STATUS_NOT_SUPPORTED, STATUS_PAYLOAD_TOO_LARGE,
 };
 use entity_protocol::{
-    build_error_response, build_execute_response, build_execute_response_full, Connection,
+    build_error_response, build_execute_response, build_execute_response_with_included, Connection,
 };
 use entity_wire::{
     decode_envelope, encode_envelope, read_frame, write_frame, DEFAULT_MAX_FRAME_SIZE,
@@ -2563,6 +2562,21 @@ pub(crate) fn build_connection_grant_response(
             );
             return None;
         }
+        // -K §4.2: *"A granter MAY return a previously minted token only if it
+        // is unexpired, unrevoked, its issuance record is held (§5.1), …"* — a
+        // token minted before the record existed, or whose record was dropped,
+        // is never handed back: it would be refused the moment it was used.
+        if !entity_handler::holds_issuance_record(
+            shared.peer_id.as_str(),
+            &cap_entity.content_hash,
+            shared.location_index.as_ref(),
+        ) {
+            tracing::debug!(
+                token = %cap_entity.content_hash,
+                "the minted token this session would reuse has no issuance record; minting fresh"
+            );
+            return None;
+        }
         let cached_token = entity_capability::CapabilityToken::from_entity(&cap_entity).ok()?;
         // Grants-changed check (§9.1 R6-e — mint fresh + overwrite).
         if cached_token.grants != grants {
@@ -2632,15 +2646,17 @@ pub(crate) fn build_connection_grant_response(
                 .to_entity_with_format(active_format)
                 .map_err(|e| PeerError::ConnectionError(format!("build cap token: {}", e)))?;
         }
-        // Persist the cap entity in the content store so future
-        // session-entity hits resolve. Put failure is logged + ignored
-        // (forces re-mint next handshake; correctness preserved).
-        if let Err(e) = shared.content_store.put(cap_entity.clone()) {
-            tracing::warn!(
-                error = %e,
-                "R6: content_store.put(cap_entity) failed; next handshake will remint"
-            );
-        }
+        // ⛔ -K §5.1 / §4.2: *"The token it mints, at `authenticate` or
+        // `renew`, is recorded before the response is sent."* The record holds
+        // the token in the content store too, so future session-entity hits
+        // resolve. **A record that does not land fails the handshake**: no
+        // token is delivered (`500 storage_error` / `507 storage_full`).
+        entity_handler::record_issuance(
+            shared.peer_id.as_str(),
+            &cap_entity,
+            shared.content_store.as_ref(),
+            shared.location_index.as_ref(),
+        )?;
         // Build the minted-cap reference (root cap ⇒ chain length 1).
         let minted_ref = crate::session_entity::CapabilityRef {
             hash: cap_entity.content_hash,
@@ -2954,96 +2970,39 @@ pub(crate) async fn dispatch_request_on_session(
     session_peer_id: Option<&str>,
     session: Option<&AuthenticatedSession>,
 ) -> Envelope {
-    #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
-    if let Some(store) = shared.idb_checkpoint.clone() {
-        return dispatch_with_durability(envelope, shared, session_peer_id, session, Some(&store))
-            .await;
-    }
-    dispatch_with_durability(envelope, shared, session_peer_id, session, None).await
-}
-
-/// What a reply waits on (K-40): how far the store's writes have got, and a
-/// wait for one of them to be on disk. The IndexedDB store's checkpoint; a
-/// store that commits inside `put` has none.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) trait ReplyDurability: Send + Sync {
-    fn seq(&self) -> u64;
-    fn durable_through(&self, target: u64) -> DurableFuture<'_>;
-}
-/// [`ReplyDurability`] on wasm, where a store's futures are not `Send`.
-#[cfg(target_arch = "wasm32")]
-pub(crate) trait ReplyDurability {
-    fn seq(&self) -> u64;
-    fn durable_through(&self, target: u64) -> DurableFuture<'_>;
-}
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) type DurableFuture<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>;
-#[cfg(target_arch = "wasm32")]
-pub(crate) type DurableFuture<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + 'a>>;
-
-#[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
-impl ReplyDurability for entity_store::idb::IdbCheckpoint {
-    fn seq(&self) -> u64 {
-        entity_store::idb::IdbCheckpoint::seq(self)
-    }
-    fn durable_through(&self, target: u64) -> DurableFuture<'_> {
-        Box::pin(async move {
-            entity_store::idb::IdbCheckpoint::durable_through(self, target)
-                .await
-                .map_err(|e| e.to_string())
-        })
-    }
-}
-
-/// ⛔ K-40: **a reply that says a write landed is sent once it is on disk.** The
-/// IndexedDB store commits after `put` returns; answered before the commit, a
-/// remote was told `200` for a write a closed tab then lost. So a 2xx to a
-/// dispatch that wrote (its `seq` moved — a write that changed nothing moves it
-/// too while the bytes are in flight: `touch`, `held_put`) waits for the commit
-/// holding it, and a commit that failed is core §3.3's `500 storage_error`: the
-/// responder's storage failed. The write is held and retried, so it will likely
-/// land; a remote that retries a content-addressed write is safe. Nothing else
-/// waits: each inbound request is its own task, and while a failed commit is
-/// backed off `durable_through` answers at once.
-pub(crate) async fn dispatch_with_durability(
-    envelope: &Envelope,
-    shared: Arc<PeerShared>,
-    session_peer_id: Option<&str>,
-    session: Option<&AuthenticatedSession>,
-    durability: Option<&dyn ReplyDurability>,
-) -> Envelope {
-    let Some(store) = durability else {
-        return dispatch_request_unsaved(envelope, shared, session_peer_id, session).await;
-    };
-    let from = store.seq();
-    let response = dispatch_request_unsaved(envelope, shared, session_peer_id, session).await;
-    let to = store.seq();
-    let wrote_and_succeeded = to > from
-        && entity_protocol::parse_execute_response(&response)
-            .is_ok_and(|r| (200..300).contains(&r.status));
-    if !wrote_and_succeeded {
-        return response;
-    }
-    match store.durable_through(to).await {
+    // ⛔ **The answer is output, and a write is kept before anything leaves the
+    // peer** (`PLAN-2026-11-17-b` §1). The dispatch runs in a write scope, which
+    // commits before the answer goes back. A commit that failed is §3.3's
+    // `507 storage_full` / `500 storage_error`: nothing it wrote landed, and no
+    // other reader saw it. This replaces K-40's reply wait, which sat outside the
+    // commit and answered `500` for a write that was already visible.
+    let (response, kept) = entity_store::scope::run(dispatch_request_unsaved(
+        envelope,
+        shared,
+        session_peer_id,
+        session,
+    ))
+    .await;
+    match kept {
         Ok(()) => response,
         Err(e) => {
             let request_id = extract_request_id(envelope).unwrap_or_default();
-            tracing::warn!(request_id = %request_id, error = %e, "the reply waits for a commit that failed: 500 storage_error");
+            let (status, code) = entity_handler::store_refusal(&e);
+            tracing::warn!(request_id = %request_id, error = %e, "the dispatch's commit failed: nothing it wrote landed");
             build_error_response(
                 &request_id,
-                STATUS_INTERNAL_ERROR,
-                "storage_error",
-                &format!("the write is held and not yet on disk: {e}"),
+                status,
+                code,
+                &format!("the write was not kept: {e}"),
             )
-            .unwrap_or(response)
+            // ⛔ Never `response` (K-53 a): that is the success the failed
+            // commit made false. The refusal sites' own fallback.
+            .unwrap_or_else(|_| Envelope::new(envelope.root.clone()))
         }
     }
 }
 
-/// [`dispatch_request_on_session`]'s dispatch, answered as soon as the handler
-/// returns — before what it wrote is on disk.
+/// [`dispatch_request_on_session`]'s dispatch, inside its write scope.
 async fn dispatch_request_unsaved(
     envelope: &Envelope,
     shared: Arc<PeerShared>,
@@ -3366,10 +3325,18 @@ async fn dispatch_request_unsaved(
                                             error = %e,
                                             "connect:renew could not assemble the grant"
                                         );
+                                        // -K §5.1: a record that did not land is
+                                        // the storage pair, never `internal_error`.
+                                        let (status, code) = match &e {
+                                            PeerError::Storage(se) => {
+                                                entity_handler::store_refusal(se)
+                                            }
+                                            _ => (STATUS_INTERNAL_ERROR, "internal_error"),
+                                        };
                                         build_error_response(
                                             &fields.request_id,
-                                            STATUS_INTERNAL_ERROR,
-                                            "internal_error",
+                                            status,
+                                            code,
                                             &format!("connect:renew: {e}"),
                                         )
                                         .unwrap_or_else(|_| Envelope::new(envelope.root.clone()))
@@ -3709,11 +3676,21 @@ async fn dispatch_request_unsaved(
         let h = sig_index.get(&entity_hash::invariant_signature_path(&signer_pid, target))?;
         sig_store.get(&h)
     };
+    // -K §5.5: root trust reads this peer's issuance records.
+    let record_index = li.clone();
+    let record_pid = pid_string.clone();
+    let holds_record = move |root: &entity_hash::Hash| {
+        entity_handler::holds_issuance_record(&record_pid, root, record_index.as_ref())
+    };
     // rev 6 (#13): the frame carries the peer-id AND this peer's own
     // `system/peer` hash — M6 compares `audience` against the hash.
     let verify_ctx = entity_protocol::VerifyContext::new(
-        entity_protocol::LocalPeer::new(&pid_string, shared.identity_hash)
-            .with_signature_lookup(&signature_from_pointer),
+        entity_protocol::LocalPeer::new(
+            &pid_string,
+            shared.identity_hash,
+            entity_protocol::Issuance::Records(&holds_record),
+        )
+        .with_signature_lookup(&signature_from_pointer),
     )
     // ⛔ **THE AUTHOR'S DEADLINE STEP — this is the wire boundary, so this is
     // where it is judged** (carried-request DRAFT 3 §3, F110). Inside
@@ -4699,161 +4676,6 @@ async fn dispatch_request_unsaved(
     }
     let ctx = builder.build();
 
-    // --- Durability contract (EXTENSION-DURABILITY v0.1, exploratory) ---
-    // The request is accepted for processing (verified, handler resolved and
-    // authorized). Reconcile any durability marker against the receiver's
-    // policy at acceptance (§4). A `deliver_to` makes the durable write
-    // asynchronous (the inbox path), so the verdict reports a `committed`
-    // promise observable at `(author, request_id)` (§6) rather than a
-    // synchronous `applied` level.
-    let durability_cbor: Option<Vec<u8>> =
-        match durability::extract_durability_request(&envelope.root) {
-            Some(dreq) => {
-                // §5/§8 / Amendment 1 — `(author, request_id)` dedup. A
-                // replayed durable request whose pair matches a previously
-                // preserved entry returns 409 with the prior handle echoed.
-                // Probe is BEFORE reconcile + handler dispatch so the second
-                // request never re-executes (the §5 invariant — no silent
-                // double-execution).
-                let dedup_key = (
-                    verified.author_hash.to_string(),
-                    verified.request_id.clone(),
-                );
-                if let Some(prior_handle) = shared
-                    .preserved_requests
-                    .lock()
-                    .ok()
-                    .and_then(|guard| guard.get(&dedup_key).cloned())
-                {
-                    tracing::info!(
-                        request_id = %verified.request_id,
-                        prior_handle = %prior_handle,
-                        "durability dedup hit — returning 409 with prior handle"
-                    );
-                    let dur = durability::DurabilityResult {
-                        requested: dreq.level.clone(),
-                        applied: "stored".to_string(),
-                        committed: None,
-                        max_available: None,
-                        reason: Some(durability::REASON_DUPLICATE_REQUEST_ID.to_string()),
-                        handle: Some(prior_handle.clone()),
-                    };
-                    let err_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-                        (
-                            entity_ecf::text("code"),
-                            entity_ecf::text(durability::REASON_DUPLICATE_REQUEST_ID),
-                        ),
-                        (
-                            entity_ecf::text("message"),
-                            entity_ecf::text(format!(
-                                "durable (author, request_id) already preserved at {}",
-                                prior_handle
-                            )),
-                        ),
-                    ]));
-                    let err = entity_entity::Entity::new(entity_types::TYPE_ERROR, err_data)
-                        .unwrap_or_else(|_| envelope.root.clone());
-                    return build_execute_response_full(
-                        &verified.request_id,
-                        entity_handler::STATUS_CONFLICT,
-                        err,
-                        HashMap::new(),
-                        Some(dur.to_cbor()),
-                    )
-                    .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
-                }
-
-                let mut verdict =
-                    durability::reconcile(&dreq, &shared.config.durability_policy, has_deliver_to);
-                if verdict.refused() {
-                    // §5/§8 — a required durability precondition could
-                    // not be met. The operation is **not performed**: refuse
-                    // at acceptance, before the handler runs and before any
-                    // delivery is spawned. Safe to retry elsewhere, no
-                    // double-execution.
-                    tracing::warn!(
-                        request_id = %verified.request_id,
-                        requested = %verdict.result.requested,
-                        "durability required but unmet — refusing at acceptance (412)"
-                    );
-                    let err_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-                        (
-                            entity_ecf::text("code"),
-                            entity_ecf::text(durability::REASON_REQUIRED_UNMET),
-                        ),
-                        (
-                            entity_ecf::text("message"),
-                            entity_ecf::text(
-                                "required durability level could not be met; \
-                                 operation not performed",
-                            ),
-                        ),
-                    ]));
-                    let err = entity_entity::Entity::new(entity_types::TYPE_ERROR, err_data)
-                        .unwrap_or_else(|_| envelope.root.clone());
-                    return build_execute_response_full(
-                        &verified.request_id,
-                        verdict.status,
-                        err,
-                        HashMap::new(),
-                        Some(verdict.result.to_cbor()),
-                    )
-                    .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
-                }
-                // §6 preservation: when the verdict claims durable storage
-                // on the synchronous path, write-ahead the originating EXECUTE
-                // into the inbox namespace so `(author, request_id)` is a
-                // working lookup. The deliver_to path preserves via the inbox
-                // handler's own write-ahead (handle_receive at L99-104 of
-                // extensions/inbox/src/lib.rs) — don't double-preserve.
-                if verdict.preserve() && !has_deliver_to {
-                    match preserve_durable_request(&envelope.root, &verified.request_id, &shared) {
-                        Some(path) => {
-                            // §6 / Amendment 1 — the sender follows the handle.
-                            // Also record in the dedup index so a replay of
-                            // the same `(author, request_id)` returns 409
-                            // (§5 / Amendment 1).
-                            if let Ok(mut guard) = shared.preserved_requests.lock() {
-                                guard.insert(dedup_key.clone(), path.clone());
-                            }
-                            verdict.result.handle = Some(path);
-                        }
-                        None => {
-                            // Preservation failed — downgrade observably rather
-                            // than overclaim `applied` (§5 invariant).
-                            tracing::warn!(
-                                request_id = %verified.request_id,
-                                "durability preservation failed — downgrading applied to none"
-                            );
-                            verdict.result.applied = "none".to_string();
-                            verdict.result.committed = None;
-                            verdict.result.reason =
-                                Some(durability::REASON_NO_DURABLE_STORE.to_string());
-                        }
-                    }
-                }
-                // For the deliver_to / async path: predict where the inbox
-                // handler's write-ahead will land. The inbox handler stores
-                // at `{deliver_to.uri}/{request_id}` (see
-                // `extensions/inbox/src/lib.rs::handle_receive` L99-104).
-                // The handle is the address the sender polls (may 404 until
-                // commit completes — that's the §6 contract).
-                if has_deliver_to && verdict.result.handle.is_none() {
-                    if let Some(spec) = extract_deliver_to(&envelope.root) {
-                        if !verified.request_id.is_empty() {
-                            verdict.result.handle = Some(format!(
-                                "{}/{}",
-                                spec.uri.trim_end_matches('/'),
-                                verified.request_id
-                            ));
-                        }
-                    }
-                }
-                Some(verdict.result.to_cbor())
-            }
-            None => None,
-        };
-
     // --- Async delivery detection (INBOX spec §4.5) ---
     // If deliver_to is present, validate deliver_token and return 202 immediately.
     // Process the handler asynchronously and deliver the result to the inbox.
@@ -4996,11 +4818,8 @@ async fn dispatch_request_unsaved(
             .await;
         });
 
-        // Return 202 immediately (EXTENSION-INBOX §4.5). When a durability
-        // marker was present, the 202 also carries the durability verdict —
-        // the durable inbox write completes asynchronously and is observable
-        // at `(author, request_id)` (EXTENSION-DURABILITY §5/§6).
-        return build_202_response(&verified.request_id, durability_cbor)
+        // Return 202 immediately (EXTENSION-INBOX §4.5).
+        return build_202_response(&verified.request_id)
             .unwrap_or_else(|_| Envelope::new(envelope.root.clone()));
     }
 
@@ -5124,14 +4943,11 @@ async fn dispatch_request_unsaved(
                 included_count = result.included.len(),
                 "handler completed"
             );
-            // Attach the durability verdict when the request carried a
-            // durability marker (EXTENSION-DURABILITY §8 — always answer observably).
-            build_execute_response_full(
+            build_execute_response_with_included(
                 &verified.request_id,
                 result.status,
                 result.result,
                 result.included,
-                durability_cbor,
             )
             .unwrap_or_else(|_| Envelope::new(envelope.root.clone()))
         }
@@ -5148,27 +4964,8 @@ async fn dispatch_request_unsaved(
             // below also read, so the status a hook observes and the status the
             // caller receives cannot drift apart.
             let (status, code) = handler_error_slot(&e);
-            match durability_cbor {
-                // EXTENSION-DURABILITY §8 — even on a handler error, a durability marker is
-                // answered observably (the status reports the failure).
-                Some(dur) => {
-                    let err_data = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-                        (entity_ecf::text("code"), entity_ecf::text(code)),
-                        (entity_ecf::text("message"), entity_ecf::text(e.to_string())),
-                    ]));
-                    let err = entity_entity::Entity::new(entity_types::TYPE_ERROR, err_data)
-                        .unwrap_or_else(|_| envelope.root.clone());
-                    build_execute_response_full(
-                        &verified.request_id,
-                        status,
-                        err,
-                        HashMap::new(),
-                        Some(dur),
-                    )
-                }
-                None => build_error_response(&verified.request_id, status, code, &e.to_string()),
-            }
-            .unwrap_or_else(|_| Envelope::new(envelope.root.clone()))
+            build_error_response(&verified.request_id, status, code, &e.to_string())
+                .unwrap_or_else(|_| Envelope::new(envelope.root.clone()))
         }
     }
 }
@@ -5576,63 +5373,14 @@ async fn process_async_delivery(
     }
 }
 
-/// Write-ahead persist the originating EXECUTE into the local inbox namespace
-/// at `(author, request_id)` so a downstream `(author, request_id)` lookup
-/// can find it (EXTENSION-DURABILITY §6 / Scenario 5). Mirrors Go's `preserveDurableRequest`
-/// in `core/protocol/durability.go`. Best-effort: returns `false` on store
-/// failure so the dispatcher can downgrade `applied` observably rather than
-/// overclaim (EXTENSION-DURABILITY §5 invariant).
-fn preserve_durable_request(
-    execute_entity: &entity_entity::Entity,
-    request_id: &str,
-    shared: &Arc<PeerShared>,
-) -> Option<String> {
-    if request_id.is_empty() {
-        return None;
-    }
-    let hash = match shared.content_store.put(execute_entity.clone()) {
-        Ok(h) => h,
-        Err(e) => {
-            tracing::warn!(
-                request_id = %request_id,
-                error = %e,
-                "durability: content store put failed"
-            );
-            return None;
-        }
-    };
-    let path = format!(
-        "/{}/system/inbox/{}",
-        shared.keypair.peer_id().as_str(),
-        request_id
-    );
-    shared.location_index.set(&path, hash);
-    tracing::debug!(
-        request_id = %request_id,
-        path = %path,
-        hash = %hash,
-        "durability: preserved originating EXECUTE in inbox namespace"
-    );
-    Some(path)
-}
-
 /// Build a 202 Accepted response for async delivery acknowledgement (INBOX spec §4.5).
-pub fn build_202_response(
-    request_id: &str,
-    durability_cbor: Option<Vec<u8>>,
-) -> Result<Envelope, entity_protocol::ProtocolError> {
+pub fn build_202_response(request_id: &str) -> Result<Envelope, entity_protocol::ProtocolError> {
     let null_entity = entity_entity::Entity {
         entity_type: "primitive/null".to_string(),
         data: vec![0xf6], // CBOR null
         content_hash: entity_hash::Hash::compute("primitive/null", &[0xf6]),
     };
-    build_execute_response_full(
-        request_id,
-        202,
-        null_entity,
-        HashMap::new(),
-        durability_cbor,
-    )
+    build_execute_response_with_included(request_id, 202, null_entity, HashMap::new())
 }
 
 /// Build an ExecuteFn closure for handler-to-handler dispatch.
@@ -6028,11 +5776,19 @@ pub(crate) fn standing_principal_verifies(
         store.get(&h)
     };
     let pid = shared.keypair.peer_id().as_str().to_string();
+    // -K §5.5: a standing principal rooted here needs this peer's record.
+    let holds_record = |root: &entity_hash::Hash| {
+        entity_handler::holds_issuance_record(&pid, root, shared.location_index.as_ref())
+    };
     entity_protocol::verify_capability_chain(
         &cap.content_hash,
         &bundle,
-        &entity_protocol::LocalPeer::new(&pid, shared.identity_hash)
-            .with_signature_lookup(&signature_from_pointer),
+        &entity_protocol::LocalPeer::new(
+            &pid,
+            shared.identity_hash,
+            entity_protocol::Issuance::Records(&holds_record),
+        )
+        .with_signature_lookup(&signature_from_pointer),
     )
     .map_err(|e| match e {
         // The temporal family keeps its own code (as `verify_request`
@@ -6497,17 +6253,9 @@ pub(crate) fn outbound_sub_dispatch_authorized(
     }
 
     // A bit, not a verdict. Nothing below consults `candidates` again.
-    let relax_peers = candidates.iter().any(|cand| {
-        presented_credential_relaxes_peers(
-            shared,
-            cand,
-            included,
-            handler_pattern,
-            operation,
-            target_peer,
-            resource,
-        )
-    });
+    let relax_peers = candidates
+        .iter()
+        .any(|cand| presented_credential_relaxes_peers(shared, cand, included, target_peer));
 
     // --- The gate: the executing handler's grant ---------------------------
     match ceiling {
@@ -6517,9 +6265,9 @@ pub(crate) fn outbound_sub_dispatch_authorized(
         DispatchCeiling::PeerRoot => true,
         DispatchCeiling::Handler(Some(grant)) => {
             if relax_peers {
-                // Dimensions 1-3 unconditional, Dimension 4 relaxed to the peers
-                // the credential covers — which the credential has already been
-                // checked to do, in its own frame, above.
+                // Dimensions 1-3 unconditional, Dimension 4 relaxed to the
+                // target. What the credential itself covers is the target's to
+                // judge on arrival (-I), never ours.
                 entity_capability::check_permission_relax_peers(
                     operation,
                     handler_pattern,
@@ -6564,10 +6312,7 @@ fn presented_credential_relaxes_peers(
     shared: &OutboundGate<'_>,
     cap_entity: &entity_entity::Entity,
     included: &HashMap<entity_hash::Hash, entity_entity::Entity>,
-    handler_pattern: &str,
-    operation: &str,
     target_peer: &str,
-    resource: Option<&entity_capability::ResourceTarget>,
 ) -> bool {
     let token = match entity_capability::CapabilityToken::from_entity(cap_entity) {
         Ok(t) => t,
@@ -6605,8 +6350,26 @@ fn presented_credential_relaxes_peers(
         return false;
     }
 
-    // (c) Valid: chain-verified, unexpired, unrevoked (§5.5; §6.2's *Capability
-    //     validity* rule already binds this at sub-dispatch).
+    // (c) The chain's STRUCTURE verifies: signatures, linkage, attenuation
+    //     (§5.5) — and nothing about the credential's own validity.
+    //
+    // ⛔ **-I (post-`0.8.3.33`, DRAFT 1; go `-16-i` §1): the sender MUST NOT
+    // refuse on the credential's `handlers`, `operations`, `peers` or
+    // `resources`, its expiry, or its revocation.** The target decides those
+    // on arrival. This arm used to run `verify_capability_chain` (structure
+    // AND validity), `is_revoked` in the target's frame, and a full
+    // `check_permission` of the credential's own four dimensions; all three
+    // judgments are the target's, and the last refused go's V4a pair
+    // (`…_target_minted_unreadable_{peers,constraints}_is_sent`) at the
+    // sender. What stays: chain structure, a single-sig root whose granter is
+    // the target (the frame argument below, plus (c2)), and the leaf grantee
+    // is us ((b) above). The executing handler's grant still decides all four
+    // dimensions — this predicate only relaxes the fourth.
+    //
+    // ⚠ **-K's issuance record is the TARGET'S, so it is not read here** (-K
+    // §3.2 *"where root trust is relaxed, the record check goes with it"*):
+    // this chain is verified in the target's frame, and the target checks its
+    // own record on arrival.
     //
     // The chain is walked against the same sources the outbound bundler uses —
     // the presented entity itself, the parent envelope's `included`, then the
@@ -6708,10 +6471,14 @@ fn presented_credential_relaxes_peers(
         target_identities
     };
     if !candidates.iter().any(|identity| {
-        entity_protocol::verify_capability_chain(
+        entity_protocol::verify_capability_chain_structure(
             &cap_entity.content_hash,
             &bundle,
-            &entity_protocol::LocalPeer::new(target_peer, *identity),
+            &entity_protocol::LocalPeer::new(
+                target_peer,
+                *identity,
+                entity_protocol::Issuance::TheFramePeers,
+            ),
         )
         .is_ok()
     }) {
@@ -6751,44 +6518,7 @@ fn presented_credential_relaxes_peers(
         Err(_) => return false,
     }
 
-    // ⚠ **The frame is `target_peer`, not us.** This credential is rooted at
-    // the target, and only the target holds the target's markers, so what we
-    // can read here is advisory — §1.4 PD-2, as S-12 restates it: *"a
-    // dispatcher's check of a target-rooted chain's revocation is advisory …
-    // and is never authority."* It still runs, because a marker we DO hold is
-    // conclusive in the refusing direction.
-    //
-    // `with_entity` names the presented capability for the same reason the old
-    // resolver's first arm did: a §7a.2a capability arrives in-band and is in
-    // neither the store nor `included` under its own hash until it is folded
-    // in, and `is_revoked` fails closed on an unwalkable chain — so without it
-    // every in-band presented capability reads as REVOKED and falls to the
-    // ambient arm. (Measured: that is what reddened
-    // `dispatch_outbound_reentry_with_in_band_authority`.)
-    let target_view = crate::revocation::PeerRevocationView::new(
-        target_peer,
-        shared.content_store,
-        shared.location_index,
-    )
-    .with_included(included)
-    .with_entity(cap_entity.clone());
-    if entity_protocol::is_revoked(&cap_entity.content_hash, &target_view) {
-        return false;
-    }
-
-    // (d) Coverage: the credential MUST *additionally* cover the request on its
-    //     OWN four dimensions, evaluated in the granter's frame — see the
-    //     framing note on `outbound_sub_dispatch_authorized`. "Additionally" is
-    //     the whole of it: this is a second bound on top of the handler grant,
-    //     never a substitute for it.
-    entity_capability::check_permission(
-        operation,
-        handler_pattern,
-        target_peer,
-        resource,
-        &token,
-        target_peer,
-    )
+    true
 }
 
 /// `ceiling` bounds §5.2's resource dimension for sub-dispatches made through
@@ -6831,6 +6561,11 @@ pub fn make_execute_fn(
             let parent_caller_capability = parent_caller_capability.clone();
             let ceiling = ceiling.clone();
             Box::pin(async move {
+                // ⛔ **A local root runs in a write scope** (`entity_store::scope`):
+                // what it writes is kept before its result is handed out, and a
+                // commit that failed is §3.3's `507`/`500` — nothing landed. A
+                // sub-dispatch joins its caller's scope; a spawned task is its own root.
+                let (out, kept) = entity_store::scope::run(async move {
                 let local_pid = shared.keypair.peer_id();
 
                 // ⛔ **The address is decided BEFORE local-versus-outbound**
@@ -7061,13 +6796,26 @@ pub fn make_execute_fn(
                                 shared.content_store.as_ref(),
                             )
                         });
+                        // ⛔ -K §5.1: the deliver token is a root this peer
+                        // signs and the remote presents back here, so it is
+                        // recorded before it leaves; a record that does not
+                        // land delivers no token (the sync fallback below).
                         match crate::remote::generate_result_deliver_token(
                             &shared.keypair,
                             conn.remote_identity_hash(),
                             &dt.uri,
                             &dt.operation,
                             window_end,
-                        ) {
+                        )
+                        .and_then(|p| {
+                            entity_handler::record_issuance(
+                                shared.peer_id.as_str(),
+                                &p.deliver_token,
+                                shared.content_store.as_ref(),
+                                shared.location_index.as_ref(),
+                            )?;
+                            Ok(p)
+                        }) {
                             Ok(p) => Some(p),
                             Err(e) => {
                                 tracing::warn!(
@@ -7916,6 +7664,14 @@ pub fn make_execute_fn(
                     ),
                 }
                 result
+            }).await;
+                match kept {
+                    Ok(()) => out,
+                    Err(e) => Ok(entity_handler::store_refusal_result(
+                        &e,
+                        "the write was not kept",
+                    )),
+                }
             })
         },
     )
@@ -8683,6 +8439,10 @@ fn handshake_error_envelope(inbound: &Envelope, err: &PeerError, default_code: &
         ),
         PeerError::ConnectionError(s) | PeerError::BuildError(s) => {
             (STATUS_BAD_REQUEST, default_code.to_string(), s.clone())
+        }
+        PeerError::Storage(e) => {
+            let (status, code) = entity_handler::store_refusal(e);
+            (status, code.to_string(), e.to_string())
         }
         // ⚠ **§4.0 step 3's two dispositions are CALLER-side facts and cannot
         // reach here**, and the arm is written out rather than swept into a

@@ -119,6 +119,42 @@ pub struct LocalPeer<'a> {
     /// store in hand (an install-time creator check, a unit fixture building its
     /// own map). The dispatcher, which has one, supplies it.
     pub signature_for: Option<&'a SignatureFromPointer<'a>>,
+    /// ⛔ **-K §5.5: whose issuance record root trust reads** (post-`0.8.3.33`
+    /// DRAFT 1). Required at construction, never defaulted: a record check
+    /// that a constructor could omit is a root-trust step that is both
+    /// representable-as-absent and invisible (`hello.timestamp`).
+    pub issued: Issuance<'a>,
+}
+
+/// `root content hash → does this peer hold its issuance record`.
+pub type IssuanceLookup<'a> = dyn Fn(&Hash) -> bool + Send + Sync + 'a;
+
+/// ⛔ **Whose issuance record a chain's root is checked against** (-K §5.5).
+///
+/// > *"…and the local peer holds its issuance record of the root (§5.1). With
+/// > no record, the chain is refused `403 capability_denied`. … Where root
+/// > trust is relaxed (the presented-authority arm, §1.4), the record check is
+/// > relaxed with it: it is the issuer's, made where the chain is checked
+/// > against the issuer."*
+#[derive(Clone, Copy)]
+pub enum Issuance<'a> {
+    /// The frame peer IS this peer: a root it signed verifies only while this
+    /// lookup answers `true` for the root's content hash.
+    Records(&'a IssuanceLookup<'a>),
+    /// The frame peer is ANOTHER peer — the presented-authority arm (§1.4
+    /// PD-2, narrowed by `-I`), which verifies a credential the target minted
+    /// in the target's frame. The record is the target's, and the target
+    /// checks it on arrival. ⛔ One production site; `issuance_record_sites.rs`.
+    TheFramePeers,
+}
+
+impl Issuance<'_> {
+    fn admits(&self, root: &Hash) -> bool {
+        match self {
+            Issuance::Records(held) => held(root),
+            Issuance::TheFramePeers => true,
+        }
+    }
 }
 
 /// `(target, signer) → the signature entity`, resolved however the caller can —
@@ -135,16 +171,24 @@ impl std::fmt::Debug for LocalPeer<'_> {
             .field("peer_id", &self.peer_id)
             .field("identity", &self.identity)
             .field("signature_for", &self.signature_for.is_some())
+            .field(
+                "issued",
+                &match self.issued {
+                    Issuance::Records(_) => "records",
+                    Issuance::TheFramePeers => "the frame peer's",
+                },
+            )
             .finish()
     }
 }
 
 impl<'a> LocalPeer<'a> {
-    pub fn new(peer_id: &'a str, identity: Hash) -> Self {
+    pub fn new(peer_id: &'a str, identity: Hash, issued: Issuance<'a>) -> Self {
         Self {
             peer_id,
             identity,
             signature_for: None,
+            issued,
         }
     }
 
@@ -1807,6 +1851,10 @@ pub fn verify_capability_chain_structure(
                     if granter_peer_id != local_peer_id {
                         return Err(ProtocolError::NotLocalPeer);
                     }
+                    // -K §5.5: and the local peer holds its issuance record.
+                    if !local.issued.admits(&current_hash) {
+                        return Err(ProtocolError::NoIssuanceRecord);
+                    }
                 }
             }
 
@@ -1974,6 +2022,11 @@ pub fn verify_capability_chain_structure(
                 // fail-open keystone's own M1 found in itself.
                 if !local_peer_signed {
                     return Err(ProtocolError::NotLocalPeer);
+                }
+                // -K §5.5: *"For a multi-sig root, the local peer holds its
+                // record of having signed it."*
+                if !local.issued.admits(&current_hash) {
+                    return Err(ProtocolError::NoIssuanceRecord);
                 }
                 // Multi-sig is root-only (M3) — no chain-linkage check at this
                 // position.

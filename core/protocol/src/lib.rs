@@ -36,7 +36,6 @@ pub use response::{
     build_error_response,
     build_error_response_with_marker,
     build_execute_response,
-    build_execute_response_full,
     build_execute_response_with_included,
     extract_rejected_marker,
     extract_response_request,
@@ -59,8 +58,8 @@ pub use verify::{
     revocation_marker_path, stored_authority_live, verify_capability_chain,
     verify_capability_chain_structure, verify_request, verify_request_staged,
     verify_request_with_ctx, ChainWalkError, CreatorAuthorityResult, DurableRevocationView,
-    ExecuteFields, LocalPeer, PendingChecks, RevocationView, VerifiedRequest, VerifyContext,
-    MAX_CHAIN_DEPTH, REVOCATIONS_PREFIX,
+    ExecuteFields, Issuance, IssuanceLookup, LocalPeer, PendingChecks, RevocationView,
+    VerifiedRequest, VerifyContext, MAX_CHAIN_DEPTH, REVOCATIONS_PREFIX,
 };
 
 #[derive(Debug, Error)]
@@ -118,6 +117,13 @@ pub enum ProtocolError {
 
     #[error("root capability granter is not local peer")]
     NotLocalPeer,
+
+    /// -K §5.5 (post-`0.8.3.33` DRAFT 1): a root this peer signed, presented
+    /// here with no issuance record (§5.1) — never recorded, dropped, or lost
+    /// with the tree across a restart. `403 capability_denied`; the holder
+    /// re-establishes. **Not revocation**, which is `CapabilityRevoked`.
+    #[error("no issuance record of the root capability at this peer")]
+    NoIssuanceRecord,
 
     #[error("missing capability")]
     MissingCapability,
@@ -437,6 +443,7 @@ impl ProtocolError {
             | Self::MissingCapabilityEntity
             | Self::GranteeMismatch
             | Self::NotLocalPeer
+            | Self::NoIssuanceRecord
             | Self::CapabilityInvalid(_) => Some("capability_denied"),
             // The author's deadline, which is not the capability's (Q-2).
             Self::RequestExpired(_) => Some("request_expired"),
@@ -509,6 +516,7 @@ impl ProtocolError {
             Self::CapabilityRevoked
             | Self::GranteeMismatch
             | Self::NotLocalPeer
+            | Self::NoIssuanceRecord
             | Self::MissingCapability
             | Self::MissingCapabilityEntity
             | Self::MissingEntity(_)
@@ -672,6 +680,7 @@ mod tests {
             &LocalPeer::new(
                 local_peer_id.as_str(),
                 local_kp.peer_entity().unwrap().content_hash,
+                crate::Issuance::Records(&|_| true),
             ),
         );
         assert!(result.is_ok(), "verify_request failed: {:?}", result.err());
@@ -700,6 +709,7 @@ mod tests {
                 &LocalPeer::new(
                     local_peer_id.as_str(),
                     local_kp.peer_entity().unwrap().content_hash,
+                    crate::Issuance::Records(&|_| true),
                 ),
             )
             .unwrap();
@@ -713,6 +723,7 @@ mod tests {
                 &LocalPeer::new(
                     local_peer_id.as_str(),
                     local_kp.peer_entity().unwrap().content_hash,
+                    crate::Issuance::Records(&|_| true),
                 ),
             )
             .unwrap();
@@ -740,6 +751,7 @@ mod tests {
             &LocalPeer::new(
                 local_peer_id.as_str(),
                 local_kp.peer_entity().unwrap().content_hash,
+                crate::Issuance::Records(&|_| true)
             ),
         )
         .is_err());
@@ -810,6 +822,7 @@ mod tests {
             &LocalPeer::new(
                 local_peer_id.as_str(),
                 local_kp.peer_entity().unwrap().content_hash,
+                crate::Issuance::Records(&|_| true),
             ),
         )
         .unwrap_err();
@@ -1050,7 +1063,7 @@ mod tests {
         // Hand-build Go's shape: ECF map {result: null, status: 202,
         // request_id} in canonical key order (result < status by lex,
         // request_id last by encoded-key length — same order as
-        // build_execute_response_full).
+        // build_execute_response_with_included).
         let mut data = Vec::new();
         data.push(0xA3); // map(3)
         entity_ecf::encode_cbor_text(&mut data, "result");
@@ -1193,78 +1206,36 @@ mod tests {
         );
     }
 
-    /// Absent durability marker → response shape is byte-identical to before
-    /// (durability-unaware consumers unaffected; EXTENSION-DURABILITY §5).
+    /// EXTENSION-DURABILITY is retired: a response member named `durability`
+    /// (as a peer still implementing it would send) is an UNKNOWN member and
+    /// is ignored by the parse (ADR-0002 MUST-ignore) — the response reads
+    /// exactly as it would without it.
     #[test]
-    fn test_response_without_durability_unchanged() {
-        let result =
-            Entity::new("test/result", entity_ecf::to_ecf(&entity_ecf::text("x"))).unwrap();
-        let plain = build_execute_response("r", 200, result.clone()).unwrap();
-        let full_none =
-            build_execute_response_full("r", 200, result, std::collections::HashMap::new(), None)
-                .unwrap();
-        assert_eq!(
-            entity_wire::encode_envelope(&plain),
-            entity_wire::encode_envelope(&full_none),
-            "None durability must not alter the wire bytes"
-        );
-        assert!(parse_execute_response(&plain).unwrap().durability.is_none());
-    }
-
-    /// EXTENSION-DURABILITY §5 — the durability verdict is a bare CBOR map of
-    /// the field set (NOT a `{type, data, content_hash}` entity wrapper).
-    /// The cross-impl validator decodes it as a flat struct; wrapping it
-    /// hides the fields from durability-aware consumers (Rust v7.47 / pre-
-    /// extraction bug, now part of EXTENSION-DURABILITY's pinned shape).
-    #[test]
-    fn test_durability_field_wire_roundtrip() {
-        let dur_cbor = entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![
-            (
-                entity_ecf::text("requested"),
-                entity_ecf::text("replicated"),
-            ),
-            (entity_ecf::text("applied"), entity_ecf::text("none")),
-            (entity_ecf::text("committed"), entity_ecf::text("stored")),
-        ]));
+    fn a_response_durability_member_is_unknown_and_ignored() {
         let result = Entity::new("primitive/null", vec![0xf6]).unwrap();
+        let result_encoded = entity_wire::encode_entity(&result);
+        // ECF order: result, status (7 bytes each), then durability <
+        // request_id (11 bytes each, lexicographic).
+        let mut data = vec![0xA4];
+        entity_ecf::encode_cbor_text(&mut data, "result");
+        data.extend_from_slice(&result_encoded);
+        entity_ecf::encode_cbor_text(&mut data, "status");
+        entity_ecf::encode_cbor_uint(&mut data, 202);
+        entity_ecf::encode_cbor_text(&mut data, "durability");
+        data.extend_from_slice(&entity_ecf::to_ecf(&entity_ecf::Value::Map(vec![(
+            entity_ecf::text("applied"),
+            entity_ecf::text("stored"),
+        )])));
+        entity_ecf::encode_cbor_text(&mut data, "request_id");
+        entity_ecf::encode_cbor_text(&mut data, "req-dur");
+        let root = Entity::new(entity_types::TYPE_EXECUTE_RESPONSE, data).unwrap();
+        let mut envelope = entity_entity::Envelope::new(root);
+        envelope.include(result.clone());
 
-        let envelope = build_execute_response_full(
-            "req-dur",
-            202,
-            result,
-            std::collections::HashMap::new(),
-            Some(dur_cbor),
-        )
-        .unwrap();
-
-        let bytes = entity_wire::encode_envelope(&envelope);
-        let _value: ciborium::Value = ciborium::from_reader(bytes.as_slice())
-            .expect("encoded envelope must be well-formed CBOR");
-
-        let round_tripped = entity_wire::decode_envelope(&bytes).unwrap();
-        let parsed = parse_execute_response(&round_tripped).unwrap();
+        let parsed = parse_execute_response(&envelope).expect("an unknown member is ignored");
         assert_eq!(parsed.request_id, "req-dur");
         assert_eq!(parsed.status, 202);
-
-        let dur = parsed.durability.expect("durability field must be present");
-        let m = dur.as_map().expect("durability MUST be a bare CBOR map");
-        let field = |name: &str| {
-            m.iter()
-                .find(|(k, _)| k.as_text() == Some(name))
-                .and_then(|(_, v)| v.as_text())
-                .map(|s| s.to_string())
-        };
-        assert_eq!(field("requested").as_deref(), Some("replicated"));
-        assert_eq!(field("applied").as_deref(), Some("none"));
-        assert_eq!(field("committed").as_deref(), Some("stored"));
-        // Defense against re-wrapping regression — a wrapper would expose
-        // {type, data, content_hash} as the outer map keys.
-        for k in m.iter().map(|(k, _)| k.as_text()) {
-            assert!(
-                !matches!(k, Some("type") | Some("data") | Some("content_hash")),
-                "wire shape MUST be the bare struct, never an entity wrapper"
-            );
-        }
+        assert_eq!(parsed.result, result);
     }
 
     // -------------------------------------------------------------------
@@ -2191,6 +2162,7 @@ mod tests {
             &LocalPeer::new(
                 local_peer_id.as_str(),
                 local_kp.peer_entity().unwrap().content_hash,
+                crate::Issuance::Records(&|_| true),
             ),
         )
         .unwrap_err();
@@ -2217,6 +2189,7 @@ mod tests {
             &LocalPeer::new(
                 local_peer_id.as_str(),
                 local_kp.peer_entity().unwrap().content_hash,
+                crate::Issuance::Records(&|_| true),
             ),
         )
         .unwrap_err();
@@ -2250,6 +2223,7 @@ mod tests {
             &LocalPeer::new(
                 local_peer_id.as_str(),
                 local_kp.peer_entity().unwrap().content_hash,
+                crate::Issuance::Records(&|_| true),
             ),
         )
         .unwrap_err();
@@ -2363,6 +2337,7 @@ mod tests {
             &LocalPeer::new(
                 local_peer_id.as_str(),
                 local_kp.peer_entity().unwrap().content_hash,
+                crate::Issuance::Records(&|_| true),
             ),
         )
         .unwrap_err();
@@ -2386,6 +2361,7 @@ mod tests {
                 &LocalPeer::new(
                     local_peer_id.as_str(),
                     local_kp.peer_entity().unwrap().content_hash,
+                    crate::Issuance::Records(&|_| true)
                 ),
             )
             .is_ok(),
@@ -2422,6 +2398,7 @@ mod tests {
         let ctx = VerifyContext::new(LocalPeer::new(
             local_peer_id.as_str(),
             local_kp.peer_entity().unwrap().content_hash,
+            crate::Issuance::Records(&|_| true),
         ));
 
         // Control: no marker ⇒ admitted.

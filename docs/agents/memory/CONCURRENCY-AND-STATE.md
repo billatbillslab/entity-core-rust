@@ -260,3 +260,52 @@ binds.
 **Enforcement:** `a_pending_generation_survives_another_writes_settle` (red with the pending
 filter off), `a_refused_bind_settles_as_an_exit`. **Grep:** `.bound()` straight after a
 `location_index.set(` — use `settle`.
+
+## A Phase-1 hook runs at WRITE time, so what it hands out leaves before the commit (2026-11-17, K-47)
+
+**Symptom:** on the IndexedDB store, a subscriber or the app hears of a write, and then the write's
+commit fails (`507`/`500`) and the write is gone.
+
+**Mechanism.** A `SyncTreeHook` runs synchronously inside the `put`, inside the writer's write
+scope, **before** that scope commits. Anything it does there that reaches another task is output
+ahead of the commit: the subscription notifier queued `DeliveryWork` for its delivery worker (and
+fired its emit hooks), and `BindingObserver` called the app's binding callbacks (the worker
+bridge, SDK inspect sinks) — while the Phase-2 broadcast beside them already went through
+`scope::after_commit`. A memory or SQLite store hides it: nothing is enlisted, so a hook's output
+and the commit are the same instant.
+**The rule:** a hook may change state and write; **a hook that hands anything to another task, a
+channel, a callback or the network does it inside `entity_store::scope::after_commit`**, which runs
+it on commit and never on failure (and at once where nothing is deferred).
+**Enforcement:** `a_notification_leaves_only_once_its_write_is_kept_and_never_if_the_commit_fails`
+(subscription), `a_binding_observer_hears_of_a_write_only_once_it_is_kept` (peer) — each red with
+its `after_commit` removed. **Sweep:** `grep -rn "impl.*SyncTreeHook for"` and read every
+`on_tree_change` for a `.send(`, a spawn or a callback call. ⚠ A hook's **in-memory** state
+(attestation's index, retention's release, the engines' caches) is not rolled back by a failed
+commit either; it does not leave the peer, but it can drift from the store.
+
+## A wait on a SHARED sequence ties every caller to the slowest write in it (2026-11-17, K-49)
+
+**Symptom:** on the IndexedDB store, one write the disk refuses (an L0 write over quota) and
+**every** dispatch answers `507` until it clears, though their own writes would have fit.
+
+**Mechanism.** Three couplings, each added as a guard. A scope's commit was refused at once
+while the queue's retry was backed off. The retry merged the stuck write back into one
+transaction with every waiting scope. And each commit then awaited
+`durable_through(seq at commit)`, so it needed **the whole queue** before it, to cover the one case
+(W-B2) where a scope wrote nothing because the peer's wrapper found the body already held.
+`seq` is a single counter and `flushed_seq` moves only when a whole batch lands. So waiting on a
+sequence number means waiting on every writer that came before you.
+**The rule:** a commit waits for **what it relied on**, recorded where the reliance happens.
+Here that is `Pending::relies_on`, set by `has()` (the wrapper's duplicate probe) and by a
+binding set to the value already there. A merged batch that fails is retried **without the
+queue**, then one scope at a time (`commit_scopes`). A scope that commits ahead of the queue is
+the later write, so the queue's older records under its keys are dropped (`scopes_landed`).
+⚠ **`NotifyingContentStore::put` returns on `inner.has()` and never calls the store's `put` for a
+duplicate.** A rule a deferred store keys on its own `put` is invisible on the peer's road. The
+first K-49 build carried the body in `put`, and only the row that drove the real wrapper saw it.
+**Enforcement:** `scope_tests::{a_scope_commits_while_the_queues_retry_is_backed_off,
+a_merged_batch_that_fails_commits_its_scopes_again_alone,
+one_scopes_refusal_is_not_every_scope_in_its_batch,
+a_queued_write_does_not_land_over_a_scope_that_committed_ahead_of_it}`, and
+`tests::a_scoped_dedup_of_an_unflushed_body_is_not_kept_until_that_body_is`. Each was mutated
+red. **Grep:** `durable_through(` reached from a scoped road.

@@ -849,3 +849,17 @@ design sound. **The operator never granted `core/*`.**
 **Enforcement point:** review only, today — every commit is authored `Entity Dev`, so git cannot tell the seats apart.
 Candidate: a `Seat:` trailer on counterpart commits plus a gate refusing one under `core/*`. Analysis:
 `docs/status/FINDING-2026-11-17-b-the-store-contract-was-never-substrate-neutral-browser-rust-worked-around-it-in-core-and-we-signed-off.md`.
+
+## A falsifier that scores a COST as a correctness failure decides the wrong question (2026-11-17, K-45)
+
+**Symptom:** a design is about to be overturned by a measurement, and nobody can say what would actually break.
+
+**Mechanism.** K-45 asked which reads may stay synchronous. We wrote *"a large non-payload entity on a real profile
+moves us to (b)"*, so a census that found one read as a failed design. The criterion mixed a memory cost with a
+wrong answer. We then proposed a TYPE line in place of the size line, which is the same fragility, until the
+operator asked *why is the store deciding this at all?* **The design is the ordinary one:** a body read may wait,
+the index is in memory, and residency is the store's private cache (`PLAN-2026-11-17-c`).
+**The rule:** before writing a falsifier, say what it falsifies: correctness (a wrong answer), or a budget (memory,
+time). Only the first can overturn a design. **And no store answer may depend on an entity's size or type.**
+**Enforcement:** `ContentStore::get` is `#[deprecated]`, and each crate migrated off it carries
+`#![deny(deprecated)]` (PLAN-2026-11-17-c stage 1). It is deleted at stage 3.

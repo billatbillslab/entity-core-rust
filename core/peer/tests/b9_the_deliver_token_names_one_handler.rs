@@ -101,6 +101,15 @@ async fn the_host_admits_a_one_handler_token_at_a_deep_inbox_path() {
         None,
     )
     .unwrap();
+    // -K §5.1: a root the server signs carries the server's issuance record;
+    // the production mint site writes it, this hand mint must.
+    entity_handler::record_issuance(
+        &server_pid,
+        &dt.deliver_token,
+        shared.content_store.as_ref(),
+        shared.location_index.as_ref(),
+    )
+    .unwrap();
     let mut included = link.auth_included.clone();
     for e in [&dt.deliver_token_sig, &dt.local_identity] {
         included.insert(e.content_hash, e.clone());

@@ -423,7 +423,7 @@ async fn keepalive_loop(ctx: KeepaliveCtx) {
         }
 
         sequence += 1;
-        if ping(&ctx, &endpoint, sequence, cfg.timeout_ms).await {
+        if ping_scoped(&ctx, &endpoint, sequence, cfg.timeout_ms).await {
             missed = 0;
             // Read the stamp our own ping just left, so the next tick can tell
             // it apart from somebody else's traffic.
@@ -638,6 +638,21 @@ fn escalate_unbound_suspect(ctx: &KeepaliveCtx) -> bool {
 /// unauthenticated form as the measured one (`entity-core-go`'s
 /// `pingServedOnceEstablished` control pings unauthenticated, and 0.8.2.6 is why
 /// we serve it).
+/// ⛔ **One ping, in its own write scope** (K-48). A ping writes nothing and
+/// depends on no write, so its frame waits for nothing. Unscoped, the frame's
+/// `commit_now` waited for every write any road took outside a scope, and one
+/// such write refused for quota failed every ping: a full disk demoted every
+/// peer it was connected to.
+async fn ping_scoped(
+    ctx: &KeepaliveCtx,
+    endpoint: &Arc<dyn RemoteEndpoint>,
+    sequence: u64,
+    timeout_ms: u64,
+) -> bool {
+    let (pinged, kept) = entity_store::scope::run(ping(ctx, endpoint, sequence, timeout_ms)).await;
+    pinged && kept.is_ok()
+}
+
 async fn ping(
     ctx: &KeepaliveCtx,
     endpoint: &Arc<dyn RemoteEndpoint>,
@@ -825,5 +840,103 @@ mod tests {
             !should_suppress_ping(1_000, 500, 5_000, INTERVAL),
             "activity older than one interval does not suppress"
         );
+    }
+
+    /// A deferred store whose unscoped writes cannot be kept: what a write
+    /// refused for quota, behind its back-off, looks like to `commit_now`.
+    struct StuckQueue;
+
+    impl entity_store::scope::Deferred for StuckQueue {
+        fn commit(&self, _: entity_store::scope::ScopeId) -> entity_store::scope::CommitFuture {
+            Box::pin(std::future::ready(Ok(())))
+        }
+        fn discard(&self, _: entity_store::scope::ScopeId) {}
+        fn checkpoint(&self) -> entity_store::scope::CommitFuture {
+            Box::pin(std::future::ready(Err(entity_store::StoreError::Full(
+                "storage_full: a test's stuck queue".into(),
+            ))))
+        }
+    }
+
+    /// Records whether a frame got past `commit_now`, as every real
+    /// endpoint's `dispatch_raw` calls it first.
+    struct WireProbe {
+        reached: std::sync::atomic::AtomicBool,
+        capability: entity_entity::Entity,
+        included: std::collections::HashMap<Hash, entity_entity::Entity>,
+    }
+
+    impl RemoteEndpoint for WireProbe {
+        fn remote_peer_id(&self) -> &str {
+            "probe"
+        }
+        fn remote_identity_hash(&self) -> Hash {
+            Hash::zero()
+        }
+        fn capability(&self) -> &entity_entity::Entity {
+            &self.capability
+        }
+        fn auth_included(&self) -> &std::collections::HashMap<Hash, entity_entity::Entity> {
+            &self.included
+        }
+        fn next_request_id(&self) -> String {
+            "req-probe".into()
+        }
+        fn transport_type(&self) -> &'static str {
+            "probe"
+        }
+        fn dispatch_raw<'a>(
+            &'a self,
+            _request_id: String,
+            _frame: Vec<u8>,
+        ) -> crate::remote::DispatchFuture<'a> {
+            Box::pin(async move {
+                entity_store::scope::commit_now().await?;
+                self.reached
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                Err(crate::PeerError::ConnectionError(
+                    "the probe has no wire".into(),
+                ))
+            })
+        }
+    }
+
+    /// ⛔ K-48: a write some other road took outside a scope, stuck on quota,
+    /// must not stop a ping leaving. The ping writes nothing, so in its own
+    /// scope it waits for nothing; unscoped (the mutation) it never reaches
+    /// the wire, and liveness demotes the peer.
+    #[tokio::test]
+    async fn a_stuck_unscoped_write_does_not_stop_a_ping_leaving() {
+        let stuck: Arc<dyn entity_store::scope::Deferred> = Arc::new(StuckQueue);
+        entity_store::scope::register(&stuck);
+        let probe = Arc::new(WireProbe {
+            reached: std::sync::atomic::AtomicBool::new(false),
+            capability: entity_entity::Entity::new("test/cap", b"\xa0".to_vec()).unwrap(),
+            included: Default::default(),
+        });
+        let endpoint: Arc<dyn RemoteEndpoint> = probe.clone();
+        let ctx = KeepaliveCtx {
+            pool: Weak::new(),
+            endpoint: Arc::downgrade(&endpoint),
+            content_store: Arc::new(entity_store::MemoryContentStore::new()),
+            location_index: Arc::new(entity_store::MemoryLocationIndex::new()),
+            local_peer_id: "local".into(),
+            peer_id: "probe".into(),
+            remote_identity_hash: Hash::zero(),
+            role: Role::Dialed,
+            cfg: KeepaliveConfig::default(),
+        };
+        // The instrument moves: the same frame, unscoped, is held back.
+        assert!(!ping(&ctx, &endpoint, 1, 1_000).await);
+        assert!(
+            !probe.reached.load(std::sync::atomic::Ordering::Relaxed),
+            "unscoped, the frame waits on the stuck queue"
+        );
+        ping_scoped(&ctx, &endpoint, 2, 1_000).await;
+        assert!(
+            probe.reached.load(std::sync::atomic::Ordering::Relaxed),
+            "a ping depends on no write, so it leaves"
+        );
+        drop(stuck);
     }
 }

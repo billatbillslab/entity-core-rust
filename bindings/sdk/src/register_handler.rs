@@ -172,7 +172,28 @@ impl RegisteredHandler {
             // ⛔ Its signature stays bound at `system/signature/{grant}`: only
             // `keep` writes or unbinds a signature pointer, and it has no unbind
             // yet (`B-153`; entity-browser-rust's tracker, `K-39`).
-            self.location_index.remove(gp);
+            if let Some(grant) = self.location_index.remove(gp) {
+                // -K §5.1: the grant is no longer installed, so its issuance
+                // record goes with it (dropping a record is not revocation).
+                // ⚠ **A record names a TOKEN, not an installation**: two grants
+                // with equal fields minted in one millisecond are one entity
+                // (an empty-scope grant is the common case), so the record is
+                // dropped only once no other grant path still binds it.
+                if let Some(pid) = gp.strip_prefix('/').and_then(|r| r.split('/').next()) {
+                    let still_installed = self
+                        .location_index
+                        .list(&format!("/{pid}/system/capability/grants/"))
+                        .iter()
+                        .any(|e| e.hash == grant);
+                    if !still_installed {
+                        entity_handler::drop_issuance_record(
+                            pid,
+                            &grant,
+                            self.location_index.as_ref(),
+                        );
+                    }
+                }
+            }
         }
         self.location_index.remove(&self.pattern);
         self.location_index.remove(&self.interface_path);
@@ -505,9 +526,17 @@ fn write_handler_grant(
     };
 
     let cap_entity = cap_token.to_entity().map_err(|e| e.to_string())?;
-    let cap_hash = content_store
-        .put(cap_entity.clone())
-        .map_err(|e| e.to_string())?;
+    // ⛔ -K §5.1: a handler grant is a root this peer signs and a handler can
+    // present (a continuation's `dispatch_capability`), so it is recorded —
+    // the same rule as the core's `create_handler_grant`.
+    entity_handler::record_issuance(
+        keypair.peer_id().as_str(),
+        &cap_entity,
+        content_store.as_ref(),
+        location_index.as_ref(),
+    )
+    .map_err(|e| e.to_string())?;
+    let cap_hash = cap_entity.content_hash;
 
     // Sign the token (same shape as bootstrap handler grants).
     let sig_bytes = keypair.sign(&cap_entity.content_hash.to_bytes());

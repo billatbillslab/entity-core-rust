@@ -83,13 +83,6 @@ impl SyncTreeHook for RoleExclusionSweepHook {
             Some(h) => h,
             None => return Ok(()),
         };
-        let entity = match self.content_store.get(&new_hash) {
-            Some(e) => e,
-            None => return Ok(()),
-        };
-        if entity.entity_type != TYPE_ROLE_EXCLUSION {
-            return Ok(());
-        }
         // Decompose the path to recover (context, excluded_peer). We use
         // the path-parser rather than the entity's `peer_id` field so the
         // sweep target is the location-keyed peer, not whatever the
@@ -98,6 +91,22 @@ impl SyncTreeHook for RoleExclusionSweepHook {
             Some(p) => p,
             None => return Ok(()),
         };
+        // ⛔ **K-46: an exclusion this peer holds and cannot read is not *no
+        // exclusion*** (arch `-17-f` §3; -K K8). This read was `get`, and on a
+        // store that keeps a body over 64 KiB off the heap a large exclusion
+        // read `None`, returned `Ok`, and revoked nothing — the hook reporting
+        // success. The type is a header question; a header this store cannot
+        // answer for a hash it just bound is a store failure, so a halt.
+        match self.content_store.header(&new_hash) {
+            Some(h) if h.entity_type == TYPE_ROLE_EXCLUSION => {}
+            Some(_) => return Ok(()),
+            None => {
+                return Err(storage_halt(format!(
+                    "the exclusion at {} is bound and its header could not be read",
+                    event.path
+                )))
+            }
+        }
         // ⛔ **N1: a MARKER per swept cap, then the unbind** — through the
         // handler's own sweep, so the two roads cannot drift again.
         crate::helpers::sweep_role_derived_tokens(
@@ -107,7 +116,12 @@ impl SyncTreeHook for RoleExclusionSweepHook {
             self.identity_hash,
             &parsed.context,
             &parsed.peer_id,
-        );
+        )
+        .map_err(|token| {
+            storage_halt(format!(
+                "the revocation marker for {token} did not land; it stays bound and live"
+            ))
+        })?;
         Ok(())
     }
 
@@ -117,6 +131,18 @@ impl SyncTreeHook for RoleExclusionSweepHook {
 
     fn handler_pattern(&self) -> &str {
         &self.qualified_pattern
+    }
+}
+
+/// A store failure inside the sweep: an ERRORED halt, so the write that
+/// fired it answers `207` naming this consumer (§2.7A), never `Ok`.
+fn storage_halt(error_message: String) -> CascadeHalt {
+    CascadeHalt {
+        consumer_name: "role/exclusion-sweep".to_string(),
+        error_code: entity_handler::STATUS_INTERNAL_ERROR,
+        wire_code: "storage_error".to_string(),
+        error_message,
+        is_error: true,
     }
 }
 
@@ -291,6 +317,104 @@ mod tests {
             .is_empty(),
             "and the paths are unbound, as bookkeeping"
         );
+    }
+
+    /// ⛔ **K-46, the size road: an exclusion whose body a store keeps off the
+    /// heap still sweeps, with a marker.** The hook read the body with `get`,
+    /// which is `None` for a cold body, and returned `Ok` having revoked
+    /// nothing. `ColdBodiesStore` answers `get` with `None` past 64 KiB, as the
+    /// browser stores do.
+    #[test]
+    fn a_large_exclusion_still_sweeps_and_marks() {
+        let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let cs: Arc<dyn ContentStore> = cold.clone();
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let pid = "peer42".to_string();
+        let hook = RoleExclusionSweepHook::new(
+            cs.clone(),
+            li.clone(),
+            pid.clone(),
+            Hash::compute("system/peer", b"this-peer"),
+        );
+        let tok = plant_role_derived_token(&cs, &li, &pid, "ctx", "dave", "tok");
+        let exclusion = RoleExclusionData {
+            excluded_by: Hash::zero(),
+            excluded_at: 1,
+            reason: Some("x".repeat(entity_store::LARGE_BODY_BYTES + 1)),
+        };
+        let exclusion_hash = cs.put(exclusion.to_entity().unwrap()).unwrap();
+        assert!(
+            cs.get(&exclusion_hash).is_none(),
+            "fixture: the body is cold"
+        );
+        let event = TreeChangeEvent {
+            path: format!("/{}/{}", pid, path_role_exclusion("ctx", "dave")),
+            hash: exclusion_hash,
+            previous_hash: None,
+            new_hash: Some(exclusion_hash),
+            change_type: ChangeType::Created,
+            context: None,
+        };
+        hook.on_tree_change(&event, &mut ExecutionContext::default())
+            .expect("a large exclusion is an exclusion");
+        assert!(
+            li.get(&entity_hash::revocation_marker_path(&pid, &tok))
+                .is_some(),
+            "the large exclusion revoked its peer's token"
+        );
+    }
+
+    /// ⛔ **K-46, the error road: a marker the store refuses is a HALT, and the
+    /// token stays bound.** The sweep ignored the refused marker and unbound
+    /// anyway — an unbind that revokes nothing (S-7), reported as success.
+    #[test]
+    fn a_refused_marker_halts_with_storage_error_and_leaves_the_token_bound() {
+        let cold = Arc::new(entity_store::testing::ColdBodiesStore::new());
+        let cs: Arc<dyn ContentStore> = cold.clone();
+        let li: Arc<dyn LocationIndex> = Arc::new(MemoryLocationIndex::new());
+        let pid = "peer42".to_string();
+        let hook = RoleExclusionSweepHook::new(
+            cs.clone(),
+            li.clone(),
+            pid.clone(),
+            Hash::compute("system/peer", b"this-peer"),
+        );
+        let tok = plant_role_derived_token(&cs, &li, &pid, "ctx", "dave", "tok");
+        let exclusion = RoleExclusionData {
+            excluded_by: Hash::zero(),
+            excluded_at: 1,
+            reason: None,
+        };
+        let exclusion_hash = cs.put(exclusion.to_entity().unwrap()).unwrap();
+        cold.set_full(true);
+        let event = TreeChangeEvent {
+            path: format!("/{}/{}", pid, path_role_exclusion("ctx", "dave")),
+            hash: exclusion_hash,
+            previous_hash: None,
+            new_hash: Some(exclusion_hash),
+            change_type: ChangeType::Created,
+            context: None,
+        };
+        let halt = hook
+            .on_tree_change(&event, &mut ExecutionContext::default())
+            .expect_err("a refused marker is not a sweep that succeeded");
+        assert_eq!(
+            (halt.error_code, halt.wire_code.as_str(), halt.is_error),
+            (500, "storage_error", true)
+        );
+        assert_eq!(
+            li.list(&format!(
+                "/{}/{}",
+                pid,
+                prefix_role_derived_peer("ctx", "dave")
+            ))
+            .len(),
+            1,
+            "the token stays bound, where the next sweep finds it"
+        );
+        assert!(li
+            .get(&entity_hash::revocation_marker_path(&pid, &tok))
+            .is_none());
     }
 
     #[test]

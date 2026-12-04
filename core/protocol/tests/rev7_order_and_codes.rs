@@ -161,7 +161,11 @@ fn an_expired_capability_passes_the_chain_step_and_fails_only_at_the_pending_val
     let token = root(&local, &holder, 0, Some(now - 10_000_000), None);
     let (env, _) = envelope_for(&local, &holder, &token);
 
-    let frame = LocalPeer::new(&local.peer_id, local.hash);
+    let frame = LocalPeer::new(
+        &local.peer_id,
+        local.hash,
+        entity_protocol::Issuance::Records(&|_| true),
+    );
     let ctx = entity_protocol::VerifyContext::new(frame);
 
     let (_verified, pending) = entity_protocol::verify_request_staged(&env, &ctx).expect(
@@ -187,7 +191,11 @@ fn a_valid_capability_has_a_clean_pending_verdict() {
     let token = root(&local, &holder, now, Some(now + 10_000_000), None);
     let (env, _) = envelope_for(&local, &holder, &token);
 
-    let frame = LocalPeer::new(&local.peer_id, local.hash);
+    let frame = LocalPeer::new(
+        &local.peer_id,
+        local.hash,
+        entity_protocol::Issuance::Records(&|_| true),
+    );
     let ctx = entity_protocol::VerifyContext::new(frame);
     let (_v, pending) = entity_protocol::verify_request_staged(&env, &ctx).expect("chain ok");
     assert!(
@@ -214,7 +222,11 @@ fn an_empty_interval_is_capability_expired_not_denied() {
     let token = root(&local, &holder, now, Some(now + 1_000), Some(now + 1_000));
     let (env, _) = envelope_for(&local, &holder, &token);
 
-    let frame = LocalPeer::new(&local.peer_id, local.hash);
+    let frame = LocalPeer::new(
+        &local.peer_id,
+        local.hash,
+        entity_protocol::Issuance::Records(&|_| true),
+    );
     let ctx = entity_protocol::VerifyContext::new(frame);
     let (_v, pending) = entity_protocol::verify_request_staged(&env, &ctx).expect("chain ok");
 
@@ -259,7 +271,11 @@ fn a_future_dated_link_whose_not_before_is_in_the_past_is_not_yet_valid() {
     );
     let (env, _) = envelope_for(&local, &holder, &token);
 
-    let frame = LocalPeer::new(&local.peer_id, local.hash);
+    let frame = LocalPeer::new(
+        &local.peer_id,
+        local.hash,
+        entity_protocol::Issuance::Records(&|_| true),
+    );
     let ctx = entity_protocol::VerifyContext::new(frame);
 
     // The future-dating refusal is STRUCTURAL (it is about who chose the clock,
@@ -332,7 +348,11 @@ fn a_multi_granter_audience_is_a_hash_compared_against_the_local_identity() {
     entity_protocol::verify_capability_chain(
         &h,
         &included,
-        &LocalPeer::new(&alice.peer_id, alice.hash),
+        &LocalPeer::new(
+            &alice.peer_id,
+            alice.hash,
+            entity_protocol::Issuance::Records(&|_| true),
+        ),
     )
     .expect(
         "control: the root IS valid at its audience, and a seat that fails this is \
@@ -345,7 +365,11 @@ fn a_multi_granter_audience_is_a_hash_compared_against_the_local_identity() {
     let err = entity_protocol::verify_capability_chain(
         &h,
         &included,
-        &LocalPeer::new(&bob.peer_id, bob.hash),
+        &LocalPeer::new(
+            &bob.peer_id,
+            bob.hash,
+            entity_protocol::Issuance::Records(&|_| true),
+        ),
     )
     .expect_err("a K-of-N root names ONE audience; at any other peer it is not a root");
     assert_eq!(err.wire_status_code(), 403);
@@ -363,7 +387,11 @@ fn a_multi_granter_audience_is_a_hash_compared_against_the_local_identity() {
     let err = entity_protocol::verify_capability_chain(
         &h2,
         &included2,
-        &LocalPeer::new(&outsider.peer_id, outsider.hash),
+        &LocalPeer::new(
+            &outsider.peer_id,
+            outsider.hash,
+            entity_protocol::Issuance::Records(&|_| true),
+        ),
     )
     .expect_err("`audience` MUST be a member of `signers` (§3.6)");
     assert_eq!(err.wire_status_code(), 403);

@@ -30,24 +30,6 @@ pub fn build_execute_response_with_included(
     result_entity: Entity,
     extra_included: HashMap<Hash, Entity>,
 ) -> Result<Envelope, ProtocolError> {
-    build_execute_response_full(request_id, status, result_entity, extra_included, None)
-}
-
-/// Build an EXECUTE_RESPONSE envelope carrying the durability verdict field
-/// (EXTENSION-DURABILITY §5). `durability_cbor`, when `Some`, is the CBOR-
-/// encoded value of the durability field — a bare map of
-/// `{requested, applied, committed?, max_available?, reason?}`, NOT a
-/// `{type, data, content_hash}` entity wrapper. That wire convention
-/// matches the other typed-struct fields (`deliver_to` / `bounds`) and is
-/// what the cross-impl validator decodes. When `None`, the response is
-/// shaped exactly as before (durability-unaware consumers are unaffected).
-pub fn build_execute_response_full(
-    request_id: &str,
-    status: u32,
-    result_entity: Entity,
-    extra_included: HashMap<Hash, Entity>,
-    durability_cbor: Option<Vec<u8>>,
-) -> Result<Envelope, ProtocolError> {
     // Encode the result entity as an inline CBOR map for the result field.
     let result_encoded = entity_wire::encode_entity(&result_entity);
 
@@ -56,14 +38,8 @@ pub fn build_execute_response_full(
     // encoded key bytes):
     //   "result"     (6 chars) -> 7 encoded bytes
     //   "status"     (6 chars) -> 7 encoded bytes   ("result" < "status" lex)
-    //   "durability" (10 chars) -> 11 encoded bytes
-    //   "request_id" (10 chars) -> 11 encoded bytes ("durability" < "request_id")
-    let mut data = Vec::new();
-    if durability_cbor.is_some() {
-        data.push(0xA4); // map(4)
-    } else {
-        data.push(0xA3); // map(3)
-    }
+    //   "request_id" (10 chars) -> 11 encoded bytes
+    let mut data = vec![0xA3]; // map(3)
 
     // "result" — inline entity map
     entity_ecf::encode_cbor_text(&mut data, "result");
@@ -72,12 +48,6 @@ pub fn build_execute_response_full(
     // "status" — integer
     entity_ecf::encode_cbor_text(&mut data, "status");
     entity_ecf::encode_cbor_uint(&mut data, status as u64);
-
-    // "durability" — bare CBOR map (NOT entity-wrapped), EXTENSION-DURABILITY §5
-    if let Some(dur_bytes) = &durability_cbor {
-        entity_ecf::encode_cbor_text(&mut data, "durability");
-        data.extend_from_slice(dur_bytes);
-    }
 
     // "request_id" — text
     entity_ecf::encode_cbor_text(&mut data, "request_id");
@@ -178,7 +148,6 @@ pub fn parse_execute_response(envelope: &Envelope) -> Result<ParsedResponse, Pro
 
     let mut request_id = None;
     let mut status = None;
-    let mut durability = None;
     let mut request = None;
 
     for (k, v) in map {
@@ -193,13 +162,6 @@ pub fn parse_execute_response(envelope: &Envelope) -> Result<ParsedResponse, Pro
             // `result` is handled OUTSIDE this loop, from the raw slice —
             // see below. An entity's `data` cannot come through a decoded
             // `Value` (§5.4).
-            // EXTENSION-DURABILITY §5 — optional durability verdict. Bare
-            // CBOR map of {requested, applied, committed?, max_available?,
-            // reason?} (NOT an entity wrapper, same convention as
-            // `deliver_to`/`bounds`).
-            Some("durability") => {
-                durability = Some(v.clone());
-            }
             _ => {}
         }
     }
@@ -212,7 +174,7 @@ pub fn parse_execute_response(envelope: &Envelope) -> Result<ParsedResponse, Pro
     // would not have authored came back **self-inconsistent**, and the defect
     // surfaced downstream as `hash_mismatch` *about the entity* rather than as
     // the byte rewrite it was. This is the read half of
-    // `build_execute_response_full`, which has always spliced with
+    // `build_execute_response_with_included`, which has always spliced with
     // `encode_entity`; the two were asymmetric and only the write half was
     // right. Measured by `core/peer`'s
     // `a_non_canonical_entity_survives_extract_then_merge_to_a_second_peer`.
@@ -248,7 +210,6 @@ pub fn parse_execute_response(envelope: &Envelope) -> Result<ParsedResponse, Pro
         request_id: request_id.ok_or(ProtocolError::MissingField("request_id"))?,
         status: status.ok_or(ProtocolError::MissingField("status"))?,
         result: result_entity.ok_or(ProtocolError::MissingField("result"))?,
-        durability,
         included,
         request,
         root_content_hash: envelope.root.content_hash,
@@ -290,11 +251,6 @@ pub struct ParsedResponse {
     pub request_id: String,
     pub status: u32,
     pub result: Entity,
-    /// The durability verdict (EXTENSION-DURABILITY §5), present only when the
-    /// request carried a durability marker. The value is the bare CBOR map
-    /// `{requested, applied, committed?, max_available?, reason?}` — the
-    /// same wire convention used for `deliver_to` and `bounds`.
-    pub durability: Option<ciborium::Value>,
     /// Envelope `included` entities. PROPOSAL-CROSS-IMPL-STANDARDIZATION-
     /// CATCHUP §2: preserved on remote dispatch so the consumer reading the
     /// result back sees what an external caller would have seen.
@@ -406,8 +362,7 @@ pub fn sign_response(
 ///
 /// ⚠ **The ECF key order is computed, not guessed**: keys sort by encoded-key
 /// byte length then lexicographically, which puts `request` (8 encoded bytes)
-/// after `result` and `status` (7 each) and before `durability` and
-/// `request_id` (11 each). Getting it wrong would produce non-canonical ECF
+/// after `result` and `status` (7 each) and before `request_id` (11). Getting it wrong would produce non-canonical ECF
 /// that every counterpart refuses at the decode boundary.
 fn reauthor_response_with_request(root: &Entity, request: Hash) -> Result<Entity, ProtocolError> {
     let value: ciborium::Value = ciborium::from_reader(root.data.as_slice())
@@ -427,15 +382,12 @@ fn reauthor_response_with_request(root: &Entity, request: Hash) -> Result<Entity
     }
     let request_id = request_id.ok_or(ProtocolError::MissingField("request_id"))?;
     let status = status.ok_or(ProtocolError::MissingField("status"))?;
-    // Raw slices: `result` is an entity and `durability` is a bare map, and
-    // neither survives a decode intact.
+    // Raw slice: `result` is an entity, and an entity does not survive a
+    // decode intact.
     let result_raw = entity_wire::cbor_map_field_raw(&root.data, "result")
         .ok_or(ProtocolError::MissingField("result"))?;
-    let durability_raw = entity_wire::cbor_map_field_raw(&root.data, "durability");
 
-    let mut data = Vec::new();
-    let n = 4 + usize::from(durability_raw.is_some());
-    data.push(0xA0 | (n as u8)); // map(n), n ≤ 5 so the header is one byte
+    let mut data = vec![0xA4]; // map(4)
 
     entity_ecf::encode_cbor_text(&mut data, "result");
     data.extend_from_slice(result_raw);
@@ -443,10 +395,6 @@ fn reauthor_response_with_request(root: &Entity, request: Hash) -> Result<Entity
     entity_ecf::encode_cbor_uint(&mut data, status);
     entity_ecf::encode_cbor_text(&mut data, "request");
     entity_ecf::encode_cbor_bstr(&mut data, &request.to_bytes());
-    if let Some(dur) = durability_raw {
-        entity_ecf::encode_cbor_text(&mut data, "durability");
-        data.extend_from_slice(dur);
-    }
     entity_ecf::encode_cbor_text(&mut data, "request_id");
     entity_ecf::encode_cbor_text(&mut data, &request_id);
 

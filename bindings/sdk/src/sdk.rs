@@ -924,110 +924,6 @@ pub enum SdkError {
         code: Option<String>,
         message: String,
     },
-    /// ⭐ The write was accepted and is **held and retried**, but it is not on
-    /// disk yet: the commit that held it failed, or a failed one's retry is
-    /// backed off (`DESIGN-2026-11-16-b` §1b). Never say *failed* for this —
-    /// say *not saved yet*, and await `idb_checkpoint()`
-    /// `.eventually_durable_through(seq)` to say *saved*.
-    #[error("not saved yet: {message} — the write is held and retried")]
-    NotYetSaved {
-        /// The store sequence that, once on disk, makes this write saved.
-        seq: u64,
-        /// What the write produced (a `put`'s content hash), when it has one.
-        hash: Option<Hash>,
-        message: String,
-    },
-}
-
-/// What a dispatched write waits for before it answers (`DESIGN-2026-11-16-b`
-/// §1b: **nothing is reported saved before it is on disk**). Taken when the
-/// call starts; [`after`](Self::after) waits, once the dispatch has answered,
-/// for the commit holding whatever it wrote. A dispatch that wrote nothing
-/// waits for nothing — sound because a write that changed nothing still
-/// moves the store's `seq` while it is not on disk (`write_behind`'s `touch`,
-/// §11 R1). Native stores commit inside the call: nothing to wait for.
-/// What [`DiskBarrier::scoped`] counted.
-#[cfg(target_arch = "wasm32")]
-pub(crate) struct Refused {
-    #[cfg(feature = "wasm-idb-persist")]
-    refusals: entity_store::idb::Refusals,
-}
-
-#[cfg(target_arch = "wasm32")]
-impl Refused {
-    pub(crate) fn count(&self) -> u64 {
-        #[cfg(feature = "wasm-idb-persist")]
-        return self.refusals.count();
-        #[cfg(not(feature = "wasm-idb-persist"))]
-        0
-    }
-}
-
-pub(crate) struct DiskBarrier {
-    #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
-    store: Option<entity_store::idb::IdbCheckpoint>,
-    #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
-    from: u64,
-}
-
-impl DiskBarrier {
-    /// Wait, before the dispatch, until the store has room for what it writes
-    /// (`WriteBehind::room`, gate 5) — at once unless a bound on unsaved bytes
-    /// is set and half-reached. `Err` is **507 `storage_full`**: the disk is
-    /// refusing and nothing was written. A remove is never held (it frees).
-    #[cfg_attr(
-        not(all(target_arch = "wasm32", feature = "wasm-idb-persist")),
-        allow(clippy::unused_async)
-    )]
-    pub(crate) async fn room(&self) -> Result<(), SdkError> {
-        #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
-        if let Some(store) = &self.store {
-            store.room().await.map_err(|e| SdkError::Internal {
-                status: 507,
-                code: Some("storage_full".into()),
-                message: e.to_string(),
-            })?;
-        }
-        Ok(())
-    }
-
-    /// `fut`, and the puts the store refused at the bound while IT was polled
-    /// — its own refusals, not a concurrent caller's (W-B3).
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn scoped<F: std::future::Future>(
-        fut: F,
-    ) -> (impl std::future::Future<Output = F::Output>, Refused) {
-        #[cfg(feature = "wasm-idb-persist")]
-        {
-            let (fut, refusals) = entity_store::idb::refusals_of(fut);
-            (fut, Refused { refusals })
-        }
-        #[cfg(not(feature = "wasm-idb-persist"))]
-        (fut, Refused {})
-    }
-
-    /// `Err(NotYetSaved)` when what this dispatch wrote is not on disk.
-    #[cfg_attr(
-        not(all(target_arch = "wasm32", feature = "wasm-idb-persist")),
-        allow(clippy::unused_async, unused_variables)
-    )]
-    pub(crate) async fn after(self, what: &str, hash: Option<Hash>) -> Result<(), SdkError> {
-        #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
-        if let Some(store) = self.store {
-            let to = store.seq();
-            if to > self.from {
-                return store
-                    .durable_through(to)
-                    .await
-                    .map_err(|e| SdkError::NotYetSaved {
-                        seq: to,
-                        hash,
-                        message: format!("{what}: {e}"),
-                    });
-            }
-        }
-        Ok(())
-    }
 }
 
 impl SdkError {
@@ -1122,7 +1018,6 @@ impl SdkError {
             SdkError::UnknownPeer(_) => status::NOT_FOUND,
             SdkError::TreeError(_) | SdkError::HandlerError(_) => status::INTERNAL,
             // Core §3.3: a storage failure is a 500 (`storage_error`).
-            SdkError::NotYetSaved { .. } => status::INTERNAL,
             SdkError::BadRequest { status, .. }
             | SdkError::Forbidden { status, .. }
             | SdkError::NotFound { status, .. }
@@ -1468,7 +1363,7 @@ impl PeerContextBuilder {
     ///
     /// Identity/destructive ops (create-peer, delete-peer, config commit)
     /// that cannot tolerate write-behind loss must await
-    /// [`PeerContext::idb_checkpoint`]`().checkpoint()` before acknowledging.
+    /// [`PeerContext::keep`] before acknowledging.
     #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
     pub fn idb(mut self, name: impl Into<String>) -> Self {
         self.idb_name = Some(name.into());
@@ -1905,15 +1800,25 @@ fn mint_owner_self_cap(
         )
     };
     let (token, cap_entity) = match previous.map(mint).transpose()? {
+        // -K §5.1: and never one whose issuance record this peer no longer
+        // holds — a tree that kept the cap and lost the record is the
+        // restart K5 makes honor nothing issued before it.
         Some((token, entity))
-            if Some(entity.content_hash) == stored && !revoked(&entity.content_hash) =>
+            if Some(entity.content_hash) == stored
+                && !revoked(&entity.content_hash)
+                && entity_handler::holds_issuance_record(
+                    &peer_id,
+                    &entity.content_hash,
+                    location_index,
+                ) =>
         {
             (token, entity)
         }
         _ => mint(now_ms)?,
     };
-    content_store
-        .put(cap_entity.clone())
+    // ⛔ -K §5.1: the owner self-cap is a root this peer signs and presents
+    // to itself as a standing principal, so it carries an issuance record.
+    entity_handler::record_issuance(&peer_id, &cap_entity, content_store, location_index)
         .map_err(|e| SdkError::PeerBuild(format!("persist owner self-cap: {}", e)))?;
     location_index.set(&cap_path, cap_entity.content_hash);
 
@@ -3177,30 +3082,36 @@ impl PeerContext {
         self.storage_kind
     }
 
-    /// The IndexedDB checkpoint handle, when this peer was built with
-    /// [`PeerContextBuilder::idb`]. `None` for every other backend
-    /// (memory / sqlite / opfs).
-    ///
-    /// Identity/destructive ops that cannot tolerate write-behind loss
-    /// (create-peer, delete-peer, config commit) `await` `checkpoint()`
-    /// on this handle before acknowledging, so durability does not depend
-    /// on the debounce timer. Incidental writes ride the write-behind
-    /// debounce and need not call it. See `core/store/src/idb.rs`.
+    /// The IndexedDB store's handle: its health (memory, cache, disk errors),
+    /// which the app's memory pane reads, **and still its save waits**
+    /// (`checkpoint`, `durable_through`, `eventually_durable_through`) for a
+    /// write taken outside a scope, which an app's L0 save marks use until L0
+    /// writes are scoped. A dispatched write needs none of them: it is kept
+    /// before it answers. Owed: a backend-neutral health surface that also
+    /// says whether an L0 write is on disk.
     #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
     pub fn idb_checkpoint(&self) -> Option<&entity_store::idb::IdbCheckpoint> {
         self.peer.idb_checkpoint()
     }
 
-    /// The barrier a dispatched write answers behind ([`DiskBarrier`]).
-    pub(crate) fn disk_barrier(&self) -> DiskBarrier {
-        #[cfg(all(target_arch = "wasm32", feature = "wasm-idb-persist"))]
-        {
-            let store = self.peer.idb_checkpoint().cloned();
-            let from = store.as_ref().map_or(0, |s| s.seq());
-            DiskBarrier { store, from }
-        }
-        #[cfg(not(all(target_arch = "wasm32", feature = "wasm-idb-persist")))]
-        DiskBarrier {}
+    /// ⭐ **Resolve once every write taken OUTSIDE a write scope is kept, by
+    /// every deferred store on this thread** — not only this peer's: on the
+    /// browser's one thread that is every peer the app opened, so one `keep`
+    /// covers a create-peer's roster write on the system peer and the new
+    /// peer's own store. The build's own writes, an L0 direct write. A
+    /// dispatched write needs none of this: it answers only once its scope
+    /// committed (`entity_store::scope`). What create-peer and delete-peer
+    /// await before acknowledging. Backend-neutral; a store that commits inline
+    /// is kept already, and this is `Ok` at once.
+    pub async fn keep(&self) -> Result<(), SdkError> {
+        entity_store::scope::commit_now().await.map_err(|e| {
+            let (status, code) = entity_handler::store_refusal(&e);
+            SdkError::Internal {
+                status,
+                code: Some(code.to_string()),
+                message: e.to_string(),
+            }
+        })
     }
 
     /// What this peer's OPFS store holds in memory and on disk: `Some` only for a
@@ -3312,10 +3223,15 @@ impl PeerContext {
         let cap_entity = token
             .to_entity()
             .map_err(|e| SdkError::HandlerError(format!("encode chain cap: {}", e)))?;
-        self.shared
-            .content_store
-            .put(cap_entity.clone())
-            .map_err(|e| SdkError::HandlerError(format!("persist chain cap: {}", e)))?;
+        // ⛔ -K §5.1: a chain capability is a root this peer signs and later
+        // presents to itself as a standing principal, so it is recorded.
+        entity_handler::record_issuance(
+            self.shared.peer_id.as_str(),
+            &cap_entity,
+            self.shared.content_store.as_ref(),
+            self.shared.location_index.as_ref(),
+        )
+        .map_err(|e| SdkError::HandlerError(format!("persist chain cap: {}", e)))?;
 
         // Sign the cap's content hash and persist the signature so
         // chain-walk validators (V7 §5.5) can resolve the sibling
@@ -3525,7 +3441,9 @@ impl PeerContext {
         }
     }
 
-    /// WASM variant — no `Send` bound required for `spawn_local`.
+    /// WASM variant — no `Send` bound required for `spawn_local`. The write
+    /// scope `make_execute_fn` runs it in commits before this resolves: a
+    /// success is kept, and a commit that failed is `507`/`500`.
     #[cfg(target_arch = "wasm32")]
     pub fn execute(
         &self,
@@ -3535,63 +3453,11 @@ impl PeerContext {
         opts: entity_handler::ExecuteOptions,
     ) -> impl std::future::Future<Output = Result<entity_handler::HandlerResult, SdkError>> + 'static
     {
-        self.execute_on_disk(handler, operation, params, opts, false)
-    }
-
-    /// [`execute`](Self::execute) for a caller that **tells the person about
-    /// the disk itself** (a mark on the store's `seq`, taken before it
-    /// dispatched): a success whose writes are applied but not yet on disk
-    /// answers `Ok` with the handler's result, rather than `NotYetSaved`
-    /// without it. The writes are held and the store retries them; nothing
-    /// is lost by going on. Without this, a multi-step flow stops at the first
-    /// step a struggling disk has not yet taken, and leaves the rest undone.
-    #[cfg(target_arch = "wasm32")]
-    pub fn execute_held(
-        &self,
-        handler: impl Into<String>,
-        operation: impl Into<String>,
-        params: Entity,
-        opts: entity_handler::ExecuteOptions,
-    ) -> impl std::future::Future<Output = Result<entity_handler::HandlerResult, SdkError>> + 'static
-    {
-        self.execute_on_disk(handler, operation, params, opts, true)
-    }
-
-    /// Native: nothing is ever held — the store commits inside the call.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn execute_held(
-        &self,
-        handler: impl Into<String>,
-        operation: impl Into<String>,
-        params: Entity,
-        opts: entity_handler::ExecuteOptions,
-    ) -> impl std::future::Future<Output = Result<entity_handler::HandlerResult, SdkError>>
-           + Send
-           + 'static {
-        self.execute(handler, operation, params, opts)
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn execute_on_disk(
-        &self,
-        handler: impl Into<String>,
-        operation: impl Into<String>,
-        params: Entity,
-        opts: entity_handler::ExecuteOptions,
-        hold: bool,
-    ) -> impl std::future::Future<Output = Result<entity_handler::HandlerResult, SdkError>> + 'static
-    {
         let shared = self.shared.clone();
         let owner_cap = self.owner_self_cap.clone();
         let handler = handler.into();
         let operation = operation.into();
-        let barrier = self.disk_barrier();
         async move {
-            // ⛔ Back-pressure, not a gate: `execute` cannot tell a read from a
-            // write, and a full disk must not fail every query (audit (h) low).
-            // The store refuses a put past the bound itself, before it changes
-            // anything, so a write still fails — and is then answered 507.
-            let full = barrier.room().await.err();
             let local_identity = shared.identity_hash;
             let execute_fn = entity_peer::connection::make_execute_fn(
                 shared,
@@ -3602,38 +3468,9 @@ impl PeerContext {
                 // The owner's own SDK handle — the peer acting as itself (D1).
                 entity_peer::connection::DispatchCeiling::PeerRoot,
             );
-            let what = format!("{handler}:{operation}");
-            let (dispatch, refused) =
-                DiskBarrier::scoped(execute_fn(handler, operation, params, opts));
-            let result = dispatch
+            execute_fn(handler, operation, params, opts)
                 .await
-                .map_err(|e| SdkError::HandlerError(e.to_string()))?;
-            // 507 for a dispatch whose OWN put the store refused at the bound
-            // (W-B3) — counted while this dispatch was polled, never across the
-            // await, where another caller's refusal was charged to it. A 2xx
-            // counts too: a handler that swallowed the refusal (`let _ = put`)
-            // did not save what it was asked to. Any other 500 — a quarantined
-            // read, a handler's own error — is answered as it is (audit (i)).
-            if refused.count() > 0 {
-                return Err(full.unwrap_or_else(|| SdkError::Internal {
-                    status: 507,
-                    code: Some("storage_full".into()),
-                    message: format!(
-                        "{what}: the store refused a write — too much is waiting for the disk"
-                    ),
-                }));
-            }
-            // A refusal is the answer as it stands; a success waits for the
-            // disk. ⚠ A read that overlapped another caller's write waits for
-            // that commit too, and while a failed one is backed off reports
-            // NotYetSaved — rare, and on the safe side (B-153).
-            if (200..300).contains(&result.status) {
-                match barrier.after(&what, None).await {
-                    Err(SdkError::NotYetSaved { .. }) if hold => {}
-                    other => other?,
-                }
-            }
-            Ok(result)
+                .map_err(|e| SdkError::HandlerError(e.to_string()))
         }
     }
 
@@ -3741,9 +3578,7 @@ impl PeerContext {
         let shared = self.shared.clone();
         let generation = self.generation.clone();
         let path: String = path.into();
-        let barrier = self.disk_barrier();
         async move {
-            barrier.room().await?;
             let opts = entity_handler::ExecuteOptions {
                 resource: Some(entity_capability::ResourceTarget {
                     targets: vec![path.clone()],
@@ -3766,9 +3601,6 @@ impl PeerContext {
                 Ok(result) if result.status == 200 => {
                     generation.fetch_add(1, Ordering::Relaxed);
                     let hash = parse_content_hash(&result.result)?;
-                    barrier
-                        .after(&format!("tree put: {path}"), Some(hash))
-                        .await?;
                     Ok(hash)
                 }
                 Ok(result) => Err(SdkError::from_handler_result(
@@ -3970,17 +3802,11 @@ impl PeerContext {
     ) -> impl std::future::Future<Output = Result<(), SdkError>> + Send + 'static {
         let path = path.into();
         let shared = self.shared.clone();
-        // A rollback writes the restored value: it answers once that is on disk,
-        // as `execute` does (`DESIGN-2026-11-16-b` §1b).
-        let barrier = self.disk_barrier();
         async move {
-            barrier.room().await?;
             let params = build_history_rollback_params(path, target_hash)?;
             let result = dispatch_execute(shared, "system/history", "rollback", params).await?;
             if result.status == 200 {
-                barrier
-                    .after("system/history:rollback", Some(target_hash))
-                    .await
+                Ok(())
             } else {
                 Err(
                     SdkError::from_handler_result(&result, "history rollback").unwrap_or_else(
@@ -4005,17 +3831,11 @@ impl PeerContext {
     ) -> impl std::future::Future<Output = Result<(), SdkError>> + 'static {
         let path = path.into();
         let shared = self.shared.clone();
-        // A rollback writes the restored value: it answers once that is on disk,
-        // as `execute` does (`DESIGN-2026-11-16-b` §1b).
-        let barrier = self.disk_barrier();
         async move {
-            barrier.room().await?;
             let params = build_history_rollback_params(path, target_hash)?;
             let result = dispatch_execute(shared, "system/history", "rollback", params).await?;
             if result.status == 200 {
-                barrier
-                    .after("system/history:rollback", Some(target_hash))
-                    .await
+                Ok(())
             } else {
                 Err(
                     SdkError::from_handler_result(&result, "history rollback").unwrap_or_else(
@@ -4041,9 +3861,7 @@ impl PeerContext {
         let shared = self.shared.clone();
         let generation = self.generation.clone();
         let path: String = path.into();
-        let barrier = self.disk_barrier();
         async move {
-            barrier.room().await?;
             let opts = entity_handler::ExecuteOptions {
                 resource: Some(entity_capability::ResourceTarget {
                     targets: vec![path.clone()],
@@ -4066,9 +3884,6 @@ impl PeerContext {
                 Ok(result) if result.status == 200 => {
                     generation.fetch_add(1, Ordering::Relaxed);
                     let hash = parse_content_hash(&result.result)?;
-                    barrier
-                        .after(&format!("tree put: {path}"), Some(hash))
-                        .await?;
                     Ok(hash)
                 }
                 Ok(result) => Err(SdkError::from_handler_result(
@@ -4173,7 +3988,6 @@ impl PeerContext {
             ..Default::default()
         };
         let params = build_remove_params()?;
-        let barrier = self.disk_barrier();
         match self
             .peer
             .execute_with_options("system/tree", "put", params, opts)
@@ -4181,7 +3995,6 @@ impl PeerContext {
         {
             Ok(result) if result.status == 200 => {
                 self.generation.fetch_add(1, Ordering::Relaxed);
-                barrier.after(&format!("tree remove: {path}"), None).await?;
                 Ok(true)
             }
             Ok(result) if result.status == 404 => Ok(false),
